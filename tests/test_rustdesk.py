@@ -8,6 +8,9 @@ from app.client.rustdesk import RustDesk
 
 class TestRustDesk(unittest.TestCase):
 
+    def setUp(self):
+        RustDesk._processo_conexao = None
+
     def test_validar_id_valido(self):
         self.assertTrue(RustDesk.validar_id("132522024"))
 
@@ -107,6 +110,60 @@ class TestRustDesk(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "Sem permissão"):
             RustDesk.conectar("123456789")
+
+    def test_conexao_em_execucao_sem_processo(self):
+        self.assertFalse(RustDesk.conexao_em_execucao())
+
+    def test_conexao_em_execucao_processo_ativo(self):
+        processo = MagicMock()
+        processo.poll.return_value = None
+
+        RustDesk._processo_conexao = processo
+
+        self.assertTrue(RustDesk.conexao_em_execucao())
+
+    def test_conexao_em_execucao_processo_encerrado(self):
+        processo = MagicMock()
+        processo.poll.return_value = 0
+
+        RustDesk._processo_conexao = processo
+
+        self.assertFalse(RustDesk.conexao_em_execucao())
+        self.assertIsNone(RustDesk._processo_conexao)
+
+    def test_encerrar_sem_processo(self):
+        self.assertFalse(RustDesk.encerrar())
+
+    def test_encerrar_processo(self):
+        processo = MagicMock()
+        processo.poll.return_value = None
+
+        RustDesk._processo_conexao = processo
+
+        resultado = RustDesk.encerrar()
+
+        self.assertTrue(resultado)
+        processo.terminate.assert_called_once()
+        processo.wait.assert_called_once_with(timeout=5)
+        self.assertIsNone(RustDesk._processo_conexao)
+
+    def test_encerrar_processo_forcado(self):
+        processo = MagicMock()
+        processo.poll.return_value = None
+        processo.wait.side_effect = [
+            subprocess.TimeoutExpired("rustdesk", 5),
+            0
+        ]
+
+        RustDesk._processo_conexao = processo
+
+        resultado = RustDesk.encerrar()
+
+        self.assertTrue(resultado)
+        processo.terminate.assert_called_once()
+        processo.kill.assert_called_once()
+        self.assertEqual(processo.wait.call_count, 2)
+        self.assertIsNone(RustDesk._processo_conexao)
 
 
 if __name__ == "__main__":

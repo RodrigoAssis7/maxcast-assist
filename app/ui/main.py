@@ -1,6 +1,7 @@
+import os
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -14,6 +15,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+
+from app.client.ipc import ServidorIPC
 
 
 THEMES = {
@@ -47,19 +51,119 @@ THEMES = {
 
 
 class MainWindow(QMainWindow):
+    evento_ipc_recebido = Signal(object)
     def __init__(self):
         super().__init__()
 
         self.current_theme = "dark"
         self.navigation_buttons = []
+        self.sessoes_ativas = {}
+        self.servidor_ipc = None
+        self._socket_env_anterior = os.environ.get(
+            'MAXCAST_ASSIST_SOCKET'
+        )
 
         self.setWindowTitle("Maxcast Assist")
         self.setMinimumSize(1050, 680)
         self.resize(1380, 850)
 
         self.build_interface()
+        self.evento_ipc_recebido.connect(self.processar_evento_ipc)
+        self.iniciar_servidor_ipc()
         self.apply_theme()
         self.show_page(0)
+
+    def iniciar_servidor_ipc(self):
+        try:
+            servidor = ServidorIPC(
+                callback=self.evento_ipc_recebido.emit
+            )
+            servidor.iniciar()
+            self.servidor_ipc = servidor
+            os.environ["MAXCAST_ASSIST_SOCKET"] = servidor.caminho
+            self.session_status.setText("Monitoramento de sessões ativo")
+        except (OSError, RuntimeError) as erro:
+            self.session_status.setText(f"Monitoramento indisponível: {erro}")
+
+    def processar_evento_ipc(self, evento):
+        if evento.event == "authorization_pending":
+            if not self.sessoes_ativas:
+                self.session_status.setText(
+                    f"Aguardando autorização • {evento.connection_id}"
+                )
+            return
+
+        if evento.event == "connected":
+            self.adicionar_sessao(evento.connection_id)
+        elif evento.event == "disconnected":
+            self.remover_sessao(evento.connection_id)
+
+    def adicionar_sessao(self, connection_id):
+        if connection_id in self.sessoes_ativas:
+            return
+
+        pagina = QWidget()
+        layout = QVBoxLayout(pagina)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
+
+        titulo = QLabel(f"Sessão remota {connection_id}")
+        titulo.setObjectName("cardTitle")
+
+        descricao = QLabel(
+            "Conexão estabelecida. A visualização remota "
+            "permanece na janela do RustDesk."
+        )
+        descricao.setObjectName("mutedText")
+        descricao.setWordWrap(True)
+
+        layout.addWidget(titulo)
+        layout.addWidget(descricao)
+        layout.addStretch()
+
+        self.sessoes_ativas[connection_id] = pagina
+        self.session_tabs.addTab(pagina, f"Sessão {connection_id}")
+        self.session_tabs.setCurrentWidget(pagina)
+        self.atualizar_status_sessoes()
+
+    def remover_sessao(self, connection_id):
+        pagina = self.sessoes_ativas.pop(connection_id, None)
+        if pagina is None:
+            return
+
+        indice = self.session_tabs.indexOf(pagina)
+        if indice >= 0:
+            self.session_tabs.removeTab(indice)
+
+        pagina.deleteLater()
+        self.atualizar_status_sessoes()
+
+    def atualizar_status_sessoes(self):
+        quantidade = len(self.sessoes_ativas)
+        self.session_tabs.setVisible(quantidade > 0)
+
+        if quantidade == 0:
+            self.session_status.setText("Nenhuma sessão ativa")
+        elif quantidade == 1:
+            self.session_status.setText("1 sessão ativa")
+        else:
+            self.session_status.setText(
+                f"{quantidade} sessões ativas"
+            )
+
+    def closeEvent(self, event):
+        if self.servidor_ipc is not None:
+            self.servidor_ipc.encerrar()
+            self.servidor_ipc = None
+
+        if self._socket_env_anterior is None:
+            os.environ.pop("MAXCAST_ASSIST_SOCKET", None)
+        else:
+            os.environ["MAXCAST_ASSIST_SOCKET"] = (
+                self._socket_env_anterior
+            )
+
+        super().closeEvent(event)
 
     def build_interface(self):
         root = QWidget()

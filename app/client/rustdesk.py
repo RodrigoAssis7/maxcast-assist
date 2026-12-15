@@ -1,23 +1,50 @@
+import os
 import re
 import subprocess
+from pathlib import Path
 
 
 class RustDesk:
 
-    EXECUTAVEL = "rustdesk"
+    EXECUTAVEL = os.environ.get(
+        "MAXCAST_RUSTDESK_BIN",
+        str(
+            Path.home()
+            / "Documentos/rustdesk-source/rustdesk/target/release/rustdesk"
+        )
+    )
+
     TIMEOUT = 10
 
-    @staticmethod
-    def obter_id():
+    @classmethod
+    def ambiente(cls):
+        """Prepara o ambiente necessário para executar o RustDesk."""
+
+        ambiente = os.environ.copy()
+        diretorio = str(Path(cls.EXECUTAVEL).expanduser().resolve().parent)
+
+        bibliotecas = ambiente.get("LD_LIBRARY_PATH", "")
+        caminhos = [diretorio]
+
+        if bibliotecas:
+            caminhos.append(bibliotecas)
+
+        ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(caminhos)
+
+        return ambiente
+
+    @classmethod
+    def obter_id(cls):
         """Obtém o identificador local do RustDesk."""
 
         try:
             resultado = subprocess.run(
-                [RustDesk.EXECUTAVEL, "--get-id"],
+                [cls.EXECUTAVEL, "--get-id"],
                 capture_output=True,
                 text=True,
-                timeout=RustDesk.TIMEOUT,
-                check=False
+                timeout=cls.TIMEOUT,
+                check=False,
+                env=cls.ambiente()
             )
 
             if resultado.returncode != 0:
@@ -28,7 +55,7 @@ class RustDesk:
 
             identificador = resultado.stdout.strip()
 
-            if not RustDesk.validar_id(identificador):
+            if not cls.validar_id(identificador):
                 raise RuntimeError(
                     "O RustDesk retornou um identificador inválido."
                 )
@@ -58,10 +85,36 @@ class RustDesk:
 
         identificador = identificador.strip()
 
-        return bool(re.fullmatch(r"\d{9,12}", identificador))
+        return bool(re.fullmatch(r"\d{6,12}", identificador))
 
-    @staticmethod
-    def conectar(identificador):
+    @classmethod
+    def iniciar(cls):
+        """Inicia o RustDesk com o ambiente de integração configurado."""
+
+        if not os.path.isfile(cls.EXECUTAVEL):
+            raise RuntimeError(
+                f"Executável RustDesk não encontrado: {cls.EXECUTAVEL}"
+            )
+
+        if not os.access(cls.EXECUTAVEL, os.X_OK):
+            raise RuntimeError("O executável RustDesk não tem permissão.")
+
+        try:
+            return subprocess.Popen(
+                [cls.EXECUTAVEL],
+                env=cls.ambiente(),
+                cwd=str(Path(cls.EXECUTAVEL).expanduser().resolve().parents[2]),
+                start_new_session=True
+            )
+
+        except PermissionError:
+            raise RuntimeError("Sem permissão para iniciar o RustDesk.")
+
+        except OSError as erro:
+            raise RuntimeError(f"Erro ao iniciar RustDesk: {erro}")
+
+    @classmethod
+    def conectar(cls, identificador):
         """Solicita uma conexão ao RustDesk."""
 
         if not isinstance(identificador, str):
@@ -69,12 +122,14 @@ class RustDesk:
 
         identificador = identificador.strip()
 
-        if not RustDesk.validar_id(identificador):
+        if not cls.validar_id(identificador):
             raise ValueError("Identificador RustDesk inválido.")
 
         try:
             processo = subprocess.Popen(
-                [RustDesk.EXECUTAVEL, "--connect", identificador],
+                [cls.EXECUTAVEL, "--connect", identificador],
+                env=cls.ambiente(),
+                cwd=str(Path(cls.EXECUTAVEL).expanduser().resolve().parents[2]),
                 start_new_session=True
             )
 

@@ -44,5 +44,56 @@ class TestSessoesUI(unittest.TestCase):
         self.assertNotIn(111, self.window.sessoes_ativas)
 
 
+    @patch("app.ui.main.RustDesk.conectar")
+    def test_bloqueia_conexao_com_proprio_id(self, conectar):
+        self.window.local_id_label.setText("132522024")
+        self.window.remote_id_input.setText("132522024")
+        self.window.solicitar_conexao()
+        conectar.assert_not_called()
+        self.assertIn("próprio dispositivo", self.window.connection_feedback.text())
+
+    @patch("app.ui.main.RustDesk.conectar")
+    def test_permite_conexao_com_id_externo(self, conectar):
+        self.window.local_id_label.setText("132522024")
+        self.window.remote_id_input.setText("987654321")
+        self.window.solicitar_conexao()
+        conectar.assert_called_once_with("987654321")
+
+
+    def test_feedback_dos_eventos_ipc(self):
+        self.evento("authorization_pending", 333)
+        self.assertEqual(
+            self.window.connection_feedback.text(),
+            "Aguardando autorização do dispositivo..."
+        )
+
+        self.evento("connected", 333)
+        self.assertEqual(
+            self.window.connection_feedback.text(),
+            "Conexão estabelecida. Atendimento em andamento."
+        )
+        self.assertEqual(self.window.session_tabs.count(), 1)
+
+        self.evento("disconnected", 333)
+        self.assertEqual(
+            self.window.connection_feedback.text(),
+            "Sessão encerrada."
+        )
+        self.assertEqual(self.window.session_tabs.count(), 0)
+
+
+    def test_feedback_ao_encerrar_uma_de_duas_sessoes(self):
+        self.evento("connected", 111)
+        self.evento("connected", 222)
+        self.evento("disconnected", 111)
+
+        self.assertEqual(self.window.session_tabs.count(), 1)
+        self.assertIn(222, self.window.sessoes_ativas)
+        self.assertEqual(
+            self.window.connection_feedback.text(),
+            "Sessão encerrada. 1 sessão(ões) ainda ativa(s)."
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

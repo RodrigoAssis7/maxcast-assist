@@ -15,6 +15,8 @@ TAMANHO_MAXIMO = 4096
 class EventoIPC:
     event: str
     connection_id: int
+    peer_id: str = ""
+    peer_name: str = ""
 
 
 def interpretar_evento(mensagem):
@@ -50,10 +52,19 @@ def interpretar_evento(mensagem):
     ):
         raise ValueError("Identificador de conexão inválido.")
 
+    peer_id = dados.get("peer_id", "")
+    peer_name = dados.get("peer_name", "")
+
+    if not isinstance(peer_id, str) or not isinstance(peer_name, str):
+        raise ValueError("Dados do dispositivo remoto inválidos.")
+
     return EventoIPC(
         event=evento,
         connection_id=identificador,
+        peer_id=peer_id,
+        peer_name=peer_name,
     )
+
 class ServidorIPC:
 
     def __init__(self, callback, caminho=None):

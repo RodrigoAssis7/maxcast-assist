@@ -1,12 +1,13 @@
 import os
 import sys
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QThread
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPushButton,
     QSizePolicy,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 
 
 from app.client.ipc import ServidorIPC
+from app.client.rustdesk import RustDesk
 
 
 THEMES = {
@@ -50,6 +52,17 @@ THEMES = {
 }
 
 
+class ConsultaIDThread(QThread):
+    sucesso = Signal(str)
+    falha = Signal(str)
+
+    def run(self):
+        try:
+            self.sucesso.emit(RustDesk.obter_id())
+        except RuntimeError as erro:
+            self.falha.emit(str(erro))
+
+
 class MainWindow(QMainWindow):
     evento_ipc_recebido = Signal(object)
     def __init__(self):
@@ -59,6 +72,8 @@ class MainWindow(QMainWindow):
         self.navigation_buttons = []
         self.sessoes_ativas = {}
         self.servidor_ipc = None
+        self.consulta_id_thread = None
+        self.id_local_consultado = False
         self._socket_env_anterior = os.environ.get(
             'MAXCAST_ASSIST_SOCKET'
         )
@@ -87,16 +102,32 @@ class MainWindow(QMainWindow):
 
     def processar_evento_ipc(self, evento):
         if evento.event == "authorization_pending":
+            mensagem = "Aguardando autorização do dispositivo..."
+            if hasattr(self, "connection_feedback"):
+                self.connection_feedback.setText(mensagem)
             if not self.sessoes_ativas:
-                self.session_status.setText(
-                    f"Aguardando autorização • {evento.connection_id}"
-                )
+                self.session_status.setText(mensagem)
             return
 
         if evento.event == "connected":
             self.adicionar_sessao(evento.connection_id)
+            if hasattr(self, "connection_feedback"):
+                self.connection_feedback.setText(
+                    "Conexão estabelecida. Atendimento em andamento."
+                )
+
         elif evento.event == "disconnected":
             self.remover_sessao(evento.connection_id)
+            if hasattr(self, "connection_feedback"):
+                quantidade = len(self.sessoes_ativas)
+                if quantidade == 0:
+                    mensagem = "Sessão encerrada."
+                else:
+                    mensagem = (
+                        f"Sessão encerrada. {quantidade} "
+                        "sessão(ões) ainda ativa(s)."
+                    )
+                self.connection_feedback.setText(mensagem)
 
     def adicionar_sessao(self, connection_id):
         if connection_id in self.sessoes_ativas:
@@ -214,8 +245,9 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_dashboard())
 
+        self.pages.addWidget(self.build_connections_page())
+
         for page_name in (
-            "Conexão Remota",
             "Atendimentos",
             "Histórico",
             "Configurações",
@@ -424,6 +456,94 @@ class MainWindow(QMainWindow):
 
         return card
 
+    def build_connections_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(18)
+
+        local_panel = QFrame()
+        local_panel.setObjectName("panel")
+        local_layout = QVBoxLayout(local_panel)
+        local_layout.setContentsMargins(24, 22, 24, 22)
+        local_layout.setSpacing(12)
+
+        local_title = QLabel("ESTE DISPOSITIVO")
+        local_title.setObjectName("sectionEyebrow")
+
+        self.local_id_label = QLabel("Aguardando consulta...")
+        self.local_id_label.setObjectName("cardTitle")
+        self.local_id_label.setStyleSheet("font-size: 28px; font-weight: 800;")
+
+        self.local_status_label = QLabel("ID ainda não consultado")
+        self.local_status_label.setObjectName("mutedText")
+
+        local_buttons = QHBoxLayout()
+
+        self.refresh_id_button = QPushButton("Atualizar ID")
+        self.refresh_id_button.setObjectName("secondaryButton")
+        self.refresh_id_button.clicked.connect(self.consultar_id_local)
+
+        self.copy_id_button = QPushButton("Copiar ID")
+        self.copy_id_button.setObjectName("primaryButton")
+        self.copy_id_button.clicked.connect(self.copiar_id_local)
+
+        local_buttons.addWidget(self.refresh_id_button)
+        local_buttons.addWidget(self.copy_id_button)
+        local_buttons.addStretch()
+
+        local_layout.addWidget(local_title)
+        local_layout.addWidget(self.local_id_label)
+        local_layout.addWidget(self.local_status_label)
+        local_layout.addLayout(local_buttons)
+
+        remote_panel = QFrame()
+        remote_panel.setObjectName("panel")
+        remote_layout = QVBoxLayout(remote_panel)
+        remote_layout.setContentsMargins(24, 22, 24, 22)
+        remote_layout.setSpacing(14)
+
+        remote_title = QLabel("CONECTAR A UM DISPOSITIVO")
+        remote_title.setObjectName("sectionEyebrow")
+
+        remote_description = QLabel(
+            "Digite o ID RustDesk do computador que receberá o suporte."
+        )
+        remote_description.setObjectName("mutedText")
+
+        self.remote_id_input = QLineEdit()
+        self.remote_id_input.setPlaceholderText("Digite o ID RustDesk")
+        self.remote_id_input.setMaxLength(12)
+        self.remote_id_input.setClearButtonEnabled(True)
+
+        self.connect_button = QPushButton("Iniciar conexão")
+        self.connect_button.setObjectName("primaryButton")
+        self.connect_button.clicked.connect(self.solicitar_conexao)
+
+        self.connection_feedback = QLabel("Aguardando solicitação.")
+        self.connection_feedback.setObjectName("mutedText")
+        self.connection_feedback.setWordWrap(True)
+
+        remote_layout.addWidget(remote_title)
+        remote_layout.addWidget(remote_description)
+        remote_layout.addWidget(self.remote_id_input)
+        remote_layout.addWidget(self.connect_button)
+        remote_layout.addWidget(self.connection_feedback)
+
+        note = QLabel(
+            "A sessão remota será aberta na janela do RustDesk. "
+            "A visualização integrada por abas ainda está em desenvolvimento."
+        )
+        note.setObjectName("mutedText")
+        note.setWordWrap(True)
+
+        layout.addWidget(local_panel)
+        layout.addWidget(remote_panel)
+        layout.addWidget(note)
+        layout.addStretch()
+
+        return page
+
     def build_placeholder_page(self, name):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -447,8 +567,67 @@ class MainWindow(QMainWindow):
         layout.addWidget(panel, 1)
         return page
 
+    def consultar_id_local(self):
+        if (
+            self.consulta_id_thread is not None
+            and self.consulta_id_thread.isRunning()
+        ):
+            return
+
+        self.local_status_label.setText("Consultando ID do RustDesk...")
+        self.local_id_label.setText("...")
+
+        self.consulta_id_thread = ConsultaIDThread(self)
+        self.consulta_id_thread.sucesso.connect(self.atualizar_id_local)
+        self.consulta_id_thread.falha.connect(self.falha_id_local)
+        self.consulta_id_thread.start()
+
+        self.id_local_consultado = True
+
+    def atualizar_id_local(self, identificador):
+        self.local_id_label.setText(identificador)
+        self.local_status_label.setText("RustDesk disponível")
+
+    def falha_id_local(self, mensagem):
+        self.local_id_label.setText("Indisponível")
+        self.local_status_label.setText(mensagem)
+
+    def copiar_id_local(self):
+        identificador = self.local_id_label.text()
+
+        if RustDesk.validar_id(identificador):
+            QApplication.clipboard().setText(identificador)
+            self.local_status_label.setText("ID copiado para a área de transferência")
+
+    def solicitar_conexao(self):
+        identificador = self.remote_id_input.text().strip()
+
+        if not RustDesk.validar_id(identificador):
+            self.connection_feedback.setText(
+                "Informe um ID RustDesk válido (9 a 12 dígitos)."
+            )
+            return
+
+        id_local = self.local_id_label.text().strip()
+        if RustDesk.validar_id(id_local) and identificador == id_local:
+            self.connection_feedback.setText(
+                "Você não pode iniciar uma conexão com seu próprio dispositivo."
+            )
+            return
+
+        try:
+            RustDesk.conectar(identificador)
+            self.connection_feedback.setText(
+                f"Solicitação enviada para {identificador}. "
+                "Aguardando autorização do cliente..."
+            )
+        except (ValueError, RuntimeError) as erro:
+            self.connection_feedback.setText(str(erro))
+
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        if index == 1 and not self.id_local_consultado:
+            self.consultar_id_local()
         self.page_title.setText(
             ("Dashboard", "Conexão Remota", "Atendimentos",
              "Histórico", "Configurações", "Sobre")[index]
@@ -561,6 +740,19 @@ class MainWindow(QMainWindow):
             #mutedText {{
                 background: transparent;
                 color: {c['muted']};
+            }}
+
+            QLineEdit {{
+                background-color: {c['input']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 7px;
+                padding: 11px 12px;
+                selection-background-color: {c['blue']};
+            }}
+
+            QLineEdit:focus {{
+                border: 1px solid {c['blue']};
             }}
 
             #primaryButton {{

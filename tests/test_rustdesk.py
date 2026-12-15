@@ -1,5 +1,6 @@
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch, MagicMock, call
 
 from app.client.rustdesk import RustDesk
@@ -80,9 +81,15 @@ class TestRustDesk(unittest.TestCase):
         resultado = RustDesk.conectar("123456789")
 
         self.assertEqual(resultado, 1234)
-        mock_popen.assert_called_once_with(
-            ["rustdesk", "--connect", "123456789"],
-            start_new_session=True
+        chamada = mock_popen.call_args
+        self.assertEqual(
+            chamada.args[0],
+            [RustDesk.EXECUTAVEL, "--connect", "123456789"]
+        )
+        self.assertTrue(chamada.kwargs["start_new_session"])
+        self.assertIn(
+            str(Path(RustDesk.EXECUTAVEL).resolve().parent),
+            chamada.kwargs["env"]["LD_LIBRARY_PATH"]
         )
 
     @patch("app.client.rustdesk.subprocess.Popen")
@@ -91,9 +98,15 @@ class TestRustDesk(unittest.TestCase):
 
         RustDesk.conectar(" 123456789 ")
 
-        mock_popen.assert_called_once_with(
-            ["rustdesk", "--connect", "123456789"],
-            start_new_session=True
+        chamada = mock_popen.call_args
+        self.assertEqual(
+            chamada.args[0],
+            [RustDesk.EXECUTAVEL, "--connect", "123456789"]
+        )
+        self.assertTrue(chamada.kwargs["start_new_session"])
+        self.assertIn(
+            str(Path(RustDesk.EXECUTAVEL).resolve().parent),
+            chamada.kwargs["env"]["LD_LIBRARY_PATH"]
         )
 
     @patch("app.client.rustdesk.subprocess.Popen")
@@ -113,12 +126,16 @@ class TestRustDesk(unittest.TestCase):
         self.assertEqual(
             mock_popen.call_args_list,
             [
-                call(
-                    ["rustdesk", "--connect", "123456789"],
+                unittest.mock.call(
+                    [RustDesk.EXECUTAVEL, "--connect", "123456789"],
+                    env=RustDesk.ambiente(),
+                    cwd=str(Path(RustDesk.EXECUTAVEL).resolve().parents[2]),
                     start_new_session=True
                 ),
-                call(
-                    ["rustdesk", "--connect", "987654321"],
+                unittest.mock.call(
+                    [RustDesk.EXECUTAVEL, "--connect", "987654321"],
+                    env=RustDesk.ambiente(),
+                    cwd=str(Path(RustDesk.EXECUTAVEL).resolve().parents[2]),
                     start_new_session=True
                 )
             ]
@@ -145,6 +162,30 @@ class TestRustDesk(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "Sem permissão"):
             RustDesk.conectar("123456789")
+
+
+    @patch("app.client.rustdesk.subprocess.Popen")
+    @patch("app.client.rustdesk.os.access", return_value=True)
+    @patch("app.client.rustdesk.os.path.isfile", return_value=True)
+    def test_iniciar(self, mock_isfile, mock_access, mock_popen):
+        mock_popen.return_value = MagicMock(pid=4321)
+        processo = RustDesk.iniciar()
+        self.assertEqual(processo.pid, 4321)
+        chamada = mock_popen.call_args
+        self.assertEqual(chamada.args[0], [RustDesk.EXECUTAVEL])
+        self.assertTrue(chamada.kwargs["start_new_session"])
+        self.assertIn(str(Path(RustDesk.EXECUTAVEL).resolve().parent), chamada.kwargs["env"]["LD_LIBRARY_PATH"])
+
+    @patch("app.client.rustdesk.os.path.isfile", return_value=False)
+    def test_iniciar_sem_rustdesk(self, mock_isfile):
+        with self.assertRaisesRegex(RuntimeError, "não encontrado"):
+            RustDesk.iniciar()
+
+    @patch("app.client.rustdesk.os.access", return_value=False)
+    @patch("app.client.rustdesk.os.path.isfile", return_value=True)
+    def test_iniciar_sem_permissao(self, mock_isfile, mock_access):
+        with self.assertRaisesRegex(RuntimeError, "não tem permissão"):
+            RustDesk.iniciar()
 
 
 if __name__ == "__main__":

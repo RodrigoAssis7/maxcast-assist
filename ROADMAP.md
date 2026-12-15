@@ -2,88 +2,109 @@
 
 ## Objetivo
 
-Desenvolver um aplicativo próprio de suporte remoto com identidade visual Maxcast, usando o RustDesk OSS como mecanismo de acesso remoto. O projeto deve priorizar ferramentas gratuitas e open source, sem custos pessoais obrigatórios.
+Desenvolver um aplicativo próprio de suporte remoto com identidade visual Maxcast, usando o RustDesk OSS como mecanismo de acesso remoto. O projeto prioriza ferramentas gratuitas e open source, sem custos pessoais obrigatórios ou dependência de serviços pagos.
 
 ## Fase 1 — Prova de conceito
 
-- [x] Instalar RustDesk no Linux Mint.
-- [x] Instalar RustDesk no Windows 10.
+- [x] Instalar e executar o RustDesk no Linux Mint.
+- [x] Instalar o RustDesk no Windows 10.
 - [x] Validar conexão entre os dois computadores.
-- [ ] Testar controle de mouse e teclado de ponta a ponta.
-- [ ] Validar autorização explícita e encerramento da sessão pelo cliente.
+- [x] Confirmar compartilhamento de tela e controle remoto em uma sessão autorizada.
+- [x] Confirmar que o usuário do computador remoto precisa aceitar a conexão de teste.
+- [ ] Formalizar o teste de encerramento da sessão pelo usuário remoto.
 - [ ] Avaliar estabilidade da conexão em uso prolongado.
 
-**Status:** conexão multiplataforma comprovada na prova de conceito. Os testes de controle, autorização, encerramento e estabilidade ainda precisam ser formalizados.
+**Status:** prova de conceito multiplataforma realizada. Uma conexão real iniciada pela interface do Maxcast Assist também foi utilizada para visualizar e controlar o computador remoto após a aceitação do usuário. O teste prolongado e a validação formal do encerramento pelo lado atendido continuam pendentes.
 
 ## Fase 2 — Pesquisa e integração com o RustDesk
 
 - [x] Investigar os parâmetros de linha de comando do RustDesk.
-- [x] Confirmar a consulta do ID local com `--get-id`.
-- [ ] Validar uma conexão real iniciada por `--connect` a partir do Maxcast Assist.
-- [x] Implementar no código-fonte do RustDesk o envio dos eventos `connected` e `disconnected`.
+- [x] Implementar consulta do ID local com `--get-id`.
+- [x] Implementar abertura de conexão com `--connect` pela classe Python.
+- [x] Implementar validação do ID remoto e tratamento de erros básicos de execução.
+- [x] Integrar a inicialização do RustDesk à aplicação, incluindo diretório de trabalho e ambiente de bibliotecas.
+- [x] Implementar no código-fonte do RustDesk o envio dos eventos `connected` e `disconnected` por socket Unix.
+- [x] Incluir `peer_id` e `peer_name` no evento `connected`.
 - [x] Compilar o binário RustDesk modificado para Linux.
-- [x] Definir comunicação local entre RustDesk e Maxcast Assist por socket Unix e mensagens JSON.
-- [ ] Confirmar em uma conexão real que o RustDesk modificado emite os eventos automaticamente.
+- [x] Implementar o servidor IPC local no Maxcast Assist, com validação de mensagens e permissões restritas do socket.
+- [x] Criar testes automatizados para o protocolo IPC e seu servidor.
+- [ ] Confirmar em uma conexão real que o binário modificado emite os eventos automaticamente e que os dados do dispositivo remoto chegam corretamente.
 - [ ] Avaliar a necessidade de servidor próprio e comparar alternativas de infraestrutura.
 - [ ] Revisar licenciamento, redistribuição e custos da solução.
 
-**Status:** integração IPC implementada no código e compilada. O caminho de eventos foi validado com mensagens simuladas; a emissão real durante uma sessão remota ainda não foi comprovada.
+**Status:** integração de linha de comando, código-fonte dos eventos, compilação Linux e recepção IPC implementados. Os testes automatizados cobrem o protocolo e o servidor com eventos controlados; a emissão automática pelo binário modificado durante uma conexão real ainda precisa ser confirmada.
 
 ## Fase 3 — Definição tecnológica
 
 - [x] Escolher Python e PySide6 para a interface desktop inicial.
 - [x] Definir o RustDesk OSS modificado como mecanismo remoto.
-- [x] Definir IPC por socket Unix para o protótipo Linux.
-- [ ] Definir e implementar o mecanismo equivalente de IPC no Windows.
+- [x] Definir IPC por socket Unix e mensagens JSON para o protótipo Linux.
+- [ ] Definir e implementar mecanismo equivalente de IPC no Windows.
 - [ ] Definir configuração portátil dos caminhos do executável e das bibliotecas do RustDesk.
 - [ ] Definir estratégia de instalação, atualização e distribuição para Linux e Windows.
 
+**Status:** arquitetura inicial do protótipo Linux definida e implementada. A portabilidade para Windows e a estratégia de distribuição continuam em aberto.
+
 ## Fase 4 — MVP
 
-- [x] Criar a estrutura inicial da interface com identidade visual Maxcast.
-- [x] Implementar a estrutura de abas para múltiplas sessões simultâneas.
-- [x] Implementar no painel o tratamento dos eventos IPC `connected` e `disconnected`.
-- [x] Testar localmente a criação e remoção de abas com eventos IPC simulados.
-- [ ] Implementar a página funcional de conexão remota.
-- [ ] Integrar a inicialização do binário RustDesk modificado à interface.
-- [ ] Ligar o botão de conexão ao comando do RustDesk e tratar erros de execução.
-- [ ] Validar a identificação e o acompanhamento de sessões com eventos reais.
-- [ ] Implementar o fluxo de solicitação e autorização explícita do atendimento.
-- [ ] Exibir claramente o estado da sessão e permitir que o cliente encerre o acesso.
+- [x] Criar a estrutura da interface com identidade visual Maxcast.
+- [x] Implementar navegação entre as páginas principais da aplicação.
+- [x] Implementar consulta e apresentação do ID local do RustDesk.
+- [x] Integrar o fluxo de conexão remota à interface.
+- [x] Implementar estrutura de abas para múltiplas sessões simultâneas.
+- [x] Implementar tratamento dos eventos IPC `connected` e `disconnected` na interface.
+- [x] Implementar feedback visual do estado das sessões.
+- [x] Testar criação, duplicidade e remoção independente de abas com eventos simulados.
+- [x] Testar bloqueio de conexão com o próprio ID e validação do ID remoto.
+- [ ] Validar múltiplas conexões remotas reais simultâneas.
+- [ ] Confirmar o recebimento dos eventos reais do binário modificado e associá-los às abas corretas.
+- [ ] Implementar persistência local dos atendimentos com SQLite.
+- [ ] Exibir atendimentos em andamento e histórico persistente.
+- [ ] Registrar início, fim, duração, identificação do dispositivo remoto e técnico responsável.
+- [ ] Implementar tratamento de sessões interrompidas por falha ou encerramento inesperado.
+- [ ] Refinar o fluxo de autorização explícita e a opção de encerramento pelo usuário atendido.
 - [ ] Definir se a visualização remota permanecerá na janela do RustDesk ou será incorporada ao Maxcast Assist.
 
-**Status:** interface, abas e gerenciamento local de eventos estão implementados. A página de conexão ainda é um placeholder; o painel ainda não inicia nem controla o RustDesk pelo fluxo da interface.
+**Status:** interface desktop funcional, conexão remota integrada e gerenciamento visual de múltiplas sessões implementados. Os testes automatizados validam o comportamento da interface com eventos simulados. Persistência SQLite, teste real de sessões simultâneas e confirmação ponta a ponta dos eventos do binário modificado ainda não foram concluídos.
 
 ## Fase 5 — Segurança e testes
 
-- [ ] Testar permissões, consentimento e autorização explícita do usuário atendido.
+- [x] Restringir as permissões do socket IPC local no Linux.
+- [x] Validar formato, tamanho e tipos básicos das mensagens IPC.
+- [x] Criar testes automatizados para IPC, integração de linha de comando e gerenciamento de sessões na interface.
+- [ ] Testar permissões, consentimento e autorização explícita do usuário atendido em diferentes cenários.
 - [ ] Garantir que não exista acesso remoto oculto ou persistente sem autorização.
 - [ ] Verificar proteção de credenciais e dados de conexão.
 - [ ] Testar falhas de comunicação IPC e encerramento inesperado dos processos.
-- [ ] Testar várias sessões simultâneas, incluindo desconexões independentes.
+- [ ] Testar várias sessões simultâneas reais, incluindo desconexões independentes.
 - [ ] Revisar logs, privacidade e retenção de informações.
 - [ ] Validar compatibilidade e comportamento no Windows.
 - [ ] Executar testes de ponta a ponta em Linux e Windows.
 
+**Status:** controles básicos e testes automatizados implementados no protótipo Linux. A validação de segurança completa e os testes de ponta a ponta ainda estão pendentes.
+
 ## Fase 6 — Infraestrutura e distribuição
 
 - [ ] Definir a infraestrutura de conexão adequada ao cenário de uso.
+- [ ] Avaliar alternativas gratuitas e open source antes de qualquer contratação.
 - [ ] Configurar servidores próprios somente se forem necessários e aprovados.
 - [ ] Preparar pacote/instalador para Windows.
 - [ ] Preparar distribuição para Linux.
 - [ ] Testar instalação, atualização e desinstalação.
 - [ ] Realizar revisão final de segurança, licenciamento e custos.
 
+**Status:** não iniciada. Nenhum serviço pago ou servidor próprio é requisito aprovado nesta etapa.
+
 ## Próximas tarefas
 
-1. Integrar o caminho configurável do binário RustDesk modificado e suas bibliotecas à classe `RustDesk`.
-2. Criar a página funcional de conexão remota no Maxcast Assist.
-3. Validar a inicialização e o comando de conexão pelo painel.
-4. Quando houver acesso ao segundo computador, testar uma sessão real e confirmar os eventos automáticos de conexão e desconexão.
-5. Só então avançar para autorização explícita, encerramento pelo cliente e testes de estabilidade.
+1. Implementar o módulo SQLite e os testes unitários de criação, finalização e recuperação de atendimentos.
+2. Integrar os eventos `connected` e `disconnected` ao ciclo de vida dos registros, preservando sessões simultâneas independentes.
+3. Exibir dados persistidos nas páginas Atendimentos e Histórico.
+4. Recompilar e testar o binário RustDesk modificado em uma conexão real, confirmando `peer_id`, `peer_name` e os eventos de conexão/desconexão.
+5. Validar múltiplas sessões reais e o encerramento pelo usuário remoto.
 
 ## Regra de desenvolvimento
 
-Nenhuma fase será considerada concluída sem testes correspondentes. Testes simulados validam apenas o componente simulado e não substituem testes de ponta a ponta.
+Nenhuma fase será considerada concluída sem os testes correspondentes. Testes simulados validam apenas o componente simulado e não substituem testes reais de ponta a ponta. O status de cada item deve refletir o que foi efetivamente implementado e verificado.
 
 A implementação não deverá permitir acesso remoto oculto ou sem autorização explícita do usuário atendido. O projeto deve priorizar ferramentas gratuitas e open source, sem exigir investimento pessoal ou serviços pagos obrigatórios.

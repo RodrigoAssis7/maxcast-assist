@@ -1,6 +1,9 @@
 import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import tempfile
+from pathlib import Path
+from app.data.atendimentos import BancoAtendimentos
 import unittest
 from unittest.mock import patch
 from PySide6.QtWidgets import QApplication
@@ -14,11 +17,16 @@ class TestSessoesUI(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        caminho = Path(self.tempdir.name) / "teste.db"
+        banco = BancoAtendimentos(caminho)
+
         with patch.object(MainWindow, "iniciar_servidor_ipc"):
-            self.window = MainWindow()
+            self.window = MainWindow(banco_atendimentos=banco)
 
     def tearDown(self):
         self.window.close()
+        self.tempdir.cleanup()
 
     def evento(self, tipo, identificador):
         self.window.processar_evento_ipc(

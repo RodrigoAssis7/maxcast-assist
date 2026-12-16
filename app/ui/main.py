@@ -1,5 +1,8 @@
 import os
 import sys
+from app.client.ipc import ServidorIPC
+from app.client.rustdesk import RustDesk
+from app.data.atendimentos import BancoAtendimentos
 
 from PySide6.QtCore import Qt, Signal, QThread
 from PySide6.QtWidgets import (
@@ -16,10 +19,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
-
-from app.client.ipc import ServidorIPC
-from app.client.rustdesk import RustDesk
 
 
 THEMES = {
@@ -65,8 +64,15 @@ class ConsultaIDThread(QThread):
 
 class MainWindow(QMainWindow):
     evento_ipc_recebido = Signal(object)
-    def __init__(self):
+
+    def __init__(self, banco_atendimentos=None):
         super().__init__()
+
+        self.banco_atendimentos = (
+            banco_atendimentos
+            if banco_atendimentos is not None
+            else BancoAtendimentos()
+        )
 
         self.current_theme = "dark"
         self.navigation_buttons = []
@@ -110,16 +116,27 @@ class MainWindow(QMainWindow):
             return
 
         if evento.event == "connected":
+            self.banco_atendimentos.iniciar_atendimento(
+                evento.connection_id,
+                evento.peer_id,
+                evento.peer_name,
+            )
             self.adicionar_sessao(evento.connection_id)
+
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(
                     "Conexão estabelecida. Atendimento em andamento."
                 )
 
         elif evento.event == "disconnected":
+            self.banco_atendimentos.finalizar_atendimento(
+                evento.connection_id
+            )
             self.remover_sessao(evento.connection_id)
+
             if hasattr(self, "connection_feedback"):
                 quantidade = len(self.sessoes_ativas)
+
                 if quantidade == 0:
                     mensagem = "Sessão encerrada."
                 else:
@@ -127,6 +144,7 @@ class MainWindow(QMainWindow):
                         f"Sessão encerrada. {quantidade} "
                         "sessão(ões) ainda ativa(s)."
                     )
+
                 self.connection_feedback.setText(mensagem)
 
     def adicionar_sessao(self, connection_id):

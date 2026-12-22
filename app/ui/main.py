@@ -4,9 +4,15 @@ from app.client.ipc import ServidorIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 
-from PySide6.QtCore import Qt, Signal, QThread
+from pathlib import Path
+from datetime import datetime
+from PySide6.QtCore import Qt, Signal, QThread, QLockFile, QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractItemView,
+    QHeaderView,
+    QTableWidget,
+    QTableWidgetItem,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -93,6 +99,14 @@ class MainWindow(QMainWindow):
         self.iniciar_servidor_ipc()
         self.apply_theme()
         self.show_page(0)
+        self.atualizar_dados_interface()
+
+        self.timer_duracao = QTimer(self)
+        self.timer_duracao.setInterval(1000)
+        self.timer_duracao.timeout.connect(
+            self.atualizar_duracoes_ativas
+        )
+        self.timer_duracao.start()
 
     def iniciar_servidor_ipc(self):
         try:
@@ -120,6 +134,7 @@ class MainWindow(QMainWindow):
                 evento.connection_id,
                 evento.peer_id,
                 evento.peer_name,
+                evento.peer_platform,
             )
             self.adicionar_sessao(evento.connection_id)
 
@@ -127,6 +142,8 @@ class MainWindow(QMainWindow):
                 self.connection_feedback.setText(
                     "Conexão estabelecida. Atendimento em andamento."
                 )
+
+            self.atualizar_dados_interface()
 
         elif evento.event == "disconnected":
             self.banco_atendimentos.finalizar_atendimento(
@@ -146,6 +163,8 @@ class MainWindow(QMainWindow):
                     )
 
                 self.connection_feedback.setText(mensagem)
+
+            self.atualizar_dados_interface()
 
     def adicionar_sessao(self, connection_id):
         if connection_id in self.sessoes_ativas:
@@ -264,14 +283,10 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.build_dashboard())
 
         self.pages.addWidget(self.build_connections_page())
-
-        for page_name in (
-            "Atendimentos",
-            "Histórico",
-            "Configurações",
-            "Sobre",
-        ):
-            self.pages.addWidget(self.build_placeholder_page(page_name))
+        self.pages.addWidget(self.build_atendimentos_page())
+        self.pages.addWidget(self.build_historico_page())
+        self.pages.addWidget(self.build_placeholder_page("Configurações"))
+        self.pages.addWidget(self.build_placeholder_page("Sobre"))
 
         content_layout.addWidget(self.pages, 1)
         root_layout.addWidget(content, 1)
@@ -373,7 +388,6 @@ class MainWindow(QMainWindow):
         welcome.setObjectName("welcomePanel")
         welcome_layout = QVBoxLayout(welcome)
         welcome_layout.setContentsMargins(24, 20, 24, 20)
-        welcome_layout.setSpacing(7)
 
         welcome_title = QLabel("Bem-vindo ao Maxcast Assist")
         welcome_title.setObjectName("welcomeTitle")
@@ -389,12 +403,19 @@ class MainWindow(QMainWindow):
         welcome_layout.addWidget(welcome_text)
         layout.addWidget(welcome)
 
+        self.metric_labels = {}
         metrics = QHBoxLayout()
         metrics.setSpacing(14)
 
-        metrics.addWidget(self.create_metric("SESSÕES ATIVAS", "0", "Nenhuma conexão"))
-        metrics.addWidget(self.create_metric("ATENDIMENTOS HOJE", "—", "Aguardando integração"))
-        metrics.addWidget(self.create_metric("STATUS DO SERVIÇO", "Local", "Interface em desenvolvimento"))
+        metrics.addWidget(self.create_metric(
+            "SESSÕES ATIVAS", "0", "Nenhuma conexão"
+        ))
+        metrics.addWidget(self.create_metric(
+            "ATENDIMENTOS HOJE", "0", "Iniciados hoje"
+        ))
+        metrics.addWidget(self.create_metric(
+            "STATUS DO SERVIÇO", "Ativo", "Monitoramento local"
+        ))
 
         layout.addLayout(metrics)
 
@@ -406,27 +427,24 @@ class MainWindow(QMainWindow):
         quick_card.setObjectName("panel")
         quick_layout = QHBoxLayout(quick_card)
         quick_layout.setContentsMargins(20, 18, 20, 18)
-        quick_layout.setSpacing(16)
 
         quick_text = QVBoxLayout()
         quick_title = QLabel("Nova conexão remota")
         quick_title.setObjectName("cardTitle")
 
         quick_description = QLabel(
-            "A área de conexão será integrada ao mecanismo RustDesk."
+            "Inicie um atendimento utilizando o ID RustDesk do cliente."
         )
         quick_description.setObjectName("mutedText")
         quick_description.setWordWrap(True)
 
         quick_text.addWidget(quick_title)
         quick_text.addWidget(quick_description)
-
         quick_layout.addLayout(quick_text)
         quick_layout.addStretch()
 
         connection_button = QPushButton("Ir para conexões")
         connection_button.setObjectName("primaryButton")
-        connection_button.setCursor(Qt.CursorShape.PointingHandCursor)
         connection_button.clicked.connect(lambda: self.show_page(1))
         quick_layout.addWidget(connection_button)
 
@@ -436,17 +454,10 @@ class MainWindow(QMainWindow):
         activity_title.setObjectName("sectionEyebrow")
         layout.addWidget(activity_title)
 
-        activity = QFrame()
-        activity.setObjectName("panel")
-        activity_layout = QVBoxLayout(activity)
-        activity_layout.setContentsMargins(20, 22, 20, 22)
-
-        empty = QLabel("Nenhum atendimento registrado ainda.")
-        empty.setObjectName("mutedText")
-        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        activity_layout.addWidget(empty)
-        layout.addWidget(activity, 1)
+        self.dashboard_table = self.criar_tabela([
+            "Cliente", "ID RustDesk", "Início", "Status"
+        ])
+        layout.addWidget(self.dashboard_table, 1)
 
         return page
 
@@ -472,7 +483,233 @@ class MainWindow(QMainWindow):
         layout.addWidget(value_label)
         layout.addWidget(description_label)
 
+        self.metric_labels[title] = {
+            "value": value_label,
+            "description": description_label,
+        }
+
         return card
+
+    def criar_tabela(self, colunas):
+        tabela = QTableWidget(0, len(colunas))
+        tabela.setHorizontalHeaderLabels(colunas)
+        tabela.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        tabela.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        tabela.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        tabela.setAlternatingRowColors(True)
+        tabela.setShowGrid(False)
+        tabela.verticalHeader().setVisible(False)
+        tabela.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        tabela.setMinimumHeight(220)
+        return tabela
+
+    def build_atendimentos_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(14)
+
+        descricao = QLabel(
+            "Acompanhamento das conexões remotas em andamento."
+        )
+        descricao.setObjectName("mutedText")
+        layout.addWidget(descricao)
+
+        self.atendimentos_table = self.criar_tabela([
+            "Cliente", "ID RustDesk", "Sistema operacional",
+            "Conexão", "Início", "Duração", "Status"
+        ])
+        layout.addWidget(self.atendimentos_table, 1)
+
+        return page
+
+    def build_historico_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(14)
+
+        descricao = QLabel(
+            "Registro dos atendimentos finalizados ou interrompidos."
+        )
+        descricao.setObjectName("mutedText")
+        layout.addWidget(descricao)
+
+        self.historico_table = self.criar_tabela([
+            "Cliente", "ID RustDesk", "Sistema operacional",
+            "Início", "Encerramento", "Duração", "Status"
+        ])
+        layout.addWidget(self.historico_table, 1)
+
+        return page
+
+    @staticmethod
+    def formatar_data(valor):
+        if not valor:
+            return "—"
+
+        try:
+            return datetime.fromisoformat(valor).astimezone().strftime(
+                "%d/%m/%Y %H:%M:%S"
+            )
+        except (ValueError, TypeError):
+            return str(valor)
+
+    @staticmethod
+    def formatar_duracao(segundos):
+        segundos = max(0, int(segundos or 0))
+        horas, resto = divmod(segundos, 3600)
+        minutos, segundos = divmod(resto, 60)
+        return f"{horas:02d}:{minutos:02d}:{segundos:02d}"
+
+    def preencher_tabela(self, tabela, registros, colunas):
+        tabela.setRowCount(len(registros))
+
+        for linha, registro in enumerate(registros):
+            for coluna, chave in enumerate(colunas):
+                valor = registro.get(chave, "")
+                item = QTableWidgetItem(str(valor or "—"))
+
+                if chave == "inicio":
+                    item.setData(
+                        Qt.ItemDataRole.UserRole,
+                        registro.get("inicio")
+                    )
+
+                tabela.setItem(linha, coluna, item)
+
+    def atualizar_dados_interface(self):
+        ativos = self.banco_atendimentos.listar_em_andamento()
+        historico = self.banco_atendimentos.listar_atendimentos()
+
+        total_ativos = len(ativos)
+        hoje = self.banco_atendimentos.contar_atendimentos_hoje()
+
+        self.metric_labels["SESSÕES ATIVAS"]["value"].setText(
+            str(total_ativos)
+        )
+        self.metric_labels["SESSÕES ATIVAS"]["description"].setText(
+            "Nenhuma conexão" if total_ativos == 0
+            else f"{total_ativos} conexão(ões) em andamento"
+        )
+
+        self.metric_labels["ATENDIMENTOS HOJE"]["value"].setText(
+            str(hoje)
+        )
+        self.metric_labels["ATENDIMENTOS HOJE"]["description"].setText(
+            "Iniciados na data de hoje"
+        )
+
+        linhas_ativos = []
+        for registro in ativos:
+            linhas_ativos.append({
+                "peer_name": registro["peer_name"] or "Cliente sem nome",
+                "peer_id": registro["peer_id"],
+                "peer_platform": registro.get("peer_platform") or "Não informado",
+                "connection_id": registro["connection_id"],
+                "inicio": registro["inicio"],
+                "duracao": self.duracao_atendimento(registro["inicio"]),
+                "status": "Em andamento",
+            })
+
+        self.atendimentos_table.setRowCount(len(linhas_ativos))
+
+        for linha, registro in enumerate(linhas_ativos):
+            valores = [
+                registro["peer_name"],
+                registro["peer_id"],
+                registro["peer_platform"],
+                registro["connection_id"],
+                self.formatar_data(registro["inicio"]),
+                registro["duracao"],
+                registro["status"],
+            ]
+
+            for coluna, valor in enumerate(valores):
+                item = QTableWidgetItem(str(valor))
+                if coluna == 4:
+                    item.setData(
+                        Qt.ItemDataRole.UserRole,
+                        registro["inicio"]
+                    )
+                self.atendimentos_table.setItem(linha, coluna, item)
+
+        encerrados = [
+            registro for registro in historico
+            if registro["status"] != "em_andamento"
+        ]
+
+        self.historico_table.setRowCount(len(encerrados))
+
+        for linha, registro in enumerate(encerrados):
+            valores = [
+                registro["peer_name"] or "Cliente sem nome",
+                registro["peer_id"],
+                registro.get("peer_platform") or "Não informado",
+                self.formatar_data(registro["inicio"]),
+                self.formatar_data(registro["fim"]),
+                self.formatar_duracao(registro["duracao_segundos"]),
+                "Finalizado" if registro["status"] == "finalizado"
+                else "Interrompido",
+            ]
+
+            for coluna, valor in enumerate(valores):
+                self.historico_table.setItem(
+                    linha, coluna, QTableWidgetItem(str(valor))
+                )
+
+        recentes = historico[:5]
+        self.dashboard_table.setRowCount(len(recentes))
+
+        for linha, registro in enumerate(recentes):
+            status = {
+                "em_andamento": "Em andamento",
+                "finalizado": "Finalizado",
+                "interrompido": "Interrompido",
+            }.get(registro["status"], registro["status"])
+
+            valores = [
+                registro["peer_name"] or "Cliente sem nome",
+                registro["peer_id"],
+                self.formatar_data(registro["inicio"]),
+                status,
+            ]
+
+            for coluna, valor in enumerate(valores):
+                self.dashboard_table.setItem(
+                    linha, coluna, QTableWidgetItem(str(valor))
+                )
+
+        self.atualizar_duracoes_ativas()
+
+    def duracao_atendimento(self, inicio):
+        try:
+            data_inicio = datetime.fromisoformat(inicio)
+            agora = datetime.now(data_inicio.tzinfo)
+            segundos = (agora - data_inicio).total_seconds()
+            return self.formatar_duracao(segundos)
+        except (ValueError, TypeError):
+            return "00:00:00"
+
+    def atualizar_duracoes_ativas(self):
+        for linha in range(self.atendimentos_table.rowCount()):
+            item_inicio = self.atendimentos_table.item(linha, 3)
+            item_duracao = self.atendimentos_table.item(linha, 4)
+
+            if item_inicio is None or item_duracao is None:
+                continue
+
+            inicio = item_inicio.data(Qt.ItemDataRole.UserRole)
+            if inicio:
+                item_duracao.setText(self.duracao_atendimento(inicio))
 
     def build_connections_page(self):
         page = QWidget()
@@ -827,11 +1064,22 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Maxcast Assist")
 
-    window = MainWindow()
-    window.show()
+    diretorio_dados = Path.home() / ".local" / "share" / "maxcast-assist"
+    diretorio_dados.mkdir(parents=True, exist_ok=True)
 
-    sys.exit(app.exec())
+    bloqueio = QLockFile(str(diretorio_dados / "maxcast-assist.lock"))
+
+    if not bloqueio.tryLock(100):
+        print("O Maxcast Assist já está em execução ou não foi possível obter o bloqueio.")
+        return 1
+
+    try:
+        window = MainWindow()
+        window.show()
+        return app.exec()
+    finally:
+        bloqueio.unlock()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

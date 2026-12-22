@@ -40,6 +40,7 @@ class BancoAtendimentos:
                     connection_id INTEGER NOT NULL,
                     peer_id TEXT NOT NULL,
                     peer_name TEXT NOT NULL DEFAULT '',
+                    peer_platform TEXT NOT NULL DEFAULT '',
                     tecnico TEXT NOT NULL DEFAULT '',
                     inicio TEXT NOT NULL,
                     fim TEXT,
@@ -54,6 +55,19 @@ class BancoAtendimentos:
                 )
             """)
 
+            colunas = {
+                coluna["name"]
+                for coluna in conexao.execute(
+                    "PRAGMA table_info(atendimentos)"
+                ).fetchall()
+            }
+
+            if "peer_platform" not in colunas:
+                conexao.execute("""
+                    ALTER TABLE atendimentos
+                    ADD COLUMN peer_platform TEXT NOT NULL DEFAULT ''
+                """)
+
             conexao.execute("""
                 CREATE INDEX IF NOT EXISTS idx_atendimentos_inicio
                 ON atendimentos(inicio)
@@ -66,7 +80,8 @@ class BancoAtendimentos:
             """)
 
     def iniciar_atendimento(
-        self, connection_id, peer_id, peer_name="", tecnico=""
+        self, connection_id, peer_id, peer_name="",
+        peer_platform="", tecnico=""
     ):
         if not isinstance(connection_id, int) or connection_id <= 0:
             raise ValueError("ID de conexão inválido.")
@@ -86,11 +101,13 @@ class BancoAtendimentos:
             cursor = conexao.execute("""
                 INSERT INTO atendimentos (
                     connection_id, peer_id, peer_name,
-                    tecnico, inicio, status
+                    peer_platform, tecnico, inicio, status
                 )
-                VALUES (?, ?, ?, ?, ?, 'em_andamento')
-            """, (connection_id, str(peer_id), str(peer_name),
-                  str(tecnico), agora))
+                VALUES (?, ?, ?, ?, ?, ?, 'em_andamento')
+            """, (
+                connection_id, str(peer_id), str(peer_name),
+                str(peer_platform), str(tecnico), agora
+            ))
 
             return cursor.lastrowid
 
@@ -152,6 +169,18 @@ class BancoAtendimentos:
             """, (limite,)).fetchall()
 
             return [dict(registro) for registro in registros]
+
+    def contar_atendimentos_hoje(self):
+        hoje = self._agora().date().isoformat()
+
+        with self._conectar() as conexao:
+            resultado = conexao.execute("""
+                SELECT COUNT(*) AS total
+                FROM atendimentos
+                WHERE substr(inicio, 1, 10) = ?
+            """, (hoje,)).fetchone()
+
+            return resultado["total"]
 
     def listar_em_andamento(self):
         with self._conectar() as conexao:

@@ -17,6 +17,7 @@ class EventoIPC:
     connection_id: int
     peer_id: str = ""
     peer_name: str = ""
+    peer_platform: str = ""
 
 
 def interpretar_evento(mensagem):
@@ -54,8 +55,12 @@ def interpretar_evento(mensagem):
 
     peer_id = dados.get("peer_id", "")
     peer_name = dados.get("peer_name", "")
+    peer_platform = dados.get("peer_platform", "")
 
-    if not isinstance(peer_id, str) or not isinstance(peer_name, str):
+    if not all(
+        isinstance(valor, str)
+        for valor in (peer_id, peer_name, peer_platform)
+    ):
         raise ValueError("Dados do dispositivo remoto inválidos.")
 
     return EventoIPC(
@@ -63,6 +68,7 @@ def interpretar_evento(mensagem):
         connection_id=identificador,
         peer_id=peer_id,
         peer_name=peer_name,
+        peer_platform=peer_platform,
     )
 
 class ServidorIPC:

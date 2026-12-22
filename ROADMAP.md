@@ -24,7 +24,7 @@ Desenvolver um aplicativo próprio de suporte remoto com identidade visual Maxca
 - [x] Implementar validação do ID remoto e tratamento de erros básicos de execução.
 - [x] Integrar a inicialização do RustDesk à aplicação, incluindo diretório de trabalho e ambiente de bibliotecas.
 - [x] Implementar no código-fonte do RustDesk o envio dos eventos `connected` e `disconnected` por socket Unix.
-- [x] Incluir `peer_id` e `peer_name` no evento `connected`.
+- [x] Incluir `peer_id`, `peer_name` e `peer_platform` no evento `connected`.
 - [x] Compilar o binário RustDesk modificado para Linux.
 - [x] Implementar o servidor IPC local no Maxcast Assist, com validação de mensagens e permissões restritas do socket.
 - [x] Criar testes automatizados para o protocolo IPC e seu servidor.
@@ -58,14 +58,14 @@ Desenvolver um aplicativo próprio de suporte remoto com identidade visual Maxca
 - [x] Testar bloqueio de conexão com o próprio ID e validação do ID remoto.
 - [ ] Validar múltiplas conexões remotas reais simultâneas.
 - [ ] Confirmar o recebimento dos eventos reais do binário modificado e associá-los às abas corretas.
-- [ ] Implementar persistência local dos atendimentos com SQLite.
-- [ ] Exibir atendimentos em andamento e histórico persistente.
+- [x] Implementar persistência local dos atendimentos com SQLite.
+- [x] Exibir atendimentos em andamento e histórico persistente.
 - [ ] Registrar início, fim, duração, identificação do dispositivo remoto e técnico responsável.
 - [ ] Implementar tratamento de sessões interrompidas por falha ou encerramento inesperado.
 - [ ] Refinar o fluxo de autorização explícita e a opção de encerramento pelo usuário atendido.
 - [ ] Definir se a visualização remota permanecerá na janela do RustDesk ou será incorporada ao Maxcast Assist.
 
-**Status:** interface desktop funcional, conexão remota integrada e gerenciamento visual de múltiplas sessões implementados. Os testes automatizados validam o comportamento da interface com eventos simulados. Persistência SQLite, teste real de sessões simultâneas e confirmação ponta a ponta dos eventos do binário modificado ainda não foram concluídos.
+**Status:** interface desktop funcional, conexão remota integrada, gerenciamento visual de múltiplas sessões e persistência SQLite implementados. As páginas Atendimentos e Histórico exibem os registros persistidos, incluindo o sistema operacional do dispositivo remoto. Os testes automatizados cobrem o banco, o IPC e a interface. A confirmação automática dos eventos em uma conexão RustDesk real e o teste de múltiplas sessões reais continuam pendentes.
 
 ## Fase 5 — Segurança e testes
 
@@ -97,11 +97,11 @@ Desenvolver um aplicativo próprio de suporte remoto com identidade visual Maxca
 
 ## Próximas tarefas
 
-1. Implementar o módulo SQLite e os testes unitários de criação, finalização e recuperação de atendimentos.
-2. Integrar os eventos `connected` e `disconnected` ao ciclo de vida dos registros, preservando sessões simultâneas independentes.
-3. Exibir dados persistidos nas páginas Atendimentos e Histórico.
-4. Recompilar e testar o binário RustDesk modificado em uma conexão real, confirmando `peer_id`, `peer_name` e os eventos de conexão/desconexão.
-5. Validar múltiplas sessões reais e o encerramento pelo usuário remoto.
+1. Confirmar em uma conexão RustDesk real o envio automático dos eventos `connected` e `disconnected` pelo socket IPC.
+2. Validar se `peer_id`, `peer_name` e `peer_platform` chegam corretamente e são persistidos no atendimento.
+3. Testar múltiplas conexões reais simultâneas e desconexões independentes.
+4. Validar persistência dos registros após reiniciar a aplicação e recuperação de atendimentos interrompidos.
+5. Completar os testes de encerramento pelo usuário remoto, duração do atendimento e identificação do técnico.
 
 ## Regra de desenvolvimento
 

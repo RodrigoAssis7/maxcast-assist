@@ -1,28 +1,35 @@
 import os
 import sys
+from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import ServidorIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
+from app.data.configuracoes import Configuracoes
+from app.ui.atividade import SecaoAtividadeRecente
+from app.ui.atendimentos import PaginaAtendimentos
+from app.ui.barra_sessoes import BarraSessoes
+from app.ui.configuracoes import PaginaConfiguracoes
+from app.ui.consulta_id import ConsultaIDThread  # noqa: F401  (reexportado)
+from app.ui.historico import PaginaHistorico
+from app.ui.icones_modulo import IconeModulo
+from app.ui.sobre import PaginaSobre
+from app.versao import VERSAO
 
 from pathlib import Path
-from datetime import datetime
-from PySide6.QtCore import Qt, Signal, QThread, QLockFile, QTimer
+from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
-    QAbstractItemView,
-    QHeaderView,
-    QTableWidget,
-    QTableWidgetItem,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QScrollArea,
     QPushButton,
-    QSizePolicy,
     QStackedWidget,
-    QTabWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -41,38 +48,38 @@ THEMES = {
         "orange": "#F28C28",
         "green": "#22C55E",
         "input": "#101827",
+        "activity_card": "#141F33",
+        "icon_bg": "#22314A",
+        "icon_border": "#2B3B52",
+        "toggle_off": "#2B3B52",
     },
     "light": {
-        "window": "#F3F6FA",
-        "sidebar": "#FFFFFF",
-        "surface": "#FFFFFF",
-        "surface_alt": "#EDF2F8",
-        "border": "#DCE4EE",
+        # Módulos acinzentados sobre fundo quase branco, para cada
+        # módulo se distinguir (sugestão do Rodrigo); cards internos
+        # brancos (activity_card) e campos brancos (input).
+        "window": "#F4F7FB",
+        "sidebar": "#EDF1F6",
+        "surface": "#E8EDF3",
+        "surface_alt": "#DCE5EF",
+        "border": "#C3D0DE",
         "text": "#172338",
-        "muted": "#64748B",
+        "muted": "#5B6B80",
         "blue": "#1769AA",
         "orange": "#E87920",
         "green": "#16A34A",
-        "input": "#F8FAFC",
+        "input": "#FFFFFF",
+        "activity_card": "#FFFFFF",
+        "icon_bg": "#FDEBD7",
+        "icon_border": "#F5D9B8",
+        "toggle_off": "#AFC3D8",
     },
 }
-
-
-class ConsultaIDThread(QThread):
-    sucesso = Signal(str)
-    falha = Signal(str)
-
-    def run(self):
-        try:
-            self.sucesso.emit(RustDesk.obter_id())
-        except RuntimeError as erro:
-            self.falha.emit(str(erro))
 
 
 class MainWindow(QMainWindow):
     evento_ipc_recebido = Signal(object)
 
-    def __init__(self, banco_atendimentos=None):
+    def __init__(self, banco_atendimentos=None, configuracoes=None):
         super().__init__()
 
         self.banco_atendimentos = (
@@ -80,8 +87,29 @@ class MainWindow(QMainWindow):
             if banco_atendimentos is not None
             else BancoAtendimentos()
         )
+        # Configurações ao lado do banco: em produção é a pasta de
+        # dados do app; em testes, a pasta temporária do banco.
+        if configuracoes is None:
+            pasta = Path(self.banco_atendimentos.caminho).parent
+            configuracoes = Configuracoes(pasta / "configuracoes.json")
+        elif not isinstance(configuracoes, Configuracoes):
+            configuracoes = Configuracoes(configuracoes)
+        self.config = configuracoes
+        RustDesk.definir_executavel(self.config.rustdesk_bin)
+        # Retenção do histórico aplicada na abertura (nunca apaga
+        # sessões ativas).
+        try:
+            self.banco_atendimentos.apagar_antigos(
+                self.config.retencao_historico
+            )
+        except (OSError, ValueError):
+            pass
 
-        self.current_theme = "dark"
+        self.preferencia_tema = self.config.tema
+        self.current_theme = self._resolver_tema(self.preferencia_tema)
+        self.icone_bandeja = None
+        self._saindo = False
+        self._avisou_bandeja = False
         self.navigation_buttons = []
         self.sessoes_ativas = {}
         self.servidor_ipc = None
@@ -96,6 +124,7 @@ class MainWindow(QMainWindow):
         self.resize(1380, 850)
 
         self.build_interface()
+        self._configurar_bandeja()
         self.evento_ipc_recebido.connect(self.processar_evento_ipc)
         self.iniciar_servidor_ipc()
         self.apply_theme()
@@ -136,8 +165,14 @@ class MainWindow(QMainWindow):
                 evento.peer_id,
                 evento.peer_name,
                 evento.peer_platform,
+                tecnico=self.config.tecnico,
             )
-            self.adicionar_sessao(evento.connection_id)
+            self._notificar_conexao(evento)
+            self.adicionar_sessao(
+                evento.connection_id,
+                evento.peer_name,
+                evento.peer_platform,
+            )
 
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(
@@ -167,50 +202,31 @@ class MainWindow(QMainWindow):
 
             self.atualizar_dados_interface()
 
-    def adicionar_sessao(self, connection_id):
+    def adicionar_sessao(self, connection_id, nome="", plataforma=""):
         if connection_id in self.sessoes_ativas:
             return
-
-        pagina = QWidget()
-        layout = QVBoxLayout(pagina)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
-
-        titulo = QLabel(f"Sessão remota {connection_id}")
-        titulo.setObjectName("cardTitle")
-
-        descricao = QLabel(
-            "Conexão estabelecida. A visualização remota "
-            "permanece na janela do RustDesk."
+        self.sessoes_ativas[connection_id] = {
+            "nome": nome or "",
+            "plataforma": plataforma or "",
+        }
+        self.barra_sessoes.adicionar_aba(
+            connection_id, nome, plataforma
         )
-        descricao.setObjectName("mutedText")
-        descricao.setWordWrap(True)
-
-        layout.addWidget(titulo)
-        layout.addWidget(descricao)
-        layout.addStretch()
-
-        self.sessoes_ativas[connection_id] = pagina
-        self.session_tabs.addTab(pagina, f"Sessão {connection_id}")
-        self.session_tabs.setCurrentWidget(pagina)
+        self.selecionar_sessao(connection_id)
         self.atualizar_status_sessoes()
 
     def remover_sessao(self, connection_id):
-        pagina = self.sessoes_ativas.pop(connection_id, None)
-        if pagina is None:
+        if self.sessoes_ativas.pop(connection_id, None) is None:
             return
-
-        indice = self.session_tabs.indexOf(pagina)
-        if indice >= 0:
-            self.session_tabs.removeTab(indice)
-
-        pagina.deleteLater()
+        # A aba some; se era a selecionada, a barra seleciona outra
+        # sessão restante (sem desconectar nenhuma).
+        selecionada = self.barra_sessoes.remover_aba(connection_id)
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.selecionar_sessao(selecionada)
         self.atualizar_status_sessoes()
 
     def atualizar_status_sessoes(self):
         quantidade = len(self.sessoes_ativas)
-        self.session_tabs.setVisible(quantidade > 0)
-
         if quantidade == 0:
             self.session_status.setText("Nenhuma sessão ativa")
         elif quantidade == 1:
@@ -221,6 +237,22 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event):
+        if (
+            not self._saindo
+            and self.config.minimizar_para_bandeja
+            and self.icone_bandeja is not None
+            and self.icone_bandeja.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._avisou_bandeja:
+                self._avisou_bandeja = True
+                self.icone_bandeja.showMessage(
+                    "Maxcast Assist",
+                    "Continuo rodando na bandeja, com as sessões ativas.",
+                )
+            return
+
         if self.servidor_ipc is not None:
             self.servidor_ipc.encerrar()
             self.servidor_ipc = None
@@ -253,32 +285,20 @@ class MainWindow(QMainWindow):
         header = self.build_header()
         content_layout.addWidget(header)
 
-        self.session_tabs = QTabWidget()
-        self.session_tabs.setObjectName("sessionTabs")
-        self.session_tabs.setTabsClosable(False)
-        self.session_tabs.setMovable(True)
-        self.session_tabs.setDocumentMode(True)
-        self.session_tabs.hide()
-        content_layout.addWidget(self.session_tabs)
-
-        self.session_placeholder = QFrame()
-        self.session_placeholder.setObjectName("sessionPlaceholder")
-        self.session_placeholder.setFixedHeight(42)
-
-        session_layout = QHBoxLayout(self.session_placeholder)
-        session_layout.setContentsMargins(14, 0, 14, 0)
-
-        session_label = QLabel("SESSÕES REMOTAS")
-        session_label.setObjectName("sectionEyebrow")
-
-        self.session_status = QLabel("Nenhuma sessão ativa")
-        self.session_status.setObjectName("mutedText")
-
-        session_layout.addWidget(session_label)
-        session_layout.addStretch()
-        session_layout.addWidget(self.session_status)
-
-        content_layout.addWidget(self.session_placeholder)
+        # Barra de abas de sessões: home + nova conexão + uma aba
+        # por conexão ativa, visível em todas as telas principais.
+        self.barra_sessoes = BarraSessoes(THEMES[self.current_theme])
+        self.barra_sessoes.home_solicitada.connect(
+            lambda: self.show_page(0)
+        )
+        self.barra_sessoes.nova_conexao_solicitada.connect(
+            lambda: self.show_page(1)
+        )
+        self.barra_sessoes.sessao_selecionada.connect(
+            self.selecionar_sessao
+        )
+        self.session_status = self.barra_sessoes.status_label
+        content_layout.addWidget(self.barra_sessoes)
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_dashboard())
@@ -286,8 +306,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.build_connections_page())
         self.pages.addWidget(self.build_atendimentos_page())
         self.pages.addWidget(self.build_historico_page())
-        self.pages.addWidget(self.build_placeholder_page("Configurações"))
-        self.pages.addWidget(self.build_placeholder_page("Sobre"))
+        self.pages.addWidget(self.build_configuracoes_page())
+        self.pages.addWidget(self.build_sobre_page())
 
         content_layout.addWidget(self.pages, 1)
         root_layout.addWidget(content, 1)
@@ -301,12 +321,11 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(18, 24, 18, 20)
         layout.setSpacing(8)
 
-        brand = QLabel(
-            '<span style="color:#F28C28">MAX</span>'
-            '<span style="color:#FFFFFF">CAST</span>'
-        )
-        brand.setObjectName("brand")
-        layout.addWidget(brand)
+        # Texto montado em apply_theme: "CAST" acompanha a cor do
+        # texto para não sumir no tema claro (branco sobre branco).
+        self.brand_label = QLabel()
+        self.brand_label.setObjectName("brand")
+        layout.addWidget(self.brand_label)
 
         subtitle = QLabel("ASSIST")
         subtitle.setObjectName("brandSubtitle")
@@ -364,6 +383,7 @@ class MainWindow(QMainWindow):
 
         description = QLabel("Central de operações e suporte remoto")
         description.setObjectName("mutedText")
+        self.page_description = description
 
         title_area.addWidget(self.page_title)
         title_area.addWidget(description)
@@ -382,52 +402,79 @@ class MainWindow(QMainWindow):
     def build_dashboard(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setContentsMargins(0, 4, 4, 0)
         layout.setSpacing(18)
 
         welcome = QFrame()
         welcome.setObjectName("welcomePanel")
-        welcome_layout = QVBoxLayout(welcome)
+        welcome_layout = QHBoxLayout(welcome)
         welcome_layout.setContentsMargins(24, 20, 24, 20)
+        welcome_layout.setSpacing(16)
 
-        welcome_title = QLabel("Bem-vindo ao Maxcast Assist")
-        welcome_title.setObjectName("welcomeTitle")
+        self.icone_boas_vindas = IconeModulo(
+            "radio", THEMES[self.current_theme]
+        )
+        welcome_layout.addWidget(
+            self.icone_boas_vindas, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
+        welcome_textos = QVBoxLayout()
+        welcome_textos.setSpacing(4)
+        self.welcome_title = QLabel("Bem-vindo ao Maxcast Assist")
+        self.welcome_title.setObjectName("welcomeTitle")
         welcome_text = QLabel(
             "Gerencie conexões remotas e acompanhe seus atendimentos "
             "em um único lugar."
         )
         welcome_text.setObjectName("mutedText")
         welcome_text.setWordWrap(True)
-
-        welcome_layout.addWidget(welcome_title)
-        welcome_layout.addWidget(welcome_text)
+        welcome_textos.addWidget(self.welcome_title)
+        welcome_textos.addWidget(welcome_text)
+        welcome_layout.addLayout(welcome_textos, 1)
         layout.addWidget(welcome)
+        self.atualizar_boas_vindas()
 
         self.metric_labels = {}
         metrics = QHBoxLayout()
         metrics.setSpacing(14)
 
         metrics.addWidget(self.create_metric(
-            "SESSÕES ATIVAS", "0", "Nenhuma conexão"
+            "SESSÕES ATIVAS", "0", "Nenhuma conexão", "monitores"
         ))
         metrics.addWidget(self.create_metric(
-            "ATENDIMENTOS HOJE", "0", "Iniciados hoje"
+            "ATENDIMENTOS HOJE", "0", "Iniciados hoje", "calendario"
         ))
         metrics.addWidget(self.create_metric(
-            "STATUS DO SERVIÇO", "Ativo", "Monitoramento local"
+            "STATUS DO SERVIÇO", "Ativo", "Monitoramento local",
+            "pulso", pill="Ativo",
         ))
 
         layout.addLayout(metrics)
 
+        acesso_linha = QHBoxLayout()
+        acesso_linha.setSpacing(7)
+        self.icone_acesso_rapido = IconeModulo(
+            "raio", THEMES[self.current_theme],
+            tamanho=16, quadradinho=False,
+        )
+        acesso_linha.addWidget(self.icone_acesso_rapido)
         section_title = QLabel("ACESSO RÁPIDO")
         section_title.setObjectName("sectionEyebrow")
-        layout.addWidget(section_title)
+        acesso_linha.addWidget(section_title)
+        acesso_linha.addStretch()
+        layout.addLayout(acesso_linha)
 
         quick_card = QFrame()
         quick_card.setObjectName("panel")
         quick_layout = QHBoxLayout(quick_card)
         quick_layout.setContentsMargins(20, 18, 20, 18)
+        quick_layout.setSpacing(16)
+        self.icone_nova_conexao = IconeModulo(
+            "conexao", THEMES[self.current_theme]
+        )
+        quick_layout.addWidget(
+            self.icone_nova_conexao, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
         quick_text = QVBoxLayout()
         quick_title = QLabel("Nova conexão remota")
@@ -451,239 +498,123 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(quick_card)
 
-        activity_title = QLabel("ATIVIDADE RECENTE")
-        activity_title.setObjectName("sectionEyebrow")
-        layout.addWidget(activity_title)
+        activity_panel = QFrame()
+        activity_panel.setObjectName("panel")
+        activity_layout = QVBoxLayout(activity_panel)
+        activity_layout.setContentsMargins(20, 18, 20, 20)
+        activity_layout.setSpacing(0)
 
-        self.dashboard_scroll = QScrollArea()
-        self.dashboard_scroll.setWidgetResizable(True)
-        self.dashboard_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.dashboard_scroll.setHorizontalScrollBarPolicy(
+        self.activity_section = SecaoAtividadeRecente(
+            THEMES[self.current_theme]
+        )
+        self.activity_section.historico_solicitado.connect(
+            lambda: self.show_page(3)
+        )
+        activity_layout.addWidget(self.activity_section)
+        layout.addWidget(activity_panel)
+        layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
+        scroll.setWidget(page)
+        return scroll
 
-        self.dashboard_activity = QWidget()
-        self.dashboard_activity_layout = QVBoxLayout(
-            self.dashboard_activity
-        )
-        self.dashboard_activity_layout.setContentsMargins(0, 0, 4, 0)
-        self.dashboard_activity_layout.setSpacing(10)
-
-        self.dashboard_scroll.setWidget(self.dashboard_activity)
-        layout.addWidget(self.dashboard_scroll, 1)
-
-        return page
-
-    def create_metric(self, title, value, description):
+    def create_metric(self, title, value, description, icone=None,
+                      pill=None):
         card = QFrame()
         card.setObjectName("panel")
         card.setMinimumHeight(116)
 
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 15, 18, 15)
-        layout.setSpacing(5)
+        layout.setSpacing(8)
 
+        topo = QHBoxLayout()
+        topo.setSpacing(14)
+        icone_widget = None
+        if icone:
+            icone_widget = IconeModulo(
+                icone, THEMES[self.current_theme]
+            )
+            topo.addWidget(
+                icone_widget, 0, Qt.AlignmentFlag.AlignVCenter
+            )
+
+        textos = QVBoxLayout()
+        textos.setSpacing(2)
         title_label = QLabel(title)
         title_label.setObjectName("sectionEyebrow")
-
         value_label = QLabel(value)
         value_label.setObjectName("metricValue")
+        textos.addWidget(title_label)
+        textos.addWidget(value_label)
+        topo.addLayout(textos)
+        topo.addStretch()
+
+        pill_label = None
+        if pill:
+            pill_label = QLabel(f"●  {pill}")
+            pill_label.setObjectName("metricPill")
+            topo.addWidget(
+                pill_label, 0, Qt.AlignmentFlag.AlignTop
+            )
+        layout.addLayout(topo)
 
         description_label = QLabel(description)
         description_label.setObjectName("mutedText")
-
-        layout.addWidget(title_label)
-        layout.addWidget(value_label)
         layout.addWidget(description_label)
 
         self.metric_labels[title] = {
             "value": value_label,
             "description": description_label,
+            "pill": pill_label,
+            "icone": icone_widget,
         }
 
         return card
 
-    def criar_tabela(self, colunas):
-        tabela = QTableWidget(0, len(colunas))
-        tabela.setHorizontalHeaderLabels(colunas)
-        tabela.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
-        tabela.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        tabela.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        tabela.setAlternatingRowColors(True)
-        tabela.setShowGrid(False)
-        tabela.verticalHeader().setVisible(False)
-        tabela.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Stretch
-        )
-        tabela.setMinimumHeight(220)
-        return tabela
+    def atualizar_boas_vindas(self):
+        """Saudação com o nome do técnico salvo nas Configurações."""
+        if not hasattr(self, "welcome_title"):
+            return
+        nome = (getattr(self.config, "tecnico", "") or "").strip()
+        if nome:
+            self.welcome_title.setText(f"Bem-vindo, {nome}")
+        else:
+            self.welcome_title.setText("Bem-vindo ao Maxcast Assist")
 
     def build_atendimentos_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(14)
-
-        descricao = QLabel(
-            "Acompanhamento das conexões remotas em andamento."
+        self.atendimentos_page = PaginaAtendimentos(
+            THEMES[self.current_theme]
         )
-        descricao.setObjectName("mutedText")
-        layout.addWidget(descricao)
+        self.atendimentos_page.sessao_selecionada.connect(
+            self.selecionar_sessao
+        )
+        return self.atendimentos_page
 
-        self.atendimentos_table = self.criar_tabela([
-            "Cliente", "ID RustDesk", "Sistema operacional",
-            "Conexão", "Início", "Duração", "Status"
-        ])
-        layout.addWidget(self.atendimentos_table, 1)
+    def selecionar_sessao(self, connection_id):
+        """Navega para a sessão clicada, sem desconectar as outras.
 
-        return page
+        Sincroniza a aba na barra de sessões e o card em
+        Atendimentos. PONTO DE EXTENSÃO: trazer a janela remota do
+        RustDesk daquela sessão para frente ainda não é possível —
+        não há comando IPC no RustDesk modificado nem controle de
+        janela do SO no código. Quando existir, ligue-o aqui.
+        """
+        if hasattr(self, "barra_sessoes"):
+            self.barra_sessoes.selecionar(connection_id)
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.selecionar_sessao(connection_id)
 
     def build_historico_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(14)
-
-        descricao = QLabel(
-            "Registro dos atendimentos finalizados ou interrompidos."
+        self.historico_page = PaginaHistorico(
+            THEMES[self.current_theme]
         )
-        descricao.setObjectName("mutedText")
-        layout.addWidget(descricao)
-
-        self.historico_table = self.criar_tabela([
-            "Cliente", "ID RustDesk", "Sistema operacional",
-            "Início", "Encerramento", "Duração", "Status"
-        ])
-        layout.addWidget(self.historico_table, 1)
-
-        return page
-
-    @staticmethod
-    def formatar_data(valor):
-        if not valor:
-            return "—"
-
-        try:
-            return datetime.fromisoformat(valor).astimezone().strftime(
-                "%d/%m/%Y %H:%M:%S"
-            )
-        except (ValueError, TypeError):
-            return str(valor)
-
-    @staticmethod
-    def formatar_duracao(segundos):
-        segundos = max(0, int(segundos or 0))
-        horas, resto = divmod(segundos, 3600)
-        minutos, segundos = divmod(resto, 60)
-        return f"{horas:02d}:{minutos:02d}:{segundos:02d}"
-
-    def preencher_tabela(self, tabela, registros, colunas):
-        tabela.setRowCount(len(registros))
-
-        for linha, registro in enumerate(registros):
-            for coluna, chave in enumerate(colunas):
-                valor = registro.get(chave, "")
-                item = QTableWidgetItem(str(valor or "—"))
-
-                if chave == "inicio":
-                    item.setData(
-                        Qt.ItemDataRole.UserRole,
-                        registro.get("inicio")
-                    )
-
-                tabela.setItem(linha, coluna, item)
-
-    def criar_cartao_atividade(self, registro):
-        card = QFrame()
-        card.setObjectName("activityCard")
-        card.setMinimumHeight(88)
-
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(14)
-
-        plataforma = (
-            registro.get("peer_platform") or "Não informado"
-        ).strip()
-
-        sistema = plataforma.lower()
-        if "windows" in sistema:
-            sigla = "WIN"
-        elif "mac" in sistema or "darwin" in sistema:
-            sigla = "MAC"
-        elif "linux" in sistema:
-            sigla = "LIN"
-        else:
-            sigla = "PC"
-
-        os_label = QLabel(sigla)
-        os_label.setObjectName("activityOS")
-        os_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        os_label.setFixedSize(42, 42)
-        layout.addWidget(os_label)
-
-        detalhes = QVBoxLayout()
-        detalhes.setSpacing(4)
-
-        nome = QLabel(
-            registro.get("peer_name") or "Cliente sem nome"
-        )
-        nome.setObjectName("activityName")
-
-        identificador = QLabel(
-            f'ID RustDesk: {registro.get("peer_id") or "—"}'
-            f'  •  {plataforma}'
-        )
-        identificador.setObjectName("activityMeta")
-
-        detalhes.addWidget(nome)
-        detalhes.addWidget(identificador)
-        layout.addLayout(detalhes, 1)
-
-        informacoes = QVBoxLayout()
-        informacoes.setSpacing(4)
-
-        status = registro.get("status", "")
-        status_config = {
-            "em_andamento": ("Em andamento", "activityBadgeActive"),
-            "finalizado": ("Finalizado", "activityBadgeDone"),
-            "interrompido": ("Interrompido", "activityBadgeInterrupted"),
-        }
-        texto_status, estilo_status = status_config.get(
-            status, (status or "Desconhecido", "activityBadgeDone")
-        )
-
-        badge = QLabel(texto_status)
-        badge.setObjectName(estilo_status)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        inicio = QLabel(self.formatar_data(registro.get("inicio")))
-        inicio.setObjectName("activityMeta")
-        inicio.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        if status == "em_andamento":
-            duracao = self.duracao_atendimento(registro.get("inicio"))
-        else:
-            duracao = self.formatar_duracao(
-                registro.get("duracao_segundos")
-            )
-
-        tempo = QLabel(f"Duração: {duracao}")
-        tempo.setObjectName("activityMeta")
-        tempo.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        informacoes.addWidget(badge, alignment=Qt.AlignmentFlag.AlignRight)
-        informacoes.addWidget(inicio)
-        informacoes.addWidget(tempo)
-        layout.addLayout(informacoes)
-
-        return card
+        return self.historico_page
 
     def atualizar_dados_interface(self):
         ativos = self.banco_atendimentos.listar_em_andamento()
@@ -707,106 +638,49 @@ class MainWindow(QMainWindow):
             "Iniciados na data de hoje"
         )
 
-        linhas_ativos = []
-        for registro in ativos:
-            linhas_ativos.append({
-                "peer_name": registro["peer_name"] or "Cliente sem nome",
-                "peer_id": registro["peer_id"],
-                "peer_platform": registro.get("peer_platform") or "Não informado",
-                "connection_id": registro["connection_id"],
-                "inicio": registro["inicio"],
-                "duracao": self.duracao_atendimento(registro["inicio"]),
-                "status": "Em andamento",
-            })
+        self.atendimentos_page.atualizar(
+            ativos, cores=THEMES[self.current_theme]
+        )
 
-        self.atendimentos_table.setRowCount(len(linhas_ativos))
+        self.historico_page.atualizar(
+            historico, cores=THEMES[self.current_theme]
+        )
 
-        for linha, registro in enumerate(linhas_ativos):
-            valores = [
-                registro["peer_name"],
-                registro["peer_id"],
-                registro["peer_platform"],
-                registro["connection_id"],
-                self.formatar_data(registro["inicio"]),
-                registro["duracao"],
-                registro["status"],
-            ]
+        self.activity_section.atualizar(
+            historico, cores=THEMES[self.current_theme]
+        )
 
-            for coluna, valor in enumerate(valores):
-                item = QTableWidgetItem(str(valor))
-                if coluna == 4:
-                    item.setData(
-                        Qt.ItemDataRole.UserRole,
-                        registro["inicio"]
-                    )
-                self.atendimentos_table.setItem(linha, coluna, item)
-
-        encerrados = [
-            registro for registro in historico
-            if registro["status"] != "em_andamento"
-        ]
-
-        self.historico_table.setRowCount(len(encerrados))
-
-        for linha, registro in enumerate(encerrados):
-            valores = [
-                registro["peer_name"] or "Cliente sem nome",
-                registro["peer_id"],
-                registro.get("peer_platform") or "Não informado",
-                self.formatar_data(registro["inicio"]),
-                self.formatar_data(registro["fim"]),
-                self.formatar_duracao(registro["duracao_segundos"]),
-                "Finalizado" if registro["status"] == "finalizado"
-                else "Interrompido",
-            ]
-
-            for coluna, valor in enumerate(valores):
-                self.historico_table.setItem(
-                    linha, coluna, QTableWidgetItem(str(valor))
-                )
-
-        recentes = historico[:5]
-
-        while self.dashboard_activity_layout.count():
-            item = self.dashboard_activity_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-
-        if recentes:
-            for registro in recentes:
-                self.dashboard_activity_layout.addWidget(
-                    self.criar_cartao_atividade(registro)
-                )
-        else:
-            vazio = QLabel("Nenhuma atividade registrada ainda.")
-            vazio.setObjectName("mutedText")
-            self.dashboard_activity_layout.addWidget(vazio)
-
-        self.dashboard_activity_layout.addStretch()
+        ativo = bool(
+            self.servidor_ipc is not None and self.servidor_ipc.ativo
+        )
+        self.metric_labels["STATUS DO SERVIÇO"]["value"].setText(
+            "Ativo" if ativo else "Inativo"
+        )
+        self.metric_labels["STATUS DO SERVIÇO"]["description"].setText(
+            "Monitoramento local" if ativo
+            else "Comunicação com o RustDesk indisponível"
+        )
+        pill = self.metric_labels["STATUS DO SERVIÇO"].get("pill")
+        if pill is not None:
+            pill.setText("●  Ativo" if ativo else "●  Inativo")
+            cor = THEMES[self.current_theme]["green"] if ativo \
+                else THEMES[self.current_theme]["muted"]
+            pill.setStyleSheet(
+                "background-color: rgba(34, 197, 94, 0.16);"
+                f" color: {cor}; border-radius: 10px;"
+                " padding: 4px 11px; font-size: 11px;"
+                " font-weight: 700;"
+            )
+        self.atualizar_boas_vindas()
+        if hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.atualizar_status_servico()
 
         self.atualizar_duracoes_ativas()
 
-    def duracao_atendimento(self, inicio):
-        try:
-            data_inicio = datetime.fromisoformat(inicio)
-            agora = datetime.now(data_inicio.tzinfo)
-            segundos = (agora - data_inicio).total_seconds()
-            return self.formatar_duracao(segundos)
-        except (ValueError, TypeError):
-            return "00:00:00"
-
     def atualizar_duracoes_ativas(self):
-        for linha in range(self.atendimentos_table.rowCount()):
-            item_inicio = self.atendimentos_table.item(linha, 3)
-            item_duracao = self.atendimentos_table.item(linha, 4)
-
-            if item_inicio is None or item_duracao is None:
-                continue
-
-            inicio = item_inicio.data(Qt.ItemDataRole.UserRole)
-            if inicio:
-                item_duracao.setText(self.duracao_atendimento(inicio))
+        # Tick de 1s: cronômetros dos cards de Atendimentos.
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.atualizar_cronometros()
 
     def build_connections_page(self):
         page = QWidget()
@@ -820,8 +694,16 @@ class MainWindow(QMainWindow):
         local_layout.setContentsMargins(24, 22, 24, 22)
         local_layout.setSpacing(12)
 
+        local_cabecalho = QHBoxLayout()
+        local_cabecalho.setSpacing(14)
+        self.icone_este_dispositivo = IconeModulo(
+            "dispositivo", THEMES[self.current_theme]
+        )
+        local_cabecalho.addWidget(self.icone_este_dispositivo)
         local_title = QLabel("ESTE DISPOSITIVO")
         local_title.setObjectName("sectionEyebrow")
+        local_cabecalho.addWidget(local_title)
+        local_cabecalho.addStretch()
 
         self.local_id_label = QLabel("Aguardando consulta...")
         self.local_id_label.setObjectName("cardTitle")
@@ -844,7 +726,7 @@ class MainWindow(QMainWindow):
         local_buttons.addWidget(self.copy_id_button)
         local_buttons.addStretch()
 
-        local_layout.addWidget(local_title)
+        local_layout.addLayout(local_cabecalho)
         local_layout.addWidget(self.local_id_label)
         local_layout.addWidget(self.local_status_label)
         local_layout.addLayout(local_buttons)
@@ -855,8 +737,16 @@ class MainWindow(QMainWindow):
         remote_layout.setContentsMargins(24, 22, 24, 22)
         remote_layout.setSpacing(14)
 
+        remote_cabecalho = QHBoxLayout()
+        remote_cabecalho.setSpacing(14)
+        self.icone_conectar = IconeModulo(
+            "conexao", THEMES[self.current_theme]
+        )
+        remote_cabecalho.addWidget(self.icone_conectar)
         remote_title = QLabel("CONECTAR A UM DISPOSITIVO")
         remote_title.setObjectName("sectionEyebrow")
+        remote_cabecalho.addWidget(remote_title)
+        remote_cabecalho.addStretch()
 
         remote_description = QLabel(
             "Digite o ID RustDesk do computador que receberá o suporte."
@@ -876,7 +766,7 @@ class MainWindow(QMainWindow):
         self.connection_feedback.setObjectName("mutedText")
         self.connection_feedback.setWordWrap(True)
 
-        remote_layout.addWidget(remote_title)
+        remote_layout.addLayout(remote_cabecalho)
         remote_layout.addWidget(remote_description)
         remote_layout.addWidget(self.remote_id_input)
         remote_layout.addWidget(self.connect_button)
@@ -896,28 +786,113 @@ class MainWindow(QMainWindow):
 
         return page
 
-    def build_placeholder_page(self, name):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
+    def build_configuracoes_page(self):
+        self.configuracoes_page = PaginaConfiguracoes(
+            THEMES[self.current_theme],
+            self.config,
+            self.banco_atendimentos,
+            servico_ativo=lambda: bool(
+                self.servidor_ipc is not None and self.servidor_ipc.ativo
+            ),
+            pasta_dados=Path(self.banco_atendimentos.caminho).parent,
+        )
+        self.configuracoes_page.tema_solicitado.connect(
+            self.definir_preferencia_tema
+        )
+        self.configuracoes_page.iniciar_sistema_solicitado.connect(
+            self._aplicar_iniciar_sistema
+        )
+        self.configuracoes_page.historico_alterado.connect(
+            self.atualizar_dados_interface
+        )
+        self.configuracoes_page.configuracao_alterada.connect(
+            self._configuracao_alterada
+        )
+        return self.configuracoes_page
 
-        panel = QFrame()
-        panel.setObjectName("panel")
-        panel_layout = QVBoxLayout(panel)
-        panel_layout.setContentsMargins(24, 24, 24, 24)
+    def _configuracao_alterada(self):
+        # Efeitos imediatos das configurações salvas na página.
+        RustDesk.definir_executavel(self.config.rustdesk_bin)
+        self._configurar_bandeja()
+        self.atualizar_boas_vindas()
 
-        title = QLabel(name)
-        title.setObjectName("cardTitle")
+    def _aplicar_iniciar_sistema(self, ativo):
+        try:
+            definir_iniciar_com_sistema(bool(ativo))
+        except (OSError, RuntimeError) as erro:
+            self.configuracoes_page.reverter_iniciar_sistema(
+                self.config.iniciar_com_sistema,
+                f"Não foi possível alterar o início com o sistema: {erro}",
+            )
+            return
+        self.config.atualizar(iniciar_com_sistema=bool(ativo))
 
-        description = QLabel("Esta seção será implementada nas próximas etapas.")
-        description.setObjectName("mutedText")
+    # -- bandeja do sistema -------------------------------------------
+    def _configurar_bandeja(self):
+        if self.icone_bandeja is not None:
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        pixmap = QPixmap(64, 64)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        pintor = QPainter(pixmap)
+        pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pintor.setPen(Qt.PenStyle.NoPen)
+        pintor.setBrush(QColor("#F28C28"))
+        pintor.drawRoundedRect(pixmap.rect(), 14, 14)
+        pintor.setPen(QColor("#FFFFFF"))
+        fonte = pintor.font()
+        fonte.setPixelSize(36)
+        fonte.setBold(True)
+        pintor.setFont(fonte)
+        pintor.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "M")
+        pintor.end()
 
-        panel_layout.addWidget(title)
-        panel_layout.addWidget(description)
-        panel_layout.addStretch()
+        self.icone_bandeja = QSystemTrayIcon(QIcon(pixmap), self)
+        self.icone_bandeja.setToolTip("Maxcast Assist")
+        menu = QMenu()
+        abrir = QAction("Abrir Maxcast Assist", self)
+        abrir.triggered.connect(self._mostrar_da_bandeja)
+        sair = QAction("Sair", self)
+        sair.triggered.connect(self._sair)
+        menu.addAction(abrir)
+        menu.addSeparator()
+        menu.addAction(sair)
+        self.icone_bandeja.setContextMenu(menu)
+        self.icone_bandeja.activated.connect(
+            lambda motivo: self._mostrar_da_bandeja()
+            if motivo == QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
+        self.icone_bandeja.show()
 
-        layout.addWidget(panel, 1)
-        return page
+    def _mostrar_da_bandeja(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _sair(self):
+        self._saindo = True
+        if self.icone_bandeja is not None:
+            self.icone_bandeja.hide()
+        self.close()
+        QApplication.quit()
+
+    def _notificar_conexao(self, evento):
+        if not self.config.avisar_conexao:
+            return
+        nome = evento.peer_name or evento.peer_id or "cliente"
+        if self.icone_bandeja is not None and self.icone_bandeja.isVisible():
+            self.icone_bandeja.showMessage(
+                "Cliente conectado",
+                f"{nome} iniciou uma sessão remota.",
+            )
+        # Sem bandeja, o aviso discreto é o feedback da tela de
+        # conexão / status de sessões, já atualizado no evento.
+
+    def build_sobre_page(self):
+        self.sobre_page = PaginaSobre(THEMES[self.current_theme])
+        return self.sobre_page
 
     def consultar_id_local(self):
         if (
@@ -980,20 +955,70 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
         if index == 1 and not self.id_local_consultado:
             self.consultar_id_local()
+        if index == 4 and hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.ao_exibir()
         self.page_title.setText(
             ("Dashboard", "Conexão Remota", "Atendimentos",
              "Histórico", "Configurações", "Sobre")[index]
+        )
+        self.page_description.setText(
+            {
+                4: "Preferências do Maxcast Assist neste computador.",
+                5: "O aplicativo, a Maxcast e onde pedir ajuda.",
+            }.get(index, "Central de operações e suporte remoto")
         )
 
         for button_index, button in enumerate(self.navigation_buttons):
             button.setChecked(button_index == index)
 
-    def toggle_theme(self):
-        self.current_theme = "light" if self.current_theme == "dark" else "dark"
+    @staticmethod
+    def _tema_do_sistema():
+        try:
+            esquema = QApplication.styleHints().colorScheme()
+        except (AttributeError, RuntimeError):
+            return "dark"
+        return "light" if esquema == Qt.ColorScheme.Light else "dark"
+
+    def _resolver_tema(self, preferencia):
+        if preferencia == "claro":
+            return "light"
+        if preferencia == "sistema":
+            return self._tema_do_sistema()
+        return "dark"
+
+    def definir_preferencia_tema(self, preferencia):
+        self.preferencia_tema = preferencia
+        self.config.atualizar(tema=preferencia)
+        self.current_theme = self._resolver_tema(preferencia)
         self.apply_theme()
+        if hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.sincronizar_tema(preferencia)
+
+    def toggle_theme(self):
+        # Botão do topo alterna claro/escuro e salva a preferência.
+        self.definir_preferencia_tema(
+            "claro" if self.current_theme == "dark" else "escuro"
+        )
 
     def apply_theme(self):
         c = THEMES[self.current_theme]
+
+        if hasattr(self, "brand_label"):
+            self.brand_label.setText(
+                f'<span style="color:{c["orange"]}">MAX</span>'
+                f'<span style="color:{c["text"]}">CAST</span>'
+            )
+        for atributo in (
+            "icone_boas_vindas", "icone_acesso_rapido",
+            "icone_nova_conexao", "icone_este_dispositivo",
+            "icone_conectar",
+        ):
+            icone = getattr(self, atributo, None)
+            if icone is not None:
+                icone.atualizar_tema(c)
+        for metrica in getattr(self, "metric_labels", {}).values():
+            if metrica.get("icone") is not None:
+                metrica["icone"].atualizar_tema(c)
 
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
@@ -1077,61 +1102,6 @@ class MainWindow(QMainWindow):
                 border-radius: 9px;
             }}
 
-            #activityCard {{
-                background-color: {c['surface']};
-                border: 1px solid {c['border']};
-                border-radius: 10px;
-            }}
-
-            #activityOS {{
-                background-color: {c['surface_alt']};
-                color: {c['orange']};
-                border: 1px solid {c['border']};
-                border-radius: 9px;
-                font-size: 11px;
-                font-weight: 800;
-            }}
-
-            #activityName {{
-                background: transparent;
-                color: {c['text']};
-                font-size: 14px;
-                font-weight: 700;
-            }}
-
-            #activityMeta {{
-                background: transparent;
-                color: {c['muted']};
-                font-size: 11px;
-            }}
-
-            #activityBadgeActive {{
-                background-color: #14532D;
-                color: #BBF7D0;
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-
-            #activityBadgeDone {{
-                background-color: {c['surface_alt']};
-                color: {c['green']};
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-
-            #activityBadgeInterrupted {{
-                background-color: #7F1D1D;
-                color: #FECACA;
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-
             #cardTitle {{
                 background: transparent;
                 font-size: 15px;
@@ -1142,6 +1112,15 @@ class MainWindow(QMainWindow):
                 background: transparent;
                 font-size: 25px;
                 font-weight: 750;
+            }}
+
+            #metricPill {{
+                background-color: rgba(34, 197, 94, 0.16);
+                color: {c['green']};
+                border-radius: 10px;
+                padding: 4px 11px;
+                font-size: 11px;
+                font-weight: 700;
             }}
 
             #mutedText {{
@@ -1176,7 +1155,7 @@ class MainWindow(QMainWindow):
             }}
 
             #secondaryButton {{
-                background-color: {c['surface']};
+                background-color: {c['input']};
                 color: {c['text']};
                 border: 1px solid {c['border']};
                 border-radius: 7px;
@@ -1185,6 +1164,28 @@ class MainWindow(QMainWindow):
 
             #secondaryButton:hover {{
                 background-color: {c['surface_alt']};
+            }}
+
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 0;
+            }}
+
+            QScrollBar::handle:vertical {{
+                background-color: {c['border']};
+                border-radius: 4px;
+                min-height: 36px;
+            }}
+
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {{
+                height: 0;
             }}
 
             QTabWidget::pane {{
@@ -1211,10 +1212,29 @@ class MainWindow(QMainWindow):
             "☀  Tema claro" if self.current_theme == "dark" else "☾  Tema escuro"
         )
 
+        if hasattr(self, "activity_section"):
+            self.activity_section.atualizar_tema(c)
+
+        if hasattr(self, "historico_page"):
+            self.historico_page.atualizar_tema(c)
+
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.atualizar_tema(c)
+
+        if hasattr(self, "barra_sessoes"):
+            self.barra_sessoes.atualizar_tema(c)
+
+        if hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.atualizar_tema(c)
+
+        if hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_tema(c)
+
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Maxcast Assist")
+    app.setApplicationVersion(VERSAO)
 
     diretorio_dados = Path.home() / ".local" / "share" / "maxcast-assist"
     diretorio_dados.mkdir(parents=True, exist_ok=True)

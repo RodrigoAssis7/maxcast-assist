@@ -191,3 +191,81 @@ class BancoAtendimentos:
             """).fetchall()
 
             return [dict(registro) for registro in registros]
+
+    # -- retenção e exportação (tela de Configurações) ---------------
+    def _limite_retencao(self, retencao, agora=None):
+        """Limite de início mantido, ou None para "nunca limpar".
+
+        Aceita as opções das Configurações ("diariamente", 10, 20,
+        30, 90, "nunca") e, por compatibilidade, qualquer número
+        positivo de dias. "diariamente" mantém só o dia atual.
+        """
+        from datetime import timedelta
+
+        if retencao in ("nunca", None):
+            return None
+        referencia = agora or self._agora()
+        if retencao == "diariamente":
+            return referencia.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).isoformat(timespec="seconds")
+        if (not isinstance(retencao, int)
+                or isinstance(retencao, bool) or retencao < 1):
+            raise ValueError("Retenção inválida.")
+        return (referencia - timedelta(days=retencao)).isoformat(
+            timespec="seconds"
+        )
+
+    def contar_antigos(self, retencao, agora=None):
+        """Finalizados/interrompidos fora da retenção escolhida."""
+        limite = self._limite_retencao(retencao, agora)
+        if limite is None:
+            return 0
+        with self._conectar() as conexao:
+            resultado = conexao.execute("""
+                SELECT COUNT(*) AS total FROM atendimentos
+                WHERE status != 'em_andamento' AND inicio < ?
+            """, (limite,)).fetchone()
+            return resultado["total"]
+
+    def apagar_antigos(self, retencao, agora=None):
+        """Apaga o histórico fora da retenção; nunca sessões ativas."""
+        limite = self._limite_retencao(retencao, agora)
+        if limite is None:
+            return 0
+        with self._conectar() as conexao:
+            cursor = conexao.execute("""
+                DELETE FROM atendimentos
+                WHERE status != 'em_andamento' AND inicio < ?
+            """, (limite,))
+            return cursor.rowcount
+
+    def exportar_csv(self, caminho):
+        """Exporta todos os atendimentos em CSV (UTF-8 com BOM)."""
+        import csv
+
+        colunas = [
+            ("id", "ID do registro"),
+            ("connection_id", "ID da conexão"),
+            ("peer_id", "ID RustDesk do cliente"),
+            ("peer_name", "Cliente"),
+            ("peer_platform", "Sistema operacional"),
+            ("tecnico", "Técnico"),
+            ("inicio", "Início"),
+            ("fim", "Encerramento"),
+            ("duracao_segundos", "Duração (segundos)"),
+            ("status", "Status"),
+        ]
+        with self._conectar() as conexao:
+            registros = conexao.execute("""
+                SELECT * FROM atendimentos ORDER BY inicio ASC, id ASC
+            """).fetchall()
+        with open(caminho, "w", newline="", encoding="utf-8-sig") as arquivo:
+            escritor = csv.writer(arquivo, delimiter=";")
+            escritor.writerow([titulo for _, titulo in colunas])
+            for registro in registros:
+                escritor.writerow([
+                    "" if registro[chave] is None else registro[chave]
+                    for chave, _ in colunas
+                ])
+        return len(registros)

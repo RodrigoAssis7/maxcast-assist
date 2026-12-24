@@ -6,13 +6,40 @@ from pathlib import Path
 
 class RustDesk:
 
-    EXECUTAVEL = os.environ.get(
+    # Padrão inicial; a tela de Configurações pode trocar o caminho
+    # em tempo de execução com definir_executavel().
+    EXECUTAVEL_PADRAO = os.environ.get(
         "MAXCAST_RUSTDESK_BIN",
         str(
             Path.home()
             / "Documentos/rustdesk-source/rustdesk/target/release/rustdesk"
         )
     )
+    EXECUTAVEL = EXECUTAVEL_PADRAO
+
+    @classmethod
+    def definir_executavel(cls, caminho):
+        caminho = str(caminho or "").strip()
+        cls.EXECUTAVEL = caminho or cls.EXECUTAVEL_PADRAO
+        return cls.EXECUTAVEL
+
+    @staticmethod
+    def validar_executavel(caminho):
+        """(ok, mensagem) para o status da tela de Configurações."""
+        caminho = str(caminho or "").strip()
+        if not caminho:
+            return False, "Informe o caminho do executável do RustDesk."
+        arquivo = Path(caminho).expanduser()
+        if not arquivo.is_file():
+            return False, "Executável não encontrado neste caminho."
+        if not os.access(arquivo, os.X_OK):
+            return False, "O arquivo existe, mas não tem permissão de execução."
+        return True, "Executável encontrado e pronto para conectar."
+
+    @classmethod
+    def _diretorio_trabalho(cls):
+        pais = Path(cls.EXECUTAVEL).expanduser().resolve().parents
+        return str(pais[2]) if len(pais) > 2 else str(pais[-1])
 
     TIMEOUT = 10
 
@@ -103,7 +130,7 @@ class RustDesk:
             return subprocess.Popen(
                 [cls.EXECUTAVEL],
                 env=cls.ambiente(),
-                cwd=str(Path(cls.EXECUTAVEL).expanduser().resolve().parents[2]),
+                cwd=cls._diretorio_trabalho(),
                 start_new_session=True
             )
 
@@ -129,7 +156,7 @@ class RustDesk:
             processo = subprocess.Popen(
                 [cls.EXECUTAVEL, "--connect", identificador],
                 env=cls.ambiente(),
-                cwd=str(Path(cls.EXECUTAVEL).expanduser().resolve().parents[2]),
+                cwd=cls._diretorio_trabalho(),
                 start_new_session=True
             )
 

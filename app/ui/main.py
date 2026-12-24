@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QScrollArea,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -454,10 +455,22 @@ class MainWindow(QMainWindow):
         activity_title.setObjectName("sectionEyebrow")
         layout.addWidget(activity_title)
 
-        self.dashboard_table = self.criar_tabela([
-            "Cliente", "ID RustDesk", "Início", "Status"
-        ])
-        layout.addWidget(self.dashboard_table, 1)
+        self.dashboard_scroll = QScrollArea()
+        self.dashboard_scroll.setWidgetResizable(True)
+        self.dashboard_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.dashboard_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        self.dashboard_activity = QWidget()
+        self.dashboard_activity_layout = QVBoxLayout(
+            self.dashboard_activity
+        )
+        self.dashboard_activity_layout.setContentsMargins(0, 0, 4, 0)
+        self.dashboard_activity_layout.setSpacing(10)
+
+        self.dashboard_scroll.setWidget(self.dashboard_activity)
+        layout.addWidget(self.dashboard_scroll, 1)
 
         return page
 
@@ -586,6 +599,92 @@ class MainWindow(QMainWindow):
 
                 tabela.setItem(linha, coluna, item)
 
+    def criar_cartao_atividade(self, registro):
+        card = QFrame()
+        card.setObjectName("activityCard")
+        card.setMinimumHeight(88)
+
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(14)
+
+        plataforma = (
+            registro.get("peer_platform") or "Não informado"
+        ).strip()
+
+        sistema = plataforma.lower()
+        if "windows" in sistema:
+            sigla = "WIN"
+        elif "mac" in sistema or "darwin" in sistema:
+            sigla = "MAC"
+        elif "linux" in sistema:
+            sigla = "LIN"
+        else:
+            sigla = "PC"
+
+        os_label = QLabel(sigla)
+        os_label.setObjectName("activityOS")
+        os_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        os_label.setFixedSize(42, 42)
+        layout.addWidget(os_label)
+
+        detalhes = QVBoxLayout()
+        detalhes.setSpacing(4)
+
+        nome = QLabel(
+            registro.get("peer_name") or "Cliente sem nome"
+        )
+        nome.setObjectName("activityName")
+
+        identificador = QLabel(
+            f'ID RustDesk: {registro.get("peer_id") or "—"}'
+            f'  •  {plataforma}'
+        )
+        identificador.setObjectName("activityMeta")
+
+        detalhes.addWidget(nome)
+        detalhes.addWidget(identificador)
+        layout.addLayout(detalhes, 1)
+
+        informacoes = QVBoxLayout()
+        informacoes.setSpacing(4)
+
+        status = registro.get("status", "")
+        status_config = {
+            "em_andamento": ("Em andamento", "activityBadgeActive"),
+            "finalizado": ("Finalizado", "activityBadgeDone"),
+            "interrompido": ("Interrompido", "activityBadgeInterrupted"),
+        }
+        texto_status, estilo_status = status_config.get(
+            status, (status or "Desconhecido", "activityBadgeDone")
+        )
+
+        badge = QLabel(texto_status)
+        badge.setObjectName(estilo_status)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        inicio = QLabel(self.formatar_data(registro.get("inicio")))
+        inicio.setObjectName("activityMeta")
+        inicio.setAlignment(Qt.AlignmentFlag.AlignRight)
+
+        if status == "em_andamento":
+            duracao = self.duracao_atendimento(registro.get("inicio"))
+        else:
+            duracao = self.formatar_duracao(
+                registro.get("duracao_segundos")
+            )
+
+        tempo = QLabel(f"Duração: {duracao}")
+        tempo.setObjectName("activityMeta")
+        tempo.setAlignment(Qt.AlignmentFlag.AlignRight)
+
+        informacoes.addWidget(badge, alignment=Qt.AlignmentFlag.AlignRight)
+        informacoes.addWidget(inicio)
+        informacoes.addWidget(tempo)
+        layout.addLayout(informacoes)
+
+        return card
+
     def atualizar_dados_interface(self):
         ativos = self.banco_atendimentos.listar_em_andamento()
         historico = self.banco_atendimentos.listar_atendimentos()
@@ -667,26 +766,24 @@ class MainWindow(QMainWindow):
                 )
 
         recentes = historico[:5]
-        self.dashboard_table.setRowCount(len(recentes))
 
-        for linha, registro in enumerate(recentes):
-            status = {
-                "em_andamento": "Em andamento",
-                "finalizado": "Finalizado",
-                "interrompido": "Interrompido",
-            }.get(registro["status"], registro["status"])
+        while self.dashboard_activity_layout.count():
+            item = self.dashboard_activity_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
 
-            valores = [
-                registro["peer_name"] or "Cliente sem nome",
-                registro["peer_id"],
-                self.formatar_data(registro["inicio"]),
-                status,
-            ]
-
-            for coluna, valor in enumerate(valores):
-                self.dashboard_table.setItem(
-                    linha, coluna, QTableWidgetItem(str(valor))
+        if recentes:
+            for registro in recentes:
+                self.dashboard_activity_layout.addWidget(
+                    self.criar_cartao_atividade(registro)
                 )
+        else:
+            vazio = QLabel("Nenhuma atividade registrada ainda.")
+            vazio.setObjectName("mutedText")
+            self.dashboard_activity_layout.addWidget(vazio)
+
+        self.dashboard_activity_layout.addStretch()
 
         self.atualizar_duracoes_ativas()
 
@@ -978,6 +1075,61 @@ class MainWindow(QMainWindow):
                 background-color: {c['surface']};
                 border: 1px solid {c['border']};
                 border-radius: 9px;
+            }}
+
+            #activityCard {{
+                background-color: {c['surface']};
+                border: 1px solid {c['border']};
+                border-radius: 10px;
+            }}
+
+            #activityOS {{
+                background-color: {c['surface_alt']};
+                color: {c['orange']};
+                border: 1px solid {c['border']};
+                border-radius: 9px;
+                font-size: 11px;
+                font-weight: 800;
+            }}
+
+            #activityName {{
+                background: transparent;
+                color: {c['text']};
+                font-size: 14px;
+                font-weight: 700;
+            }}
+
+            #activityMeta {{
+                background: transparent;
+                color: {c['muted']};
+                font-size: 11px;
+            }}
+
+            #activityBadgeActive {{
+                background-color: #14532D;
+                color: #BBF7D0;
+                border-radius: 10px;
+                padding: 4px 9px;
+                font-size: 10px;
+                font-weight: 700;
+            }}
+
+            #activityBadgeDone {{
+                background-color: {c['surface_alt']};
+                color: {c['green']};
+                border-radius: 10px;
+                padding: 4px 9px;
+                font-size: 10px;
+                font-weight: 700;
+            }}
+
+            #activityBadgeInterrupted {{
+                background-color: #7F1D1D;
+                color: #FECACA;
+                border-radius: 10px;
+                padding: 4px 9px;
+                font-size: 10px;
+                font-weight: 700;
             }}
 
             #cardTitle {{

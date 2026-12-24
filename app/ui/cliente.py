@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -38,16 +39,23 @@ from app.ui.main import THEMES, ConsultaIDThread
 class JanelaCliente(QMainWindow):
     """Janela única do cliente, exibindo apenas o código do dispositivo."""
 
+    # Larguras máximas do conteúdo: mesmo com a janela maximizada, o
+    # cabeçalho e o card ficam centralizados e proporcionais, sem esticar
+    # pela tela inteira.
+    LARGURA_MAXIMA_CONTEUDO = 680
+    LARGURA_MAXIMA_CARTAO = 600
+
     def __init__(self, consultar_ao_abrir=True):
         super().__init__()
 
         self.current_theme = "dark"
         self.consulta_id_thread = None
         self.codigo_atual = None
+        self.status_estado = "consultando"
 
         self.setWindowTitle("Maxcast Assist")
-        self.setMinimumSize(480, 460)
-        self.resize(560, 540)
+        self.setMinimumSize(500, 520)
+        self.resize(640, 580)
 
         self.build_interface()
         self.apply_theme()
@@ -60,28 +68,44 @@ class JanelaCliente(QMainWindow):
         self.setCentralWidget(root)
 
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(28, 22, 28, 24)
-        layout.setSpacing(18)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(0)
 
-        layout.addLayout(self.build_header())
-        layout.addStretch()
-
-        painel_codigo = self.build_codigo_panel()
-        painel_codigo.setMaximumWidth(680)
-        layout.addWidget(
-            painel_codigo,
-            alignment=Qt.AlignmentFlag.AlignHCenter,
+        # Cabeçalho, card e rodapé formam uma coluna central com largura
+        # máxima: em janela maximizada o conjunto fica no meio da tela,
+        # sem esticar nem deixar o conteúdo perdido nos cantos.
+        layout.addLayout(self._linha_centralizada(self.build_header()))
+        layout.addStretch(1)
+        layout.addLayout(
+            self._linha_centralizada(self.build_codigo_panel())
         )
-
-        layout.addStretch()
+        layout.addStretch(1)
 
         rodape = QLabel("MAXCAST ASSIST  •  SUPORTE REMOTO")
         rodape.setObjectName("sidebarFooter")
         rodape.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(rodape)
 
+    @staticmethod
+    def _linha_centralizada(widget):
+        # O widget recebe quase todo o espaço extra até a sua largura
+        # máxima; o que sobrar vai para as laterais, centralizando-o.
+        linha = QHBoxLayout()
+        linha.setContentsMargins(0, 0, 0, 0)
+        linha.setSpacing(0)
+        linha.addStretch(1)
+        linha.addWidget(widget, 100)
+        linha.addStretch(1)
+        return linha
+
     def build_header(self):
-        header = QHBoxLayout()
+        self.cabecalho_container = QWidget()
+        self.cabecalho_container.setMaximumWidth(self.LARGURA_MAXIMA_CONTEUDO)
+        self.cabecalho_container.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+
+        header = QHBoxLayout(self.cabecalho_container)
         header.setContentsMargins(0, 0, 0, 0)
 
         marca = QVBoxLayout()
@@ -104,15 +128,20 @@ class JanelaCliente(QMainWindow):
         self.theme_button.clicked.connect(self.toggle_theme)
         header.addWidget(self.theme_button, alignment=Qt.AlignmentFlag.AlignTop)
 
-        return header
+        return self.cabecalho_container
 
     def build_codigo_panel(self):
         panel = QFrame()
         panel.setObjectName("panel")
+        panel.setMaximumWidth(self.LARGURA_MAXIMA_CARTAO)
+        panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        self.codigo_panel = panel
 
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(36, 32, 36, 32)
-        panel_layout.setSpacing(16)
+        panel_layout.setSpacing(14)
 
         titulo = QLabel("ESTE DISPOSITIVO")
         titulo.setObjectName("sectionEyebrow")
@@ -127,11 +156,23 @@ class JanelaCliente(QMainWindow):
         )
         panel_layout.addWidget(self.codigo_label)
 
+        # Status com ponto discreto: laranja consultando, verde pronto,
+        # apagado quando o código está indisponível.
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(7)
+        status_row.addStretch()
+
+        self.status_dot = QLabel("●")
+        self.status_dot.setObjectName("statusDot")
+        status_row.addWidget(self.status_dot)
+
         self.status_label = QLabel("Consultando o código deste computador...")
         self.status_label.setObjectName("mutedText")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_label.setWordWrap(True)
-        panel_layout.addWidget(self.status_label)
+        status_row.addWidget(self.status_label)
+        status_row.addStretch()
+        panel_layout.addLayout(status_row)
 
         orientacao = QLabel(
             "Informe este código ao técnico da Maxcast para iniciar o suporte."
@@ -141,17 +182,26 @@ class JanelaCliente(QMainWindow):
         orientacao.setWordWrap(True)
         panel_layout.addWidget(orientacao)
 
+        divisor = QFrame()
+        divisor.setObjectName("divider")
+        divisor.setFrameShape(QFrame.Shape.HLine)
+        panel_layout.addSpacing(4)
+        panel_layout.addWidget(divisor)
+        panel_layout.addSpacing(4)
+
         botoes = QHBoxLayout()
         botoes.setSpacing(10)
 
         self.refresh_button = QPushButton("Atualizar código")
         self.refresh_button.setObjectName("secondaryButton")
+        self.refresh_button.setMinimumHeight(46)
         self.refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_button.clicked.connect(self.consultar_codigo)
         botoes.addWidget(self.refresh_button, 1)
 
         self.copy_button = QPushButton("Copiar código")
         self.copy_button.setObjectName("primaryButton")
+        self.copy_button.setMinimumHeight(46)
         self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.copy_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copiar_codigo)
@@ -170,7 +220,9 @@ class JanelaCliente(QMainWindow):
 
         self.codigo_atual = None
         self.codigo_label.setText("...")
+        self.status_estado = "consultando"
         self.status_label.setText("Consultando o código deste computador...")
+        self.atualizar_status_dot()
         self.copy_button.setEnabled(False)
         self.refresh_button.setEnabled(False)
 
@@ -185,13 +237,17 @@ class JanelaCliente(QMainWindow):
     def atualizar_codigo(self, identificador):
         self.codigo_atual = identificador
         self.codigo_label.setText(identificador)
+        self.status_estado = "pronto"
         self.status_label.setText("Pronto para o suporte.")
+        self.atualizar_status_dot()
         self.copy_button.setEnabled(True)
         self.refresh_button.setEnabled(True)
 
     def falha_codigo(self, mensagem):
         self.codigo_atual = None
         self.codigo_label.setText("Indisponível")
+        self.status_estado = "indisponivel"
+        self.atualizar_status_dot()
         self.status_label.setText(
             f"{mensagem} Toque em “Atualizar código” para tentar novamente."
         )
@@ -206,6 +262,18 @@ class JanelaCliente(QMainWindow):
         self.status_label.setText("Código copiado. Informe-o ao técnico da Maxcast.")
         self.copy_button.setText("Código copiado!")
         QTimer.singleShot(2000, lambda: self.copy_button.setText("Copiar código"))
+
+    def atualizar_status_dot(self):
+        c = THEMES[self.current_theme]
+        cores = {
+            "consultando": c["orange"],
+            "pronto": c["green"],
+            "indisponivel": c["muted"],
+        }
+        cor = cores.get(self.status_estado, c["muted"])
+        self.status_dot.setStyleSheet(
+            f"background: transparent; color: {cor}; font-size: 10px;"
+        )
 
     def toggle_theme(self):
         self.current_theme = "light" if self.current_theme == "dark" else "dark"
@@ -255,19 +323,25 @@ class JanelaCliente(QMainWindow):
             #panel {{
                 background-color: {c['surface']};
                 border: 1px solid {c['border']};
-                border-radius: 9px;
+                border-radius: 10px;
             }}
 
             #codigoCliente {{
                 background: transparent;
-                font-size: 46px;
+                font-size: 56px;
                 font-weight: 800;
-                letter-spacing: 2px;
+                letter-spacing: 3px;
             }}
 
             #mutedText {{
                 background: transparent;
                 color: {c['muted']};
+            }}
+
+            #divider {{
+                background-color: {c['border']};
+                border: none;
+                max-height: 1px;
             }}
 
             #primaryButton {{
@@ -308,6 +382,7 @@ class JanelaCliente(QMainWindow):
         self.theme_button.setText(
             "☀  Tema claro" if self.current_theme == "dark" else "☾  Tema escuro"
         )
+        self.atualizar_status_dot()
 
 
 def main():

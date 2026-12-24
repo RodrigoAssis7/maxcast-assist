@@ -75,6 +75,32 @@ class TestClienteUI(unittest.TestCase):
         self.assertEqual(self.janela.current_theme, "dark")
         self.assertEqual(self.janela.theme_button.text(), "☀  Tema claro")
 
+    def test_layout_nao_estica_em_janela_grande(self):
+        # Maximizada, a coluna central mantém largura máxima e o card
+        # fica centralizado, sem ocupar a tela inteira.
+        self.janela.resize(1600, 900)
+        self.janela.show()
+        QApplication.processEvents()
+
+        self.assertLessEqual(
+            self.janela.cabecalho_container.width(),
+            self.janela.LARGURA_MAXIMA_CONTEUDO,
+        )
+        self.assertLessEqual(
+            self.janela.codigo_panel.width(),
+            self.janela.LARGURA_MAXIMA_CARTAO,
+        )
+        centro_cartao = (
+            self.janela.codigo_panel.geometry().center().x()
+        )
+        self.assertAlmostEqual(
+            centro_cartao, self.janela.width() // 2, delta=2
+        )
+
+    def test_tamanho_inicial_compacto(self):
+        self.assertEqual(self.janela.size().width(), 640)
+        self.assertEqual(self.janela.size().height(), 580)
+
     @patch("app.ui.cliente.ConsultaIDThread")
     def test_consulta_usa_thread_existente(self, thread_cls):
         self.janela.consultar_codigo()

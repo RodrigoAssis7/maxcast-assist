@@ -114,7 +114,11 @@ class TestPacoteVisual(unittest.TestCase):
             self.window.show_page(indice)
 
     def test_logo_cliente_legivel_no_claro(self):
-        janela = JanelaCliente(consultar_ao_abrir=False)
+        # Configurações temporárias: não lê nem grava as reais.
+        janela = JanelaCliente(
+            consultar_ao_abrir=False,
+            configuracoes=Path(self.tempdir.name) / "cliente.json",
+        )
         try:
             janela.toggle_theme()
             self.assertEqual(janela.current_theme, "light")

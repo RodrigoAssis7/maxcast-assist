@@ -33,6 +33,9 @@ TIPOS = (
     "info",         # sobre
     "ajuda",        # fone/chat (precisa de ajuda)
     "aplicativo",   # janela de aplicativo (este aplicativo)
+    "codigo",       # monitor com cerquilha (meu código, cliente)
+    "texto",        # Aa (tamanho do texto, cliente)
+    "ligar",        # botão liga/desliga (iniciar com o computador)
 )
 
 
@@ -389,3 +392,57 @@ class IconeModulo(QWidget):
             x = caixa.left() + caixa.width() * fracao
             y = caixa.top() + caixa.height() * 0.13
             p.drawEllipse(QRectF(x - r, y - r, 2 * r, 2 * r))
+
+    def _desenhar_codigo(self, p, a, laranja, verde):
+        caixa = QRectF(a.left(), a.top() + a.height() * 0.08,
+                       a.width(), a.height() * 0.68)
+        self._monitor(p, caixa)
+        # Cerquilha (#) dentro do monitor: o código do cliente.
+        cx, cy = caixa.center().x(), caixa.center().y()
+        dx = caixa.width() * 0.13
+        dy = caixa.height() * 0.24
+        inclinacao = caixa.width() * 0.05
+        for sinal in (-1, 1):
+            p.drawLine(
+                int(cx + sinal * dx + inclinacao), int(cy - dy),
+                int(cx + sinal * dx - inclinacao), int(cy + dy),
+            )
+            p.drawLine(
+                int(cx - dx * 1.7), int(cy + sinal * dy * 0.45),
+                int(cx + dx * 1.7), int(cy + sinal * dy * 0.45),
+            )
+
+    def _desenhar_texto(self, p, a, laranja, verde):
+        # "Aa": A grande e a pequeno, como nos ajustes de fonte.
+        from PySide6.QtGui import QFont
+
+        fonte = QFont()
+        fonte.setBold(True)
+        fonte.setPixelSize(max(10, int(a.height() * 0.92)))
+        p.setFont(fonte)
+        p.setPen(laranja)
+        p.drawText(
+            QRectF(a.left(), a.top(), a.width() * 0.62, a.height()),
+            Qt.AlignmentFlag.AlignCenter, "A",
+        )
+        fonte.setPixelSize(max(8, int(a.height() * 0.58)))
+        p.setFont(fonte)
+        p.drawText(
+            QRectF(a.left() + a.width() * 0.52,
+                   a.top() + a.height() * 0.34,
+                   a.width() * 0.48, a.height() * 0.66),
+            Qt.AlignmentFlag.AlignCenter, "a",
+        )
+
+    def _desenhar_ligar(self, p, a, laranja, verde):
+        # Símbolo universal de liga/desliga: arco aberto + traço.
+        centro = a.center()
+        raio = a.width() * 0.40
+        caixa = QRectF(centro.x() - raio, centro.y() - raio + a.height() * 0.08,
+                       2 * raio, 2 * raio)
+        # Arco deixando a abertura no topo (ângulos Qt: 0 = 3h, anti-horário).
+        p.drawArc(caixa, 125 * 16, 290 * 16)
+        p.drawLine(
+            int(centro.x()), int(a.top()),
+            int(centro.x()), int(centro.y() + a.height() * 0.02),
+        )

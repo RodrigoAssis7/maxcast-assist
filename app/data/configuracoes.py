@@ -59,6 +59,8 @@ def normalizar_retencao_historico(valor):
         return min(numericas, key=lambda item: abs(item[0] - valor))[1]
     return RETENCAO_HISTORICO_PADRAO
 
+TAMANHOS_TEXTO_CLIENTE = ("normal", "grande")
+
 PADROES = {
     "tema": "escuro",
     "rustdesk_bin": None,  # preenchido com caminho_rustdesk_padrao()
@@ -67,6 +69,11 @@ PADROES = {
     "avisar_conexao": True,
     "iniciar_com_sistema": False,
     "minimizar_para_bandeja": True,
+    # Preferências do aplicativo do cliente (telas limitadas). O tema
+    # é compartilhado com o app do técnico; o restante é só do cliente
+    # e não interfere nas configurações da equipe.
+    "cliente_tamanho_texto": "normal",
+    "cliente_iniciar_com_sistema": False,
 }
 
 
@@ -78,6 +85,10 @@ class Configuracoes:
             caminho = diretorio_dados_padrao() / "configuracoes.json"
         self.caminho = Path(caminho)
         self._valores = self._padroes()
+        # Chaves desconhecidas do arquivo (ex.: de outra versão do
+        # app, técnico ou cliente) são preservadas ao salvar, para
+        # um aplicativo não apagar as preferências do outro.
+        self._extras = {}
         self.carregar()
 
     @staticmethod
@@ -122,6 +133,9 @@ class Configuracoes:
                 self._valores[chave] = normalizar_retencao_historico(valor)
             elif chave in self._valores and self._valido(chave, valor):
                 self._valores[chave] = self._normalizar(chave, valor)
+            elif chave not in self._valores and chave != "retencao_dias":
+                # Chave de outra versão/app: guarda para regravar igual.
+                self._extras[chave] = valor
         # Migração da chave antiga, só se a nova ainda não existir.
         if "retencao_historico" not in dados and "retencao_dias" in dados:
             self._valores["retencao_historico"] = (
@@ -131,8 +145,10 @@ class Configuracoes:
     def salvar(self):
         self.caminho.parent.mkdir(parents=True, exist_ok=True)
         temporario = self.caminho.with_suffix(".json.tmp")
+        dados = dict(self._extras)
+        dados.update(self._valores)
         temporario.write_text(
-            json.dumps(self._valores, ensure_ascii=False, indent=2),
+            json.dumps(dados, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         temporario.replace(self.caminho)
@@ -165,6 +181,8 @@ class Configuracoes:
     def _valido(chave, valor):
         if chave == "tema":
             return valor in TEMAS_VALIDOS
+        if chave == "cliente_tamanho_texto":
+            return valor in TAMANHOS_TEXTO_CLIENTE
         if chave in ("rustdesk_bin", "tecnico"):
             return isinstance(valor, str)
         if chave == "retencao_historico":

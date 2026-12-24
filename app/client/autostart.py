@@ -13,10 +13,15 @@ NOME = "MaxcastAssist"
 ARQUIVO_DESKTOP = "maxcast-assist.desktop"
 CHAVE_RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
+# Entrada própria do aplicativo do cliente, para não conflitar com a
+# do aplicativo do técnico quando os dois estão na mesma máquina.
+NOME_CLIENTE = "MaxcastAssistCliente"
+ARQUIVO_DESKTOP_CLIENTE = "maxcast-assist-cliente.desktop"
 
-def comando_padrao():
+
+def comando_padrao(modulo="app.ui.main"):
     raiz = Path(__file__).resolve().parents[2]
-    return f'"{sys.executable}" -m app.ui.main', str(raiz)
+    return f'"{sys.executable}" -m {modulo}', str(raiz)
 
 
 def definir_iniciar_com_sistema(
@@ -26,8 +31,16 @@ def definir_iniciar_com_sistema(
     plataforma=None,
     diretorio_autostart=None,
     modulo_winreg=None,
+    nome=NOME,
+    arquivo_desktop=ARQUIVO_DESKTOP,
+    comentario="Suporte remoto da Maxcast para a equipe técnica",
 ):
-    """Liga/desliga o início automático. Retorna True se aplicou."""
+    """Liga/desliga o início automático. Retorna True se aplicou.
+
+    Sem os parâmetros extras, comporta-se como sempre: entrada do
+    aplicativo do técnico. O app do cliente passa nome/arquivo/
+    comando próprios.
+    """
     if comando is None:
         comando, padrao_dir = comando_padrao()
         if diretorio_trabalho is None:
@@ -35,21 +48,26 @@ def definir_iniciar_com_sistema(
     plataforma = plataforma or sys.platform
 
     if plataforma.startswith("linux"):
-        return _linux(ativo, comando, diretorio_trabalho, diretorio_autostart)
+        return _linux(
+            ativo, comando, diretorio_trabalho, diretorio_autostart,
+            arquivo_desktop, comentario,
+        )
     if plataforma.startswith("win"):
-        return _windows(ativo, comando, modulo_winreg)
+        return _windows(ativo, comando, modulo_winreg, nome)
     raise RuntimeError(
         "Iniciar com o sistema ainda não é suportado nesta plataforma."
     )
 
 
-def _linux(ativo, comando, diretorio_trabalho, diretorio_autostart):
+def _linux(ativo, comando, diretorio_trabalho, diretorio_autostart,
+           arquivo_desktop=ARQUIVO_DESKTOP,
+           comentario="Suporte remoto da Maxcast para a equipe técnica"):
     pasta = (
         Path(diretorio_autostart)
         if diretorio_autostart is not None
         else Path.home() / ".config" / "autostart"
     )
-    arquivo = pasta / ARQUIVO_DESKTOP
+    arquivo = pasta / arquivo_desktop
     if not ativo:
         arquivo.unlink(missing_ok=True)
         return True
@@ -58,7 +76,7 @@ def _linux(ativo, comando, diretorio_trabalho, diretorio_autostart):
         "[Desktop Entry]",
         "Type=Application",
         "Name=Maxcast Assist",
-        "Comment=Suporte remoto da Maxcast para a equipe técnica",
+        f"Comment={comentario}",
         f"Exec={comando}",
     ]
     if diretorio_trabalho:
@@ -68,7 +86,7 @@ def _linux(ativo, comando, diretorio_trabalho, diretorio_autostart):
     return True
 
 
-def _windows(ativo, comando, modulo_winreg):
+def _windows(ativo, comando, modulo_winreg, nome=NOME):
     winreg = modulo_winreg
     if winreg is None:  # pragma: no cover - só existe no Windows
         import winreg
@@ -76,10 +94,10 @@ def _windows(ativo, comando, modulo_winreg):
         winreg.HKEY_CURRENT_USER, CHAVE_RUN, 0, winreg.KEY_SET_VALUE
     ) as chave:
         if ativo:
-            winreg.SetValueEx(chave, NOME, 0, winreg.REG_SZ, comando)
+            winreg.SetValueEx(chave, nome, 0, winreg.REG_SZ, comando)
         else:
             try:
-                winreg.DeleteValue(chave, NOME)
+                winreg.DeleteValue(chave, nome)
             except FileNotFoundError:
                 pass
     return True

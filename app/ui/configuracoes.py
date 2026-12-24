@@ -233,6 +233,17 @@ class PaginaConfiguracoes(QWidget):
         self.botao_copiar_id.clicked.connect(self._copiar_id)
         linha_id.addWidget(self.botao_copiar_id)
         layout.addLayout(linha_id)
+
+        self.toggle_dentro_app = self._linha_toggle(
+            layout, "Abrir conexões dentro do app",
+            "A tela do cliente aparece numa aba do Maxcast. "
+            "Experimental: se o encaixe não for possível neste "
+            "computador, a conexão abre na janela separada do "
+            "RustDesk, como antes.",
+        )
+        self.toggle_dentro_app.toggled.connect(
+            lambda v: self._salvar_toggle("conexoes_dentro_app", v)
+        )
         return card
 
     def _card_atendimentos(self):
@@ -406,6 +417,7 @@ class PaginaConfiguracoes(QWidget):
         self._atualizar_estado_retencao()
         for toggle, chave in (
             (self.toggle_avisar, "avisar_conexao"),
+            (self.toggle_dentro_app, "conexoes_dentro_app"),
             (self.toggle_iniciar, "iniciar_com_sistema"),
             (self.toggle_bandeja, "minimizar_para_bandeja"),
         ):
@@ -477,8 +489,8 @@ class PaginaConfiguracoes(QWidget):
                 color: {c['muted']}; border-color: {c['border']};
             }}
         """)
-        for toggle in (self.toggle_avisar, self.toggle_iniciar,
-                       self.toggle_bandeja):
+        for toggle in (self.toggle_avisar, self.toggle_dentro_app,
+                       self.toggle_iniciar, self.toggle_bandeja):
             toggle.atualizar_tema(cores)
         for icone in getattr(self, "_icones_secao", []):
             icone.atualizar_tema(cores)

@@ -1,0 +1,741 @@
+"""Localização e encaixe da janela remota do RustDesk.
+
+Rota atual (A): o RustDesk continua abrindo a janela dele e o
+Maxcast Assist tenta encaixar essa janela dentro da aba da sessão
+(X11 no Linux, janela filha no Windows). Se qualquer passo falhar,
+quem chama deve manter a conexão na janela separada — o encaixe
+nunca pode quebrar nem roubar a janela errada.
+
+Rota definitiva (B), preparada pelo protocolo IPC: o RustDesk
+modificado roda um processo por sessão, desenha direto na área
+filha que o Maxcast entregar e recebe comandos (encerrar,
+qualidade, foco) pelo IPC. Ver docs/INTEGRACAO_RUSTDESK.md.
+"""
+
+import os
+import platform
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+
+
+class ErroEncaixe(RuntimeError):
+    """O encaixe não foi possível; a sessão segue separada."""
+
+
+@dataclass(frozen=True)
+class JanelaRemota:
+    window_id: int
+    pid: int | None = None
+    titulo: str = ""
+    processo: str = ""
+
+
+def ambiente_grafico(env=None, sistema=None):
+    """'windows', 'x11', 'wayland' ou 'outro'."""
+    env = os.environ if env is None else env
+    sistema = platform.system() if sistema is None else sistema
+    if sistema == "Windows":
+        return "windows"
+    if sistema != "Linux":
+        return "outro"
+    sessao = str(env.get("XDG_SESSION_TYPE", "")).lower()
+    if sessao == "wayland" or env.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if sessao == "x11" or env.get("DISPLAY"):
+        return "x11"
+    return "outro"
+
+
+def _normalizar(texto):
+    return re.sub(r"[^a-z0-9]+", " ", str(texto or "").lower()).strip()
+
+
+def _pontuacao(janela, peer_id="", peer_name=""):
+    """Pontos de confiança; -1 = não é candidata segura.
+
+    Nunca encaixa janela de outro programa: o processo precisa ser
+    o RustDesk (quando conhecido) e o título precisa bater com o
+    código/nome do cliente, ou ser claramente uma janela de sessão
+    do RustDesk quando não há dados do cliente.
+    """
+    processo = _normalizar(janela.processo)
+    titulo = _normalizar(janela.titulo)
+    if processo and "rustdesk" not in processo:
+        return -1
+    if not processo and "rustdesk" not in titulo:
+        return -1
+
+    pontos = 1 if "rustdesk" in titulo else 0
+    codigo = re.sub(r"\D", "", str(peer_id or ""))
+    if codigo:
+        digitos_titulo = re.sub(r"\D", "", janela.titulo or "")
+        if codigo in digitos_titulo:
+            pontos += 3
+    nome = _normalizar(peer_name)
+    if nome and nome in titulo:
+        pontos += 2
+
+    if codigo or nome:
+        # Com dados do cliente, exige bater com código ou nome.
+        return pontos if pontos >= 3 else -1
+    # Sem dados do cliente, a janela principal ("RustDesk" seco)
+    # não serve; precisa parecer janela de sessão.
+    if titulo in ("", "rustdesk"):
+        return -1
+    return pontos
+
+
+def escolher_janela(janelas, peer_id="", peer_name="",
+                    excluir_ids=()):
+    """Escolhe a única candidata segura, ou None se ambíguo."""
+    excluir = {int(i) for i in excluir_ids if i}
+    candidatas = []
+    for janela in janelas:
+        if janela.window_id in excluir:
+            continue
+        pontos = _pontuacao(janela, peer_id, peer_name)
+        if pontos >= 0:
+            candidatas.append((pontos, janela))
+    if not candidatas:
+        return None
+    candidatas.sort(key=lambda item: item[0], reverse=True)
+    if len(candidatas) > 1 and candidatas[0][0] == candidatas[1][0]:
+        # Empate: na dúvida, não encaixa a janela errada.
+        return None
+    return candidatas[0][1]
+
+
+class GerenciadorJanelaRemota:
+    """Operações de janela por sistema, sempre com fallback."""
+
+    def __init__(self, env=None, sistema=None):
+        self._env = env
+        self._sistema = sistema
+        self._erro_handler = None
+
+    def ambiente(self):
+        return ambiente_grafico(self._env, self._sistema)
+
+    # -- localização -------------------------------------------------
+    def localizar(self, peer_id="", peer_name="", excluir_ids=()):
+        ambiente = self.ambiente()
+        if ambiente == "wayland":
+            raise ErroEncaixe(
+                "Neste Linux (Wayland) não dá para encaixar a "
+                "janela de outro programa dentro do Maxcast."
+            )
+        if ambiente == "x11":
+            janelas = self._janelas_x11()
+        elif ambiente == "windows":
+            janelas = self._janelas_windows()
+        else:
+            raise ErroEncaixe(
+                "Encaixe de janela não suportado neste ambiente."
+            )
+        return escolher_janela(
+            janelas, peer_id, peer_name, excluir_ids
+        )
+
+    def obter(self, window_id):
+        """Valida uma janela informada pelo IPC (window_id)."""
+        try:
+            window_id = int(window_id)
+        except (TypeError, ValueError):
+            return None
+        if window_id <= 0:
+            return None
+        ambiente = self.ambiente()
+        if ambiente == "wayland":
+            raise ErroEncaixe(
+                "Neste Linux (Wayland) não dá para encaixar a "
+                "janela de outro programa dentro do Maxcast."
+            )
+        if ambiente not in ("x11", "windows"):
+            raise ErroEncaixe(
+                "Encaixe de janela não suportado neste ambiente."
+            )
+        janela = JanelaRemota(window_id)
+        if not self.existe(janela):
+            return None
+        # Enriquece com título/processo quando der; processo de
+        # outro programa invalida mesmo vindo do IPC.
+        try:
+            janelas = (
+                self._janelas_x11() if ambiente == "x11"
+                else self._janelas_windows()
+            )
+        except ErroEncaixe:
+            janelas = []
+        for candidata in janelas:
+            if candidata.window_id == window_id:
+                processo = _normalizar(candidata.processo)
+                if processo and "rustdesk" not in processo:
+                    return None
+                return candidata
+        return janela
+
+    # -- encaixe -----------------------------------------------------
+    def preparar_encaixe(self, janela, area):
+        """Encaixa `janela` em `area`.
+
+        Devolve o widget container para inserir na área (Linux) ou
+        None quando a própria área vira a janela-mãe (Windows).
+        Levanta ErroEncaixe sem tocar na sessão se não der.
+        """
+        ambiente = self.ambiente()
+        if ambiente == "wayland":
+            raise ErroEncaixe(
+                "Neste Linux (Wayland) não dá para encaixar a "
+                "janela de outro programa dentro do Maxcast."
+            )
+        if ambiente == "x11":
+            from PySide6.QtCore import Qt
+            from PySide6.QtGui import QWindow
+            from PySide6.QtWidgets import QWidget
+
+            qwindow = QWindow.fromWinId(int(janela.window_id))
+            if qwindow is None:
+                raise ErroEncaixe(
+                    "Não foi possível encaixar a janela da sessão."
+                )
+            container = QWidget.createWindowContainer(qwindow, area)
+            container.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            # Mantém a QWindow viva junto do container.
+            container._maxcast_qwindow = qwindow
+            return container
+        if ambiente == "windows":
+            self._encaixar_windows(janela, area)
+            return None
+        raise ErroEncaixe(
+            "Encaixe de janela não suportado neste ambiente."
+        )
+
+    def liberar(self, janela):
+        """Devolve a janela para a área de trabalho (desencaixa)."""
+        try:
+            if self.ambiente() == "x11":
+                self._liberar_x11(janela)
+            elif self.ambiente() == "windows":
+                self._liberar_windows(janela)
+        except Exception:
+            pass
+
+    def redimensionar(self, janela, area):
+        if self.ambiente() != "windows" or janela is None:
+            return
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MoveWindow(
+                int(janela.window_id), 0, 0,
+                max(area.width(), 1), max(area.height(), 1), True,
+            )
+        except Exception:
+            pass
+
+    def focar(self, janela):
+        if janela is None:
+            return False
+        try:
+            if self.ambiente() == "x11":
+                self._focar_x11(janela)
+                return True
+            if self.ambiente() == "windows":
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                user32.SetForegroundWindow(int(janela.window_id))
+                user32.SetFocus(int(janela.window_id))
+                return True
+        except Exception:
+            return False
+        return False
+
+    def trazer_para_frente(self, janela):
+        if janela is None:
+            return False
+        try:
+            if self.ambiente() == "x11":
+                self._focar_x11(janela, mapear=True)
+                return True
+            if self.ambiente() == "windows":
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(int(janela.window_id), 9)  # restore
+                user32.SetForegroundWindow(int(janela.window_id))
+                return True
+        except Exception:
+            return False
+        return False
+
+    def fechar(self, janela):
+        """Pede o fechamento educado da janela da sessão."""
+        if janela is None:
+            return False
+        try:
+            if self.ambiente() == "x11":
+                return self._fechar_x11(janela)
+            if self.ambiente() == "windows":
+                import ctypes
+
+                WM_CLOSE = 0x0010
+                return bool(ctypes.windll.user32.PostMessageW(
+                    int(janela.window_id), WM_CLOSE, 0, 0
+                ))
+        except Exception:
+            return False
+        return False
+
+    def existe(self, janela):
+        if janela is None:
+            return False
+        try:
+            if self.ambiente() == "x11":
+                return self._existe_x11(janela)
+            if self.ambiente() == "windows":
+                import ctypes
+
+                return bool(ctypes.windll.user32.IsWindow(
+                    int(janela.window_id)
+                ))
+        except Exception:
+            return False
+        return False
+
+    # -- X11 ---------------------------------------------------------
+    def _lib_x11(self):
+        import ctypes
+
+        try:
+            lib = ctypes.CDLL("libX11.so.6")
+        except OSError as erro:
+            raise ErroEncaixe(
+                "Biblioteca gráfica X11 não encontrada."
+            ) from erro
+        # Assinaturas explícitas: sem isso o ctypes corta ponteiros
+        # de 64 bits para int e o processo pode cair.
+        void_p = ctypes.c_void_p
+        ulong = ctypes.c_ulong
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = void_p
+        lib.XCloseDisplay.argtypes = [void_p]
+        lib.XDefaultRootWindow.argtypes = [void_p]
+        lib.XDefaultRootWindow.restype = ulong
+        lib.XQueryTree.argtypes = [
+            void_p, ulong, ctypes.POINTER(ulong),
+            ctypes.POINTER(ulong),
+            ctypes.POINTER(ctypes.POINTER(ulong)),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        lib.XFree.argtypes = [void_p]
+        lib.XInternAtom.argtypes = [void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ulong
+        lib.XGetWindowProperty.argtypes = [
+            void_p, ulong, ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ulong, ctypes.POINTER(ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ulong),
+            ctypes.POINTER(ulong), ctypes.POINTER(void_p),
+        ]
+        lib.XFetchName.argtypes = [
+            void_p, ulong, ctypes.POINTER(ctypes.c_char_p)
+        ]
+        lib.XGetClassHint.argtypes = [void_p, ulong, void_p]
+        lib.XGetWindowAttributes.argtypes = [void_p, ulong, void_p]
+        lib.XMapWindow.argtypes = [void_p, ulong]
+        lib.XRaiseWindow.argtypes = [void_p, ulong]
+        lib.XSetInputFocus.argtypes = [
+            void_p, ulong, ctypes.c_int, ulong
+        ]
+        lib.XReparentWindow.argtypes = [
+            void_p, ulong, ulong, ctypes.c_int, ctypes.c_int
+        ]
+        lib.XSendEvent.argtypes = [
+            void_p, ulong, ctypes.c_int, ctypes.c_long, void_p
+        ]
+        lib.XFlush.argtypes = [void_p]
+        # Erros X (ex.: janela que sumiu) não podem derrubar o app.
+        if self._erro_handler is None:
+            tipo = ctypes.CFUNCTYPE(
+                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+            )
+            self._erro_handler = tipo(lambda _d, _e: 0)
+            lib.XSetErrorHandler.argtypes = [tipo]
+            lib.XSetErrorHandler(self._erro_handler)
+        return lib
+
+    def _abrir_display(self):
+        import ctypes
+
+        lib = self._lib_x11()
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        display = lib.XOpenDisplay(None)
+        if not display:
+            raise ErroEncaixe(
+                "Não foi possível falar com o servidor gráfico X11."
+            )
+        return lib, display
+
+    def _janelas_x11(self):
+        try:
+            return self._janelas_x11_ctypes()
+        except ErroEncaixe:
+            if shutil.which("xdotool"):
+                return self._janelas_xdotool()
+            raise
+
+    def _janelas_x11_ctypes(self):
+        import ctypes
+
+        lib, display = self._abrir_display()
+        try:
+            lib.XDefaultRootWindow.restype = ctypes.c_ulong
+            raiz = lib.XDefaultRootWindow(display)
+            janelas = []
+            pilha = [raiz]
+            vistos = set()
+            while pilha:
+                atual = pilha.pop()
+                if atual in vistos:
+                    continue
+                vistos.add(atual)
+                filhos = self._filhos_x11(lib, display, atual)
+                pilha.extend(filhos)
+                if atual == raiz:
+                    continue
+                titulo = self._titulo_x11(lib, display, atual)
+                classe = self._classe_x11(lib, display, atual)
+                pid = self._pid_x11(lib, display, atual)
+                if titulo or classe:
+                    janelas.append(JanelaRemota(
+                        window_id=int(atual),
+                        pid=pid,
+                        titulo=titulo,
+                        processo=self._processo_linux(pid) or classe,
+                    ))
+            return janelas
+        finally:
+            lib.XCloseDisplay(display)
+
+    def _filhos_x11(self, lib, display, janela):
+        import ctypes
+
+        raiz = ctypes.c_ulong()
+        pai = ctypes.c_ulong()
+        filhos = ctypes.POINTER(ctypes.c_ulong)()
+        quantidade = ctypes.c_uint()
+        ok = lib.XQueryTree(
+            display, janela, ctypes.byref(raiz), ctypes.byref(pai),
+            ctypes.byref(filhos), ctypes.byref(quantidade),
+        )
+        if not ok or not filhos:
+            return []
+        try:
+            return [int(filhos[i]) for i in range(quantidade.value)]
+        finally:
+            lib.XFree(filhos)
+
+    def _propriedade_x11(self, lib, display, janela, nome):
+        import ctypes
+
+        lib.XInternAtom.restype = ctypes.c_ulong
+        atomo = lib.XInternAtom(display, nome.encode(), True)
+        if not atomo:
+            return None
+        tipo = ctypes.c_ulong()
+        formato = ctypes.c_int()
+        itens = ctypes.c_ulong()
+        restantes = ctypes.c_ulong()
+        dados = ctypes.c_void_p()
+        ok = lib.XGetWindowProperty(
+            display, janela, atomo, 0, 1024, False, 0,
+            ctypes.byref(tipo), ctypes.byref(formato),
+            ctypes.byref(itens), ctypes.byref(restantes),
+            ctypes.byref(dados),
+        )
+        if ok != 0 or not dados.value:
+            return None
+        try:
+            if formato.value == 8:
+                bruto = ctypes.string_at(dados.value, itens.value)
+                return bruto.decode("utf-8", "replace")
+            if formato.value == 32 and itens.value:
+                return ctypes.cast(
+                    dados, ctypes.POINTER(ctypes.c_ulong)
+                )[0]
+            return None
+        finally:
+            lib.XFree(dados)
+
+    def _titulo_x11(self, lib, display, janela):
+        titulo = self._propriedade_x11(
+            lib, display, janela, "_NET_WM_NAME"
+        )
+        if isinstance(titulo, str) and titulo.strip():
+            return titulo.strip()
+        import ctypes
+
+        nome = ctypes.c_char_p()
+        if lib.XFetchName(display, janela, ctypes.byref(nome)) and nome.value:
+            try:
+                return nome.value.decode("utf-8", "replace").strip()
+            finally:
+                lib.XFree(nome)
+        return ""
+
+    def _classe_x11(self, lib, display, janela):
+        import ctypes
+
+        class Dica(ctypes.Structure):
+            _fields_ = [
+                ("res_name", ctypes.c_void_p),
+                ("res_class", ctypes.c_void_p),
+            ]
+
+        dica = Dica()
+        if not lib.XGetClassHint(display, janela, ctypes.byref(dica)):
+            return ""
+        partes = []
+        for ponteiro in (dica.res_class, dica.res_name):
+            if ponteiro:
+                partes.append(
+                    ctypes.string_at(ponteiro).decode(
+                        "utf-8", "replace"
+                    )
+                )
+                lib.XFree(ponteiro)
+        return " ".join(partes)
+
+    def _pid_x11(self, lib, display, janela):
+        pid = self._propriedade_x11(lib, display, janela, "_NET_WM_PID")
+        return int(pid) if isinstance(pid, int) and pid > 0 else None
+
+    @staticmethod
+    def _processo_linux(pid):
+        if not pid:
+            return ""
+        try:
+            with open(f"/proc/{int(pid)}/comm", encoding="utf-8") as arq:
+                return arq.read().strip()
+        except OSError:
+            return ""
+
+    def _janelas_xdotool(self):
+        try:
+            saida = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--name", "."],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as erro:
+            raise ErroEncaixe(
+                "Não foi possível listar as janelas do sistema."
+            ) from erro
+        janelas = []
+        for linha in saida.stdout.splitlines():
+            try:
+                window_id = int(linha.strip())
+            except ValueError:
+                continue
+            titulo = self._xdotool(["getwindowname", str(window_id)])
+            pid_texto = self._xdotool(["getwindowpid", str(window_id)])
+            pid = int(pid_texto) if pid_texto.isdigit() else None
+            janelas.append(JanelaRemota(
+                window_id=window_id, pid=pid, titulo=titulo,
+                processo=self._processo_linux(pid),
+            ))
+        return janelas
+
+    @staticmethod
+    def _xdotool(argumentos):
+        try:
+            saida = subprocess.run(
+                ["xdotool", *argumentos],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            return saida.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def _existe_x11(self, janela):
+        import ctypes
+
+        lib, display = self._abrir_display()
+        try:
+            atributos = ctypes.create_string_buffer(256)
+            return bool(lib.XGetWindowAttributes(
+                display, int(janela.window_id), atributos
+            ))
+        finally:
+            lib.XCloseDisplay(display)
+
+    def _focar_x11(self, janela, mapear=False):
+        lib, display = self._abrir_display()
+        try:
+            if mapear:
+                lib.XMapWindow(display, int(janela.window_id))
+            lib.XRaiseWindow(display, int(janela.window_id))
+            # RevertToParent = 2, CurrentTime = 0.
+            lib.XSetInputFocus(
+                display, int(janela.window_id), 2, 0
+            )
+            lib.XFlush(display)
+        finally:
+            lib.XCloseDisplay(display)
+
+    def _liberar_x11(self, janela):
+        lib, display = self._abrir_display()
+        try:
+            lib.XDefaultRootWindow.restype = __import__("ctypes").c_ulong
+            raiz = lib.XDefaultRootWindow(display)
+            lib.XReparentWindow(
+                display, int(janela.window_id), raiz, 0, 0
+            )
+            lib.XMapWindow(display, int(janela.window_id))
+            lib.XFlush(display)
+        finally:
+            lib.XCloseDisplay(display)
+
+    def _fechar_x11(self, janela):
+        import ctypes
+
+        lib, display = self._abrir_display()
+        try:
+            lib.XInternAtom.restype = ctypes.c_ulong
+            protocolos = lib.XInternAtom(
+                display, b"WM_PROTOCOLS", False
+            )
+            apagar = lib.XInternAtom(
+                display, b"WM_DELETE_WINDOW", False
+            )
+            evento = ctypes.create_string_buffer(192)
+            # XClientMessageEvent: type, window, message_type,
+            # format, data.l[0..1] (offsets x86_64/aarch64 usuais).
+            ctypes.cast(evento, ctypes.POINTER(ctypes.c_int))[0] = 33
+            ctypes.cast(
+                ctypes.byref(evento, 32), ctypes.POINTER(ctypes.c_ulong)
+            )[0] = int(janela.window_id)
+            ctypes.cast(
+                ctypes.byref(evento, 40), ctypes.POINTER(ctypes.c_ulong)
+            )[0] = protocolos
+            ctypes.cast(
+                ctypes.byref(evento, 48), ctypes.POINTER(ctypes.c_int)
+            )[0] = 32
+            ctypes.cast(
+                ctypes.byref(evento, 56), ctypes.POINTER(ctypes.c_ulong)
+            )[0] = apagar
+            ctypes.cast(
+                ctypes.byref(evento, 64), ctypes.POINTER(ctypes.c_ulong)
+            )[0] = 0
+            enviado = lib.XSendEvent(
+                display, int(janela.window_id), False, 0, evento
+            )
+            lib.XFlush(display)
+            return bool(enviado)
+        finally:
+            lib.XCloseDisplay(display)
+
+    # -- Windows -----------------------------------------------------
+    def _janelas_windows(self):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        janelas = []
+        tipo_callback = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def visitar(hwnd, _extra):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            tamanho = user32.GetWindowTextLengthW(hwnd)
+            titulo = ""
+            if tamanho:
+                buffer = ctypes.create_unicode_buffer(tamanho + 1)
+                user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
+                titulo = buffer.value.strip()
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            janelas.append(JanelaRemota(
+                window_id=int(hwnd),
+                pid=int(pid.value) or None,
+                titulo=titulo,
+                processo=self._processo_windows(int(pid.value)),
+            ))
+            return True
+
+        user32.EnumWindows(tipo_callback(visitar), 0)
+        return janelas
+
+    @staticmethod
+    def _processo_windows(pid):
+        if not pid:
+            return ""
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+        )
+        if not handle:
+            return ""
+        try:
+            tamanho = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(tamanho.value)
+            if kernel32.QueryFullProcessImageNameW(
+                handle, 0, buffer, ctypes.byref(tamanho)
+            ):
+                return os.path.basename(buffer.value)
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def _encaixar_windows(self, janela, area):
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = int(janela.window_id)
+        pai = int(area.winId())
+        GWL_STYLE = -16
+        WS_CHILD = 0x40000000
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_SYSMENU = 0x00080000
+        estilo = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        estilo = (
+            (estilo | WS_CHILD)
+            & ~WS_CAPTION & ~WS_THICKFRAME
+            & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX & ~WS_SYSMENU
+        )
+        user32.SetWindowLongW(hwnd, GWL_STYLE, estilo)
+        if not user32.SetParent(hwnd, pai):
+            raise ErroEncaixe(
+                "Não foi possível encaixar a janela da sessão."
+            )
+        user32.MoveWindow(
+            hwnd, 0, 0, max(area.width(), 1),
+            max(area.height(), 1), True,
+        )
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+
+    def _liberar_windows(self, janela):
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = int(janela.window_id)
+        GWL_STYLE = -16
+        WS_CHILD = 0x40000000
+        WS_OVERLAPPEDWINDOW = 0x00CF0000
+        user32.SetParent(hwnd, None)
+        estilo = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        user32.SetWindowLongW(
+            hwnd, GWL_STYLE,
+            (estilo & ~WS_CHILD) | WS_OVERLAPPEDWINDOW,
+        )
+        user32.ShowWindow(hwnd, 5)

@@ -18,6 +18,14 @@ class EventoIPC:
     peer_id: str = ""
     peer_name: str = ""
     peer_platform: str = ""
+    # Opcionais, para a conexão dentro do app: o RustDesk
+    # modificado pode informar a janela da sessão (window_id no
+    # X11, handle/HWND no Windows) e o processo dono dela. Sem
+    # esses campos, o Maxcast tenta localizar a janela no sistema
+    # e, se não conseguir com segurança, mantém a janela separada.
+    window_id: int | None = None
+    process_id: int | None = None
+    window_title: str = ""
 
 
 def interpretar_evento(mensagem):
@@ -63,12 +71,41 @@ def interpretar_evento(mensagem):
     ):
         raise ValueError("Dados do dispositivo remoto inválidos.")
 
+    # Campos opcionais da janela da sessão. Aceita os nomes que o
+    # fork pode usar em cada sistema; valor presente precisa ser
+    # inteiro positivo (bool não vale).
+    def _inteiro_opcional(*nomes):
+        for nome in nomes:
+            if nome in dados and dados[nome] is not None:
+                valor = dados[nome]
+                if (
+                    not isinstance(valor, int)
+                    or isinstance(valor, bool)
+                    or valor <= 0
+                ):
+                    raise ValueError(
+                        "Identificador de janela/processo inválido."
+                    )
+                return valor
+        return None
+
+    window_id = _inteiro_opcional(
+        "window_id", "window_handle", "hwnd"
+    )
+    process_id = _inteiro_opcional("process_id", "pid")
+    window_title = dados.get("window_title", "")
+    if not isinstance(window_title, str):
+        raise ValueError("Título de janela inválido.")
+
     return EventoIPC(
         event=evento,
         connection_id=identificador,
         peer_id=peer_id,
         peer_name=peer_name,
         peer_platform=peer_platform,
+        window_id=window_id,
+        process_id=process_id,
+        window_title=window_title,
     )
 
 class ServidorIPC:

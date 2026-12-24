@@ -231,12 +231,20 @@ class TestConexaoEDashboard(unittest.TestCase):
         campo = self.window.dashboard_codigo_input
         conectar = self.window.dashboard_conectar_button
         abrir = self.window.dashboard_abrir_conexao_button
-        # Bloco à esquerda e campo ocupando o meio, sem
-        # centralizar o grupo inteiro.
+        conjunto = self.window.dashboard_codigo_conjunto
+        # Bloco à esquerda e conjunto campo + botões com largura
+        # contida como na prévia, sem esticar até a borda direita
+        # do card maximizado e sem centralizar o grupo inteiro.
         self.assertLess(
             self.window.icone_nova_conexao.geometry().left(), 40
         )
         self.assertGreater(campo.width(), 620)
+        self.assertLessEqual(campo.width(), 700)
+        self.assertLessEqual(conjunto.width(), 808)
+        card = conjunto.parentWidget()
+        self.assertGreater(
+            card.width() - conjunto.geometry().right(), 250
+        )
         # Conectar logo depois do campo, centrado na vertical dele.
         self.assertLess(
             conectar.geometry().left() - campo.geometry().right(), 40

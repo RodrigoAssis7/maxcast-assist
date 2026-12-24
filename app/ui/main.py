@@ -1,8 +1,14 @@
 import os
 import re
 import sys
+from datetime import datetime
 from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import ServidorIPC
+from app.client.janela_remota import (
+    ErroEncaixe,
+    GerenciadorJanelaRemota,
+    JanelaRemota,
+)
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.data.configuracoes import Configuracoes
@@ -13,6 +19,7 @@ from app.ui.configuracoes import PaginaConfiguracoes
 from app.ui.consulta_id import ConsultaIDThread  # noqa: F401  (reexportado)
 from app.ui.historico import PaginaHistorico
 from app.ui.icones_modulo import IconeModulo
+from app.ui.sessao_remota import PaginaSessaoRemota
 from app.ui.sobre import PaginaSobre
 from app.versao import VERSAO
 
@@ -29,6 +36,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QScrollArea,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -80,7 +88,8 @@ THEMES = {
 class MainWindow(QMainWindow):
     evento_ipc_recebido = Signal(object)
 
-    def __init__(self, banco_atendimentos=None, configuracoes=None):
+    def __init__(self, banco_atendimentos=None, configuracoes=None,
+                 gerenciador_janela=None):
         super().__init__()
 
         self.banco_atendimentos = (
@@ -113,6 +122,12 @@ class MainWindow(QMainWindow):
         self._avisou_bandeja = False
         self.navigation_buttons = []
         self.sessoes_ativas = {}
+        self._sessoes_pendentes = {}
+        # Encaixe da janela remota dentro do app (rota A); nos
+        # testes entra um dublê, sem depender de janela real.
+        self.gerenciador_janela = (
+            gerenciador_janela or GerenciadorJanelaRemota()
+        )
         self.servidor_ipc = None
         self.consulta_id_thread = None
         self.id_local_consultado = False
@@ -162,6 +177,9 @@ class MainWindow(QMainWindow):
 
     def processar_evento_ipc(self, evento):
         if evento.event == "authorization_pending":
+            # Guarda o que já veio (inclusive a janela, se o fork
+            # informar) para usar quando a conexão estabelecer.
+            self._sessoes_pendentes[evento.connection_id] = evento
             mensagem = "Aguardando autorização do dispositivo..."
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(mensagem)
@@ -178,10 +196,29 @@ class MainWindow(QMainWindow):
                 tecnico=self.config.tecnico,
             )
             self._notificar_conexao(evento)
+            pendente = self._sessoes_pendentes.pop(
+                evento.connection_id, None
+            )
             self.adicionar_sessao(
                 evento.connection_id,
-                evento.peer_name,
-                evento.peer_platform,
+                evento.peer_name or (
+                    pendente.peer_name if pendente else ""
+                ),
+                evento.peer_platform or (
+                    pendente.peer_platform if pendente else ""
+                ),
+                peer_id=evento.peer_id or (
+                    pendente.peer_id if pendente else ""
+                ),
+                window_id=evento.window_id or (
+                    pendente.window_id if pendente else None
+                ),
+                process_id=evento.process_id or (
+                    pendente.process_id if pendente else None
+                ),
+                window_title=evento.window_title or (
+                    pendente.window_title if pendente else ""
+                ),
             )
 
             if hasattr(self, "connection_feedback"):
@@ -192,6 +229,7 @@ class MainWindow(QMainWindow):
             self.atualizar_dados_interface()
 
         elif evento.event == "disconnected":
+            self._sessoes_pendentes.pop(evento.connection_id, None)
             self.banco_atendimentos.finalizar_atendimento(
                 evento.connection_id
             )
@@ -212,28 +250,304 @@ class MainWindow(QMainWindow):
 
             self.atualizar_dados_interface()
 
-    def adicionar_sessao(self, connection_id, nome="", plataforma=""):
+    def adicionar_sessao(self, connection_id, nome="", plataforma="",
+                         peer_id="", window_id=None, process_id=None,
+                         window_title=""):
         if connection_id in self.sessoes_ativas:
+            # Evento repetido pode trazer a janela que faltava.
+            sessao = self.sessoes_ativas[connection_id]
+            if window_id and not sessao.get("janela"):
+                sessao["window_id"] = window_id
+                sessao["process_id"] = process_id
+                sessao["window_title"] = window_title
+                self.tentar_encaixar_sessao(connection_id)
             return
         self.sessoes_ativas[connection_id] = {
             "nome": nome or "",
             "plataforma": plataforma or "",
+            "peer_id": peer_id or "",
+            "window_id": window_id,
+            "process_id": process_id,
+            "window_title": window_title or "",
+            "inicio": datetime.now(),
+            "pagina": None,
+            "janela": None,
+            "encaixada": False,
         }
         self.barra_sessoes.adicionar_aba(
             connection_id, nome, plataforma
         )
+        if self._conexoes_dentro_app():
+            self._criar_pagina_sessao(connection_id)
+            self.tentar_encaixar_sessao(connection_id)
+            # A janela do RustDesk pode demorar um instante para
+            # aparecer; tenta de novo sem travar a interface.
+            for atraso in (600, 1800, 3500):
+                QTimer.singleShot(
+                    atraso,
+                    lambda cid=connection_id:
+                        self._tentar_encaixar_se_preciso(cid),
+                )
         self.selecionar_sessao(connection_id)
         self.atualizar_status_sessoes()
 
     def remover_sessao(self, connection_id):
-        if self.sessoes_ativas.pop(connection_id, None) is None:
+        sessao = self.sessoes_ativas.pop(connection_id, None)
+        if sessao is None:
             return
+        pagina = sessao.get("pagina")
+        era_atual = (
+            pagina is not None
+            and hasattr(self, "pages")
+            and self.pages.currentWidget() is pagina
+        )
+        if pagina is not None and hasattr(self, "pages"):
+            self.pages.removeWidget(pagina)
+            pagina.setParent(None)
+            pagina.deleteLater()
         # A aba some; se era a selecionada, a barra seleciona outra
         # sessão restante (sem desconectar nenhuma).
         selecionada = self.barra_sessoes.remover_aba(connection_id)
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.selecionar_sessao(selecionada)
+        if era_atual:
+            if selecionada is not None and self._conexoes_dentro_app():
+                self.selecionar_sessao(selecionada)
+            else:
+                self.show_page(2)
         self.atualizar_status_sessoes()
+
+    # -- conexão dentro do app ---------------------------------------
+    def _conexoes_dentro_app(self):
+        return bool(getattr(self.config, "conexoes_dentro_app", True))
+
+    def _criar_pagina_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or sessao.get("pagina") is not None:
+            return sessao.get("pagina") if sessao else None
+        pagina = PaginaSessaoRemota(
+            connection_id,
+            nome=sessao["nome"],
+            peer_id=sessao["peer_id"],
+            plataforma=sessao["plataforma"],
+            cores=THEMES[self.current_theme],
+            inicio=sessao["inicio"],
+        )
+        pagina.tentar_encaixar_solicitado.connect(
+            self.tentar_encaixar_sessao
+        )
+        pagina.trazer_frente_solicitado.connect(
+            self.trazer_sessao_para_frente
+        )
+        pagina.encerrar_solicitado.connect(self.encerrar_sessao)
+        pagina.ao_redimensionar_area = self._redimensionar_sessao
+        sessao["pagina"] = pagina
+        self.pages.addWidget(pagina)
+        return pagina
+
+    def _tentar_encaixar_se_preciso(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is not None
+            and self._conexoes_dentro_app()
+            and not sessao.get("encaixada")
+        ):
+            self.tentar_encaixar_sessao(connection_id)
+
+    def tentar_encaixar_sessao(self, connection_id):
+        """Tenta encaixar a janela da sessão; fallback sem quebrar."""
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or not self._conexoes_dentro_app():
+            return False
+        pagina = self._criar_pagina_sessao(connection_id)
+        if sessao.get("encaixada"):
+            return True
+        try:
+            janela = sessao.get("janela")
+            if janela is None and sessao.get("window_id"):
+                janela = self.gerenciador_janela.obter(
+                    sessao["window_id"]
+                )
+                if janela is not None and sessao.get("process_id"):
+                    janela = JanelaRemota(
+                        window_id=janela.window_id,
+                        pid=janela.pid or sessao["process_id"],
+                        titulo=janela.titulo or sessao["window_title"],
+                        processo=janela.processo,
+                    )
+            if janela is None:
+                excluir = [
+                    outra["janela"].window_id
+                    for outra in self.sessoes_ativas.values()
+                    if outra.get("janela") is not None
+                ]
+                janela = self.gerenciador_janela.localizar(
+                    peer_id=sessao["peer_id"],
+                    peer_name=sessao["nome"],
+                    excluir_ids=excluir,
+                )
+            if janela is None:
+                pagina.mostrar_separada(
+                    "A conexão está funcionando na janela do "
+                    "RustDesk. Ainda não localizei essa janela com "
+                    "segurança para encaixar aqui.",
+                    pode_trazer=False,
+                )
+                pagina.definir_pode_encerrar(False)
+                return False
+            sessao["janela"] = janela
+            pagina.janela = janela
+            container = self.gerenciador_janela.preparar_encaixe(
+                janela, pagina.area_encaixe
+            )
+        except ErroEncaixe as erro:
+            janela = sessao.get("janela")
+            pagina.mostrar_separada(
+                f"{erro} A conexão continua na janela separada "
+                "do RustDesk.",
+                pode_trazer=janela is not None,
+            )
+            pagina.definir_pode_encerrar(janela is not None)
+            return False
+        except Exception:
+            # Encaixe é experimental: qualquer erro mantém a
+            # conexão viva na janela separada.
+            janela = sessao.get("janela")
+            pagina.mostrar_separada(
+                "Não foi possível encaixar a tela aqui. A conexão "
+                "continua na janela separada do RustDesk.",
+                pode_trazer=janela is not None,
+            )
+            pagina.definir_pode_encerrar(janela is not None)
+            return False
+        sessao["encaixada"] = True
+        pagina.mostrar_encaixe(container)
+        pagina.definir_pode_encerrar(True)
+        self.gerenciador_janela.redimensionar(
+            janela, pagina.area_encaixe
+        )
+        if self.pages.currentWidget() is pagina:
+            pagina.focar()
+            self.gerenciador_janela.focar(janela)
+        return True
+
+    def trazer_sessao_para_frente(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return False
+        if sessao.get("janela") is None:
+            # Localiza sem encaixar, só para trazer para frente.
+            try:
+                excluir = [
+                    outra["janela"].window_id
+                    for outra in self.sessoes_ativas.values()
+                    if outra.get("janela") is not None
+                ]
+                sessao["janela"] = self.gerenciador_janela.localizar(
+                    peer_id=sessao["peer_id"],
+                    peer_name=sessao["nome"],
+                    excluir_ids=excluir,
+                )
+            except ErroEncaixe:
+                sessao["janela"] = None
+        janela = sessao.get("janela")
+        pagina = sessao.get("pagina")
+        if janela is None:
+            if pagina is not None:
+                pagina.mostrar_separada(
+                    "Ainda não localizei a janela desta sessão "
+                    "com segurança.",
+                    pode_trazer=False,
+                )
+            return False
+        if pagina is not None:
+            pagina.janela = janela
+            pagina.definir_pode_encerrar(True)
+        return self.gerenciador_janela.trazer_para_frente(janela)
+
+    def encerrar_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return False
+        janela = sessao.get("janela")
+        pagina = sessao.get("pagina")
+        if janela is None:
+            # Sem janela identificada com segurança, não finge
+            # encerrar: o botão já fica desabilitado com tooltip.
+            if pagina is not None:
+                pagina.definir_pode_encerrar(False)
+            return False
+        if self.gerenciador_janela.fechar(janela):
+            if pagina is not None:
+                pagina.marcar_encerrando()
+            return True
+        if pagina is not None:
+            pagina.mostrar_separada(
+                "Não foi possível pedir o encerramento desta "
+                "sessão. Feche pela janela do RustDesk ou peça "
+                "ao cliente para encerrar.",
+                pode_trazer=True,
+            )
+            pagina.definir_pode_encerrar(True)
+        return False
+
+    def _redimensionar_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is not None
+            and sessao.get("encaixada")
+            and sessao.get("janela") is not None
+            and sessao.get("pagina") is not None
+        ):
+            self.gerenciador_janela.redimensionar(
+                sessao["janela"], sessao["pagina"].area_encaixe
+            )
+
+    def _verificar_janelas_sessoes(self):
+        # Janela conhecida que sumiu = sessão encerrada do outro
+        # lado; remove aba/página e finaliza o atendimento.
+        for connection_id, sessao in list(
+            self.sessoes_ativas.items()
+        ):
+            janela = sessao.get("janela")
+            if janela is None:
+                continue
+            try:
+                existe = self.gerenciador_janela.existe(janela)
+            except Exception:
+                continue
+            if not existe:
+                self.banco_atendimentos.finalizar_atendimento(
+                    connection_id
+                )
+                self.remover_sessao(connection_id)
+                self.atualizar_dados_interface()
+
+    def _sincronizar_paginas_sessoes(self):
+        """Liga/desliga o modo dentro do app nas sessões ativas."""
+        if self._conexoes_dentro_app():
+            for connection_id in list(self.sessoes_ativas):
+                self._criar_pagina_sessao(connection_id)
+                self._tentar_encaixar_se_preciso(connection_id)
+            return
+        # Desligado: devolve janelas encaixadas e volta ao
+        # comportamento anterior (janela separada do RustDesk).
+        estava_em_sessao = False
+        for sessao in self.sessoes_ativas.values():
+            pagina = sessao.get("pagina")
+            if pagina is None:
+                continue
+            if self.pages.currentWidget() is pagina:
+                estava_em_sessao = True
+            if sessao.get("encaixada") and sessao.get("janela"):
+                self.gerenciador_janela.liberar(sessao["janela"])
+            sessao["encaixada"] = False
+            self.pages.removeWidget(pagina)
+            pagina.setParent(None)
+            pagina.deleteLater()
+            sessao["pagina"] = None
+        if estava_em_sessao:
+            self.show_page(2)
 
     def atualizar_status_sessoes(self):
         quantidade = len(self.sessoes_ativas)
@@ -262,6 +576,13 @@ class MainWindow(QMainWindow):
                     "Continuo rodando na bandeja, com as sessões ativas.",
                 )
             return
+
+        # Devolve janelas encaixadas para a área de trabalho;
+        # fechar o Maxcast não derruba a sessão do cliente.
+        for sessao in self.sessoes_ativas.values():
+            if sessao.get("encaixada") and sessao.get("janela"):
+                self.gerenciador_janela.liberar(sessao["janela"])
+                sessao["encaixada"] = False
 
         if self.servidor_ipc is not None:
             self.servidor_ipc.encerrar()
@@ -515,6 +836,33 @@ class MainWindow(QMainWindow):
             quick_textos_widget, 0, Qt.AlignmentFlag.AlignVCenter
         )
 
+        # Conjunto campo + botões com largura contida, como na
+        # prévia aprovada: em janela maximizada ele não estica
+        # até a borda direita do card. O bloco da esquerda e o
+        # "Abrir tela de conexão" ficam nos lugares da prévia;
+        # a borda direita do botão de baixo alinha com a do
+        # conjunto campo + Conectar.
+        self.dashboard_codigo_conjunto = QWidget()
+        self.dashboard_codigo_conjunto.setMaximumWidth(808)
+        self.dashboard_codigo_conjunto.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.dashboard_codigo_conjunto.setObjectName(
+            "dashboardCodigoConjunto"
+        )
+        self.dashboard_codigo_conjunto.setStyleSheet(
+            "#dashboardCodigoConjunto { background: transparent; }"
+        )
+        conjunto_coluna = QVBoxLayout(
+            self.dashboard_codigo_conjunto
+        )
+        conjunto_coluna.setContentsMargins(0, 0, 0, 0)
+        conjunto_coluna.setSpacing(8)
+
+        conjunto_linha = QHBoxLayout()
+        conjunto_linha.setSpacing(16)
+
         self.dashboard_codigo_input = QLineEdit()
         self.dashboard_codigo_input.setPlaceholderText(
             "Digite o código do cliente"
@@ -523,6 +871,7 @@ class MainWindow(QMainWindow):
         self.dashboard_codigo_input.setClearButtonEnabled(True)
         self.dashboard_codigo_input.setFixedHeight(42)
         self.dashboard_codigo_input.setMinimumWidth(240)
+        self.dashboard_codigo_input.setMaximumWidth(700)
         self.dashboard_codigo_input.returnPressed.connect(
             self.conectar_pelo_dashboard
         )
@@ -534,7 +883,7 @@ class MainWindow(QMainWindow):
                        "precisa autorizar.",
             )
         )
-        quick_layout.addWidget(self.dashboard_codigo_input, 1)
+        conjunto_linha.addWidget(self.dashboard_codigo_input, 1)
 
         self.dashboard_conectar_button = QPushButton("Conectar")
         self.dashboard_conectar_button.setObjectName(
@@ -547,18 +896,17 @@ class MainWindow(QMainWindow):
         self.dashboard_conectar_button.clicked.connect(
             self.conectar_pelo_dashboard
         )
-        quick_layout.addWidget(
+        conjunto_linha.addWidget(
             self.dashboard_conectar_button, 0,
             Qt.AlignmentFlag.AlignVCenter,
         )
-        quick_coluna.addLayout(quick_layout)
+        conjunto_coluna.addLayout(conjunto_linha)
 
         quick_rodape = QHBoxLayout()
         quick_rodape.setSpacing(12)
-        # Alinha o feedback com o campo: ícone + textos + respiros.
-        # O "Abrir tela de conexão" fica embaixo, à direita, onde
-        # estava na prévia.
-        quick_rodape.addSpacing(256)
+        # Feedback embaixo do campo e "Abrir tela de conexão"
+        # embaixo, à direita, com a borda direita alinhada à do
+        # conjunto campo + Conectar, como na prévia.
         self.dashboard_feedback = QLabel(
             "Enter também inicia. O cliente ainda precisa autorizar."
         )
@@ -583,7 +931,13 @@ class MainWindow(QMainWindow):
             self.dashboard_abrir_conexao_button, 0,
             Qt.AlignmentFlag.AlignVCenter,
         )
-        quick_coluna.addLayout(quick_rodape)
+        conjunto_coluna.addLayout(quick_rodape)
+        quick_layout.addWidget(
+            self.dashboard_codigo_conjunto, 10,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        quick_layout.addStretch(1)
+        quick_coluna.addLayout(quick_layout)
 
         layout.addWidget(quick_card)
 
@@ -688,16 +1042,33 @@ class MainWindow(QMainWindow):
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.
 
-        Sincroniza a aba na barra de sessões e o card em
-        Atendimentos. PONTO DE EXTENSÃO: trazer a janela remota do
-        RustDesk daquela sessão para frente ainda não é possível —
-        não há comando IPC no RustDesk modificado nem controle de
-        janela do SO no código. Quando existir, ligue-o aqui.
+        Sincroniza aba e card e, com o modo dentro do app ligado,
+        mostra a página daquela sessão (tela encaixada ou estado
+        de janela separada), com foco na tela remota.
         """
         if hasattr(self, "barra_sessoes"):
             self.barra_sessoes.selecionar(connection_id)
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.selecionar_sessao(connection_id)
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or not self._conexoes_dentro_app():
+            return
+        pagina = self._criar_pagina_sessao(connection_id)
+        if pagina is None:
+            return
+        self.pages.setCurrentWidget(pagina)
+        nome = sessao["nome"] or "Cliente sem nome"
+        self.page_title.setText(nome)
+        self.page_description.setText(
+            "Sessão remota dentro do Maxcast Assist"
+            if sessao.get("encaixada")
+            else "Sessão remota em janela separada do RustDesk"
+        )
+        for indice, button in enumerate(self.navigation_buttons):
+            button.setChecked(indice == 2)
+        pagina.focar()
+        if sessao.get("janela") is not None:
+            self.gerenciador_janela.focar(sessao["janela"])
 
     def build_historico_page(self):
         self.historico_page = PaginaHistorico(
@@ -769,9 +1140,15 @@ class MainWindow(QMainWindow):
         self.atualizar_duracoes_ativas()
 
     def atualizar_duracoes_ativas(self):
-        # Tick de 1s: cronômetros dos cards de Atendimentos.
+        # Tick de 1s: cronômetros dos cards e das páginas de
+        # sessão, e detecção de janela remota que sumiu.
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.atualizar_cronometros()
+        for sessao in self.sessoes_ativas.values():
+            pagina = sessao.get("pagina")
+            if pagina is not None:
+                pagina.atualizar_cronometro()
+        self._verificar_janelas_sessoes()
 
     def build_connections_page(self):
         page = QWidget()
@@ -1024,6 +1401,7 @@ class MainWindow(QMainWindow):
         RustDesk.definir_executavel(self.config.rustdesk_bin)
         self._configurar_bandeja()
         self.atualizar_boas_vindas()
+        self._sincronizar_paginas_sessoes()
         if hasattr(self, "sobre_page"):
             self.sobre_page.atualizar_diagnostico()
 
@@ -1284,6 +1662,10 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        if hasattr(self, "barra_sessoes"):
+            # Tela principal: nenhuma aba de sessão destacada.
+            # As sessões continuam ativas nas abas.
+            self.barra_sessoes.selecionar(None)
         if index == 1 and not self.id_local_consultado:
             self.consultar_id_local()
         if index == 4 and hasattr(self, "configuracoes_page"):
@@ -1590,6 +1972,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "sobre_page"):
             self.sobre_page.atualizar_tema(c)
 
+        for sessao in getattr(self, "sessoes_ativas", {}).values():
+            pagina = sessao.get("pagina")
+            if pagina is not None:
+                pagina.atualizar_tema(c)
 
 
 def main():

@@ -193,19 +193,34 @@ class BancoAtendimentos:
             return [dict(registro) for registro in registros]
 
     # -- retenção e exportação (tela de Configurações) ---------------
-    def _limite_retencao(self, dias, agora=None):
+    def _limite_retencao(self, retencao, agora=None):
+        """Limite de início mantido, ou None para "nunca limpar".
+
+        Aceita as opções das Configurações ("diariamente", 10, 20,
+        30, 90, "nunca") e, por compatibilidade, qualquer número
+        positivo de dias. "diariamente" mantém só o dia atual.
+        """
         from datetime import timedelta
 
-        if not isinstance(dias, int) or isinstance(dias, bool) or dias < 1:
-            raise ValueError("Retenção deve ser um número de dias positivo.")
+        if retencao in ("nunca", None):
+            return None
         referencia = agora or self._agora()
-        return (referencia - timedelta(days=dias)).isoformat(
+        if retencao == "diariamente":
+            return referencia.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).isoformat(timespec="seconds")
+        if (not isinstance(retencao, int)
+                or isinstance(retencao, bool) or retencao < 1):
+            raise ValueError("Retenção inválida.")
+        return (referencia - timedelta(days=retencao)).isoformat(
             timespec="seconds"
         )
 
-    def contar_antigos(self, dias, agora=None):
-        """Finalizados/interrompidos mais antigos que a retenção."""
-        limite = self._limite_retencao(dias, agora)
+    def contar_antigos(self, retencao, agora=None):
+        """Finalizados/interrompidos fora da retenção escolhida."""
+        limite = self._limite_retencao(retencao, agora)
+        if limite is None:
+            return 0
         with self._conectar() as conexao:
             resultado = conexao.execute("""
                 SELECT COUNT(*) AS total FROM atendimentos
@@ -213,9 +228,11 @@ class BancoAtendimentos:
             """, (limite,)).fetchone()
             return resultado["total"]
 
-    def apagar_antigos(self, dias, agora=None):
+    def apagar_antigos(self, retencao, agora=None):
         """Apaga o histórico fora da retenção; nunca sessões ativas."""
-        limite = self._limite_retencao(dias, agora)
+        limite = self._limite_retencao(retencao, agora)
+        if limite is None:
+            return 0
         with self._conectar() as conexao:
             cursor = conexao.execute("""
                 DELETE FROM atendimentos

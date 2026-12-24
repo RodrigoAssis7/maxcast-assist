@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -21,12 +22,12 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from app.client.rustdesk import RustDesk
+from app.data.configuracoes import RETENCOES_HISTORICO
 from app.ui.consulta_id import ConsultaIDThread
 
 # PONTO DE EXTENSÃO: quando existir um servidor de atualizações,
@@ -89,11 +90,6 @@ class PaginaConfiguracoes(QWidget):
         self._timer_tecnico.setSingleShot(True)
         self._timer_tecnico.setInterval(500)
         self._timer_tecnico.timeout.connect(self._salvar_tecnico)
-
-        self._timer_retencao = QTimer(self)
-        self._timer_retencao.setSingleShot(True)
-        self._timer_retencao.setInterval(600)
-        self._timer_retencao.timeout.connect(self._aplicar_retencao)
 
         self._montar()
         self.atualizar_tema(cores)
@@ -245,34 +241,39 @@ class PaginaConfiguracoes(QWidget):
         linha = QHBoxLayout()
         linha.addWidget(QLabel("Manter histórico por"))
         linha.addStretch()
-        self.campo_retencao = QSpinBox()
-        self.campo_retencao.setRange(1, 3650)
-        self.campo_retencao.setSuffix(" dias")
-        self.campo_retencao.setMinimumWidth(130)
-        self.campo_retencao.valueChanged.connect(
-            lambda _v: self._timer_retencao.start()
+        self.campo_retencao = QComboBox()
+        self.campo_retencao.setObjectName("cfgRetencao")
+        self.campo_retencao.setMinimumWidth(190)
+        self.campo_retencao.setCursor(Qt.CursorShape.PointingHandCursor)
+        for valor, rotulo in RETENCOES_HISTORICO:
+            self.campo_retencao.addItem(rotulo, valor)
+        self.campo_retencao.currentIndexChanged.connect(
+            lambda _i: self._aplicar_retencao()
         )
         linha.addWidget(self.campo_retencao)
         layout.addLayout(linha)
-        nota2 = QLabel(
-            "Atendimentos finalizados ou interrompidos mais antigos "
-            "são apagados. Sessões ativas nunca são apagadas."
-        )
-        nota2.setObjectName("cfgMuted")
-        nota2.setWordWrap(True)
-        layout.addWidget(nota2)
+        self.nota_retencao = QLabel()
+        self.nota_retencao.setObjectName("cfgMuted")
+        self.nota_retencao.setWordWrap(True)
+        layout.addWidget(self.nota_retencao)
 
         botoes = QHBoxLayout()
         exportar = QPushButton("Exportar histórico")
         exportar.setObjectName("cfgBotao")
         exportar.setCursor(Qt.CursorShape.PointingHandCursor)
         exportar.clicked.connect(self._exportar_historico)
-        limpar = QPushButton("Limpar histórico antigo")
-        limpar.setObjectName("cfgBotao")
-        limpar.setCursor(Qt.CursorShape.PointingHandCursor)
-        limpar.clicked.connect(self._limpar_historico)
+        self.botao_limpar_historico = QPushButton(
+            "Limpar histórico antigo"
+        )
+        self.botao_limpar_historico.setObjectName("cfgBotao")
+        self.botao_limpar_historico.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.botao_limpar_historico.clicked.connect(
+            self._limpar_historico
+        )
         botoes.addWidget(exportar)
-        botoes.addWidget(limpar)
+        botoes.addWidget(self.botao_limpar_historico)
         botoes.addStretch()
         layout.addLayout(botoes)
         return card
@@ -380,7 +381,13 @@ class PaginaConfiguracoes(QWidget):
     def _sincronizar_controles(self):
         self.campo_rustdesk.setText(self.config.rustdesk_bin)
         self.campo_tecnico.setText(self.config.tecnico)
-        self.campo_retencao.setValue(self.config.retencao_dias)
+        indice = self.campo_retencao.findData(
+            self.config.retencao_historico
+        )
+        self.campo_retencao.blockSignals(True)
+        self.campo_retencao.setCurrentIndex(max(indice, 0))
+        self.campo_retencao.blockSignals(False)
+        self._atualizar_estado_retencao()
         for toggle, chave in (
             (self.toggle_avisar, "avisar_conexao"),
             (self.toggle_iniciar, "iniciar_com_sistema"),
@@ -435,10 +442,22 @@ class PaginaConfiguracoes(QWidget):
                 background-color: {c['orange']}; color: #FFFFFF;
                 border-color: {c['orange']};
             }}
-            QSpinBox {{
+            #cfgRetencao {{
                 background-color: {c['input']}; color: {c['text']};
                 border: 1px solid {c['border']}; border-radius: 7px;
-                padding: 10px 12px;
+                padding: 10px 12px; font-weight: 600;
+            }}
+            #cfgRetencao:hover, #cfgRetencao:focus {{
+                border-color: {c['orange']};
+            }}
+            #cfgRetencao QAbstractItemView {{
+                background-color: {c['surface']}; color: {c['text']};
+                border: 1px solid {c['border']};
+                selection-background-color: {c['orange']};
+                selection-color: #FFFFFF; outline: none;
+            }}
+            #cfgBotao:disabled {{
+                color: {c['muted']}; border-color: {c['border']};
             }}
         """)
         for toggle in (self.toggle_avisar, self.toggle_iniciar,
@@ -531,17 +550,56 @@ class PaginaConfiguracoes(QWidget):
             self._feedback("Nome do técnico salvo.")
             self.configuracao_alterada.emit()
 
-    def _aplicar_retencao(self):
-        self._timer_retencao.stop()
-        dias = self.campo_retencao.value()
-        alteradas = self.config.atualizar(retencao_dias=dias)
-        apagados = self.banco.apagar_antigos(dias)
-        if alteradas or apagados:
-            self._feedback(
-                f"Retenção de {dias} dias salva."
-                + (f" {apagados} registro(s) antigo(s) apagado(s)."
-                   if apagados else "")
+    def _atualizar_estado_retencao(self):
+        valor = self.campo_retencao.currentData()
+        if valor == "diariamente":
+            texto = (
+                "Limpar diariamente mantém só os atendimentos de "
+                "hoje; os de dias anteriores são apagados. "
+                "Sessões ativas nunca são apagadas."
             )
+        elif valor == "nunca":
+            texto = (
+                "Nunca limpar: nenhum atendimento é apagado "
+                "automaticamente."
+            )
+        else:
+            texto = (
+                f"Atendimentos finalizados ou interrompidos com "
+                f"mais de {valor} dias são apagados. "
+                "Sessões ativas nunca são apagadas."
+            )
+        self.nota_retencao.setText(texto)
+        nunca = valor == "nunca"
+        self.botao_limpar_historico.setEnabled(not nunca)
+        self.botao_limpar_historico.setToolTip(
+            "Desativado porque a retenção está em \"Nunca limpar\"."
+            if nunca else ""
+        )
+
+    def _aplicar_retencao(self):
+        valor = self.campo_retencao.currentData()
+        rotulo = self.campo_retencao.currentText()
+        alteradas = self.config.atualizar(retencao_historico=valor)
+        self._atualizar_estado_retencao()
+        apagados = self.banco.apagar_antigos(valor)
+        if alteradas or apagados:
+            if valor == "nunca":
+                mensagem = (
+                    "Retenção salva: nunca limpar o histórico."
+                )
+            elif valor == "diariamente":
+                mensagem = (
+                    "Retenção salva: limpar diariamente, "
+                    "mantendo só os atendimentos de hoje."
+                )
+            else:
+                mensagem = f"Retenção de {rotulo} salva."
+            if apagados:
+                mensagem += (
+                    f" {apagados} registro(s) antigo(s) apagado(s)."
+                )
+            self._feedback(mensagem)
             self.configuracao_alterada.emit()
             if apagados:
                 self.historico_alterado.emit()
@@ -567,25 +625,35 @@ class PaginaConfiguracoes(QWidget):
         )
 
     def _limpar_historico(self):
-        dias = self.config.retencao_dias
-        quantidade = self.banco.contar_antigos(dias)
+        valor = self.config.retencao_historico
+        if valor == "nunca":
+            self._feedback(
+                "A retenção está em \"Nunca limpar\"; "
+                "nenhum registro foi apagado."
+            )
+            return
+        if valor == "diariamente":
+            descricao = "de dias anteriores a hoje"
+        else:
+            descricao = f"com mais de {valor} dias"
+        quantidade = self.banco.contar_antigos(valor)
         if quantidade == 0:
             QMessageBox.information(
                 self, "Limpar histórico antigo",
-                f"Nenhum atendimento finalizado ou interrompido "
-                f"com mais de {dias} dias.",
+                "Nenhum atendimento finalizado ou interrompido "
+                f"{descricao}.",
             )
             return
         resposta = QMessageBox.question(
             self, "Limpar histórico antigo",
             f"Apagar {quantidade} atendimento(s) finalizado(s) ou "
-            f"interrompido(s) com mais de {dias} dias?\n\n"
+            f"interrompido(s) {descricao}?\n\n"
             "Sessões ativas não são apagadas. "
             "Esta ação não pode ser desfeita.",
         )
         if resposta != QMessageBox.StandardButton.Yes:
             return
-        apagados = self.banco.apagar_antigos(dias)
+        apagados = self.banco.apagar_antigos(valor)
         self._feedback(f"{apagados} registro(s) antigo(s) apagado(s).")
         self.historico_alterado.emit()
 

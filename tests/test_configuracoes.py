@@ -15,7 +15,7 @@ from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import EventoIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
-from app.data.configuracoes import Configuracoes
+from app.data.configuracoes import RETENCOES_HISTORICO, Configuracoes
 from app.ui.main import MainWindow
 
 
@@ -35,6 +35,20 @@ def inserir(banco, connection_id, dias_atras, status, tecnico=""):
         )
 
 
+def inserir_em(banco, connection_id, inicio, status):
+    texto = inicio.isoformat(timespec="seconds")
+    with banco._conectar() as conexao:
+        conexao.execute(
+            """
+            INSERT INTO atendimentos (
+                connection_id, peer_id, peer_name, peer_platform,
+                tecnico, inicio, fim, duracao_segundos, status
+            ) VALUES (?, '123456789', 'PC', 'Windows', '', ?, ?, 60, ?)
+            """,
+            (connection_id, texto, texto, status),
+        )
+
+
 class TestConfiguracoesDados(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
@@ -46,16 +60,18 @@ class TestConfiguracoesDados(unittest.TestCase):
     def test_padroes_e_round_trip(self):
         config = Configuracoes(self.caminho)
         self.assertEqual(config.tema, "escuro")
+        self.assertEqual(config.retencao_historico, 90)
         self.assertEqual(config.retencao_dias, 90)
         self.assertTrue(config.avisar_conexao)
         self.assertFalse(config.iniciar_com_sistema)
         self.assertTrue(config.minimizar_para_bandeja)
 
         config.atualizar(tema="claro", tecnico="Rodrigo",
-                         retencao_dias=30, avisar_conexao=False)
+                         retencao_historico=30, avisar_conexao=False)
         relida = Configuracoes(self.caminho)
         self.assertEqual(relida.tema, "claro")
         self.assertEqual(relida.tecnico, "Rodrigo")
+        self.assertEqual(relida.retencao_historico, 30)
         self.assertEqual(relida.retencao_dias, 30)
         self.assertFalse(relida.avisar_conexao)
 
@@ -69,8 +85,48 @@ class TestConfiguracoesDados(unittest.TestCase):
         )
         config = Configuracoes(self.caminho)
         self.assertEqual(config.tema, "escuro")
-        self.assertEqual(config.retencao_dias, 90)
+        self.assertEqual(config.retencao_historico, 90)
         self.assertEqual(config.tecnico, "Ana")
+
+    def test_todas_opcoes_retencao_persistem(self):
+        for valor, _rotulo in RETENCOES_HISTORICO:
+            with self.subTest(valor=valor):
+                config = Configuracoes(self.caminho)
+                config.atualizar(retencao_historico=valor)
+                self.assertEqual(
+                    Configuracoes(self.caminho).retencao_historico,
+                    valor,
+                )
+        with self.assertRaises(ValueError):
+            Configuracoes(self.caminho).atualizar(
+                retencao_historico=45
+            )
+
+    def test_migracao_retencao_antiga_para_opcao_mais_proxima(self):
+        casos = [
+            (1, "diariamente"), (5, "diariamente"), (6, 10),
+            (14, 10), (16, 20), (45, 30), (90, 90), (365, 90),
+            (0, 90), (-5, 90), ("abc", 90), (None, 90),
+        ]
+        for antigo, esperado in casos:
+            with self.subTest(antigo=antigo):
+                self.caminho.write_text(
+                    json.dumps({"retencao_dias": antigo}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    Configuracoes(self.caminho).retencao_historico,
+                    esperado,
+                )
+        # A chave nova tem precedência sobre a antiga.
+        self.caminho.write_text(
+            json.dumps({"retencao_dias": 10,
+                        "retencao_historico": "nunca"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            Configuracoes(self.caminho).retencao_historico, "nunca"
+        )
 
     def test_valor_invalido_rejeitado(self):
         config = Configuracoes(self.caminho)
@@ -102,6 +158,37 @@ class TestRetencaoExportacao(unittest.TestCase):
         self.assertEqual(
             {r["status"] for r in restantes},
             {"em_andamento", "finalizado"},
+        )
+
+    def test_nunca_limpar_nao_apaga_nada(self):
+        self.assertEqual(self.banco.contar_antigos("nunca"), 0)
+        self.assertEqual(self.banco.apagar_antigos("nunca"), 0)
+        self.assertEqual(len(self.banco.listar_atendimentos()), 4)
+
+    def test_limpar_diariamente_mantem_so_hoje_e_ativos(self):
+        agora = datetime.now().astimezone().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        inserir_em(self.banco, 10, agora, "finalizado")
+        inserir_em(
+            self.banco, 11, agora - timedelta(days=1), "finalizado"
+        )
+        inserir_em(
+            self.banco, 12, agora - timedelta(days=1), "interrompido"
+        )
+        inserir_em(
+            self.banco, 13, agora - timedelta(days=30), "em_andamento"
+        )
+        # No setUp, 3 finalizados/interrompidos também são antigos.
+        self.assertEqual(
+            self.banco.contar_antigos("diariamente", agora=agora), 5
+        )
+        self.assertEqual(
+            self.banco.apagar_antigos("diariamente", agora=agora), 5
+        )
+        restantes = self.banco.listar_atendimentos()
+        self.assertEqual(
+            {r["connection_id"] for r in restantes}, {10, 3, 13}
         )
 
     def test_exportar_csv_com_bom_e_colunas(self):
@@ -248,6 +335,79 @@ class TestConfiguracoesUI(unittest.TestCase):
         )
         registro = self.banco.listar_em_andamento()[0]
         self.assertEqual(registro["tecnico"], "Rodrigo")
+
+    def test_combo_retencao_opcoes_e_padrao(self):
+        rotulos = [
+            self.pagina.campo_retencao.itemText(i)
+            for i in range(self.pagina.campo_retencao.count())
+        ]
+        self.assertEqual(rotulos, [
+            "Limpar diariamente", "10 dias", "20 dias", "30 dias",
+            "90 dias", "Nunca limpar",
+        ])
+        self.assertEqual(
+            self.pagina.campo_retencao.currentText(), "90 dias"
+        )
+        self.assertTrue(
+            self.pagina.botao_limpar_historico.isEnabled()
+        )
+
+    def test_cada_opcao_retencao_persiste_e_aplica(self):
+        # Registro de 25 dias: sai em diariamente/10/20, fica no resto.
+        for valor in ("diariamente", 10, 20, 30, 90, "nunca"):
+            with self.subTest(valor=valor):
+                inserir(self.banco, 99, 25, "finalizado")
+                indice = self.pagina.campo_retencao.findData(valor)
+                self.pagina.campo_retencao.setCurrentIndex(indice)
+                self.assertEqual(self.config.retencao_historico, valor)
+                self.assertEqual(
+                    Configuracoes(self.config.caminho)
+                    .retencao_historico,
+                    valor,
+                )
+                restantes = [
+                    r for r in self.banco.listar_atendimentos()
+                    if r["connection_id"] == 99
+                ]
+                if valor in ("diariamente", 10, 20):
+                    self.assertEqual(restantes, [])
+                else:
+                    self.assertEqual(len(restantes), 1)
+                    with self.banco._conectar() as conexao:
+                        conexao.execute(
+                            "DELETE FROM atendimentos "
+                            "WHERE connection_id = 99"
+                        )
+
+    def test_nunca_limpar_desabilita_botao_e_nao_apaga(self):
+        inserir(self.banco, 1, 200, "finalizado")
+        indice = self.pagina.campo_retencao.findData("nunca")
+        self.pagina.campo_retencao.setCurrentIndex(indice)
+        self.assertFalse(
+            self.pagina.botao_limpar_historico.isEnabled()
+        )
+        self.assertIn("Nunca limpar", self.pagina.nota_retencao.text())
+        self.pagina._limpar_historico()
+        self.assertEqual(len(self.banco.listar_atendimentos()), 1)
+        self.assertIn("nenhum registro", self.pagina.feedback.text())
+
+    def test_limpar_diariamente_pela_pagina(self):
+        agora = datetime.now().astimezone()
+        inserir_em(self.banco, 1, agora, "finalizado")
+        inserir_em(
+            self.banco, 2, agora - timedelta(days=1), "finalizado"
+        )
+        inserir_em(
+            self.banco, 3, agora - timedelta(days=10), "em_andamento"
+        )
+        indice = self.pagina.campo_retencao.findData("diariamente")
+        self.pagina.campo_retencao.setCurrentIndex(indice)
+        self.assertIn("só os atendimentos de hoje",
+                      self.pagina.nota_retencao.text())
+        restantes = self.banco.listar_atendimentos()
+        self.assertEqual(
+            {r["connection_id"] for r in restantes}, {1, 3}
+        )
 
     def test_limpar_historico_confirma_com_contagem(self):
         inserir(self.banco, 1, 200, "finalizado")

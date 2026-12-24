@@ -28,11 +28,42 @@ def caminho_rustdesk_padrao():
 
 TEMAS_VALIDOS = ("escuro", "claro", "sistema")
 
+# Opções fechadas da retenção do histórico (valor salvo, rótulo).
+# "diariamente" mantém só os atendimentos do dia atual;
+# "nunca" desliga qualquer limpeza automática/manual pela retenção.
+RETENCOES_HISTORICO = (
+    ("diariamente", "Limpar diariamente"),
+    (10, "10 dias"),
+    (20, "20 dias"),
+    (30, "30 dias"),
+    (90, "90 dias"),
+    ("nunca", "Nunca limpar"),
+)
+RETENCAO_HISTORICO_PADRAO = 90
+
+
+def normalizar_retencao_historico(valor):
+    """Converte valores antigos/inválidos para a opção mais próxima.
+
+    A versão anterior salvava qualquer número de dias em
+    ``retencao_dias``. Valores fora da lista atual caem para a
+    opção numericamente mais próxima (1 dia = limpar diariamente);
+    valores inválidos voltam ao padrão de 90 dias.
+    """
+    validos = [opcao for opcao, _rotulo in RETENCOES_HISTORICO]
+    if type(valor) in (str, int) and valor in validos:
+        return valor
+    if isinstance(valor, int) and not isinstance(valor, bool) and valor >= 1:
+        numericas = [(1, "diariamente"), (10, 10), (20, 20),
+                     (30, 30), (90, 90)]
+        return min(numericas, key=lambda item: abs(item[0] - valor))[1]
+    return RETENCAO_HISTORICO_PADRAO
+
 PADROES = {
     "tema": "escuro",
     "rustdesk_bin": None,  # preenchido com caminho_rustdesk_padrao()
     "tecnico": "",
-    "retencao_dias": 90,
+    "retencao_historico": RETENCAO_HISTORICO_PADRAO,
     "avisar_conexao": True,
     "iniciar_com_sistema": False,
     "minimizar_para_bandeja": True,
@@ -68,6 +99,16 @@ class Configuracoes:
     def como_dict(self):
         return dict(self._valores)
 
+    @property
+    def retencao_dias(self):
+        """Compatibilidade: dias da retenção (None = nunca limpar)."""
+        valor = self._valores["retencao_historico"]
+        if valor == "diariamente":
+            return 1
+        if valor == "nunca":
+            return None
+        return valor
+
     # -- persistência ----------------------------------------------
     def carregar(self):
         try:
@@ -77,8 +118,15 @@ class Configuracoes:
         if not isinstance(dados, dict):
             return
         for chave, valor in dados.items():
-            if chave in self._valores and self._valido(chave, valor):
+            if chave == "retencao_historico":
+                self._valores[chave] = normalizar_retencao_historico(valor)
+            elif chave in self._valores and self._valido(chave, valor):
                 self._valores[chave] = self._normalizar(chave, valor)
+        # Migração da chave antiga, só se a nova ainda não existir.
+        if "retencao_historico" not in dados and "retencao_dias" in dados:
+            self._valores["retencao_historico"] = (
+                normalizar_retencao_historico(dados["retencao_dias"])
+            )
 
     def salvar(self):
         self.caminho.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +139,13 @@ class Configuracoes:
 
     def atualizar(self, **mudancas):
         """Valida, aplica e salva. Retorna as chaves alteradas."""
+        # Compatibilidade com a chave antiga de dias livres.
+        if "retencao_dias" in mudancas:
+            dias = mudancas.pop("retencao_dias")
+            mudancas.setdefault(
+                "retencao_historico",
+                normalizar_retencao_historico(dias),
+            )
         alteradas = []
         for chave, valor in mudancas.items():
             if chave not in self._valores:
@@ -112,11 +167,10 @@ class Configuracoes:
             return valor in TEMAS_VALIDOS
         if chave in ("rustdesk_bin", "tecnico"):
             return isinstance(valor, str)
-        if chave == "retencao_dias":
+        if chave == "retencao_historico":
             return (
-                isinstance(valor, int)
-                and not isinstance(valor, bool)
-                and 1 <= valor <= 3650
+                not isinstance(valor, bool)
+                and valor in [opcao for opcao, _ in RETENCOES_HISTORICO]
             )
         return isinstance(valor, bool)
 

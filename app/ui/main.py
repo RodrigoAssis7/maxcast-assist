@@ -11,6 +11,8 @@ from app.ui.barra_sessoes import BarraSessoes
 from app.ui.configuracoes import PaginaConfiguracoes
 from app.ui.consulta_id import ConsultaIDThread  # noqa: F401  (reexportado)
 from app.ui.historico import PaginaHistorico
+from app.ui.sobre import PaginaSobre
+from app.versao import VERSAO
 
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
@@ -88,7 +90,7 @@ class MainWindow(QMainWindow):
         # sessões ativas).
         try:
             self.banco_atendimentos.apagar_antigos(
-                self.config.retencao_dias
+                self.config.retencao_historico
             )
         except (OSError, ValueError):
             pass
@@ -295,7 +297,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.build_atendimentos_page())
         self.pages.addWidget(self.build_historico_page())
         self.pages.addWidget(self.build_configuracoes_page())
-        self.pages.addWidget(self.build_placeholder_page("Sobre"))
+        self.pages.addWidget(self.build_sobre_page())
 
         content_layout.addWidget(self.pages, 1)
         root_layout.addWidget(content, 1)
@@ -788,28 +790,9 @@ class MainWindow(QMainWindow):
         # Sem bandeja, o aviso discreto é o feedback da tela de
         # conexão / status de sessões, já atualizado no evento.
 
-    def build_placeholder_page(self, name):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-
-        panel = QFrame()
-        panel.setObjectName("panel")
-        panel_layout = QVBoxLayout(panel)
-        panel_layout.setContentsMargins(24, 24, 24, 24)
-
-        title = QLabel(name)
-        title.setObjectName("cardTitle")
-
-        description = QLabel("Esta seção será implementada nas próximas etapas.")
-        description.setObjectName("mutedText")
-
-        panel_layout.addWidget(title)
-        panel_layout.addWidget(description)
-        panel_layout.addStretch()
-
-        layout.addWidget(panel, 1)
-        return page
+    def build_sobre_page(self):
+        self.sobre_page = PaginaSobre(THEMES[self.current_theme])
+        return self.sobre_page
 
     def consultar_id_local(self):
         if (
@@ -879,9 +862,10 @@ class MainWindow(QMainWindow):
              "Histórico", "Configurações", "Sobre")[index]
         )
         self.page_description.setText(
-            "Preferências do Maxcast Assist neste computador."
-            if index == 4
-            else "Central de operações e suporte remoto"
+            {
+                4: "Preferências do Maxcast Assist neste computador.",
+                5: "O aplicativo, a Maxcast e onde pedir ajuda.",
+            }.get(index, "Central de operações e suporte remoto")
         )
 
         for button_index, button in enumerate(self.navigation_buttons):
@@ -1117,10 +1101,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "configuracoes_page"):
             self.configuracoes_page.atualizar_tema(c)
 
+        if hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_tema(c)
+
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Maxcast Assist")
+    app.setApplicationVersion(VERSAO)
 
     diretorio_dados = Path.home() / ".local" / "share" / "maxcast-assist"
     diretorio_dados.mkdir(parents=True, exist_ok=True)

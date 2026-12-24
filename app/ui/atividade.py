@@ -3,13 +3,16 @@
 Mostra os atendimentos mais recentes (dados reais do SQLite) em cards,
 seguindo o padrão visual do Maxcast Assist: fundo azul-marinho, cards
 arredondados, laranja de destaque e ícones de sistema operacional
-desenhados com QPainter (sem imagens externas).
+desenhados com QPainter; Linux e macOS usam as imagens oficiais
+fornecidas pelo Rodrigo, embutidas em app/ui/icones.py.
 """
 
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPen
+from app.ui.icones import pixmap_sistema
+
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -146,11 +149,24 @@ class IconeSistema(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(
+            QPainter.RenderHint.SmoothPixmapTransform
+        )
+        pixmap = pixmap_sistema(self.sistema)
+        if pixmap is not None and not pixmap.isNull():
+            # Imagem oficial fornecida pelo Rodrigo, sem redesenho:
+            # só escala proporcional dentro da caixa do ícone.
+            destino = pixmap.size()
+            destino.scale(42, 42, Qt.AspectRatioMode.KeepAspectRatio)
+            x = (self.width() - destino.width()) // 2
+            y = (self.height() - destino.height()) // 2
+            painter.drawPixmap(x, y, destino.width(), destino.height(),
+                               pixmap)
+            painter.end()
+            return
         painter.translate(2, 2)
         desenho = {
             "windows": self._desenhar_windows,
-            "linux": self._desenhar_linux,
-            "macos": self._desenhar_macos,
         }.get(self.sistema, self._desenhar_generico)
         desenho(painter)
         painter.end()
@@ -163,48 +179,6 @@ class IconeSistema(QWidget):
         for (x, y), cor in zip(posicoes, cores):
             painter.setBrush(QColor(cor))
             painter.drawRoundedRect(x, y, 14, 14, 2, 2)
-
-    def _desenhar_linux(self, painter):
-        # Pinguim simples: corpo preto, barriga branca, bico e pés laranja.
-        painter.setPen(Qt.PenStyle.NoPen)
-        # Pés
-        painter.setBrush(QColor("#F28C28"))
-        painter.drawEllipse(9, 36, 10, 5)
-        painter.drawEllipse(23, 36, 10, 5)
-        # Corpo
-        painter.setBrush(QColor("#1F2937"))
-        painter.drawEllipse(8, 3, 26, 36)
-        # Barriga/rosto
-        painter.setBrush(QColor("#F8FAFC"))
-        painter.drawEllipse(13, 13, 16, 24)
-        # Olhos
-        painter.setBrush(QColor("#111827"))
-        painter.drawEllipse(16, 10, 3, 4)
-        painter.drawEllipse(23, 10, 3, 4)
-        # Bico
-        painter.setBrush(QColor("#F28C28"))
-        bico = QPainterPath()
-        bico.moveTo(18, 15)
-        bico.lineTo(24, 15)
-        bico.lineTo(21, 19)
-        bico.closeSubpath()
-        painter.drawPath(bico)
-
-    def _desenhar_macos(self, painter):
-        cor = QColor(self.cores.get("text", "#F1F5F9"))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(cor)
-        # Maçã estilizada: dois círculos sobrepostos + folha.
-        painter.drawEllipse(7, 13, 17, 22)
-        painter.drawEllipse(18, 13, 17, 22)
-        folha = QPainterPath()
-        folha.moveTo(21, 12)
-        folha.cubicTo(21, 5, 27, 2, 32, 3)
-        folha.cubicTo(32, 9, 27, 13, 21, 12)
-        painter.drawPath(folha)
-        # Mordida na cor do card.
-        painter.setBrush(QColor(self.cores.get("surface", "#19263A")))
-        painter.drawEllipse(30, 18, 11, 11)
 
     def _desenhar_generico(self, painter):
         cor = QColor(self.cores.get("muted", "#94A3B8"))

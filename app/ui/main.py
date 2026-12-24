@@ -4,6 +4,7 @@ from app.client.ipc import ServidorIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.ui.atividade import SecaoAtividadeRecente
+from app.ui.historico import PaginaHistorico
 
 from pathlib import Path
 from datetime import datetime
@@ -550,24 +551,10 @@ class MainWindow(QMainWindow):
         return page
 
     def build_historico_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(14)
-
-        descricao = QLabel(
-            "Registro dos atendimentos finalizados ou interrompidos."
+        self.historico_page = PaginaHistorico(
+            THEMES[self.current_theme]
         )
-        descricao.setObjectName("mutedText")
-        layout.addWidget(descricao)
-
-        self.historico_table = self.criar_tabela([
-            "Cliente", "ID RustDesk", "Sistema operacional",
-            "Início", "Encerramento", "Duração", "Status"
-        ])
-        layout.addWidget(self.historico_table, 1)
-
-        return page
+        return self.historico_page
 
     @staticmethod
     def formatar_data(valor):
@@ -660,29 +647,9 @@ class MainWindow(QMainWindow):
                     )
                 self.atendimentos_table.setItem(linha, coluna, item)
 
-        encerrados = [
-            registro for registro in historico
-            if registro["status"] != "em_andamento"
-        ]
-
-        self.historico_table.setRowCount(len(encerrados))
-
-        for linha, registro in enumerate(encerrados):
-            valores = [
-                registro["peer_name"] or "Cliente sem nome",
-                registro["peer_id"],
-                registro.get("peer_platform") or "Não informado",
-                self.formatar_data(registro["inicio"]),
-                self.formatar_data(registro["fim"]),
-                self.formatar_duracao(registro["duracao_segundos"]),
-                "Finalizado" if registro["status"] == "finalizado"
-                else "Interrompido",
-            ]
-
-            for coluna, valor in enumerate(valores):
-                self.historico_table.setItem(
-                    linha, coluna, QTableWidgetItem(str(valor))
-                )
+        self.historico_page.atualizar(
+            historico, cores=THEMES[self.current_theme]
+        )
 
         self.activity_section.atualizar(
             historico, cores=THEMES[self.current_theme]
@@ -1083,6 +1050,9 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "activity_section"):
             self.activity_section.atualizar_tema(c)
+
+        if hasattr(self, "historico_page"):
+            self.historico_page.atualizar_tema(c)
 
 
 def main():

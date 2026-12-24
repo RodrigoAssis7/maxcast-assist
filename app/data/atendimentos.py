@@ -191,3 +191,64 @@ class BancoAtendimentos:
             """).fetchall()
 
             return [dict(registro) for registro in registros]
+
+    # -- retenção e exportação (tela de Configurações) ---------------
+    def _limite_retencao(self, dias, agora=None):
+        from datetime import timedelta
+
+        if not isinstance(dias, int) or isinstance(dias, bool) or dias < 1:
+            raise ValueError("Retenção deve ser um número de dias positivo.")
+        referencia = agora or self._agora()
+        return (referencia - timedelta(days=dias)).isoformat(
+            timespec="seconds"
+        )
+
+    def contar_antigos(self, dias, agora=None):
+        """Finalizados/interrompidos mais antigos que a retenção."""
+        limite = self._limite_retencao(dias, agora)
+        with self._conectar() as conexao:
+            resultado = conexao.execute("""
+                SELECT COUNT(*) AS total FROM atendimentos
+                WHERE status != 'em_andamento' AND inicio < ?
+            """, (limite,)).fetchone()
+            return resultado["total"]
+
+    def apagar_antigos(self, dias, agora=None):
+        """Apaga o histórico fora da retenção; nunca sessões ativas."""
+        limite = self._limite_retencao(dias, agora)
+        with self._conectar() as conexao:
+            cursor = conexao.execute("""
+                DELETE FROM atendimentos
+                WHERE status != 'em_andamento' AND inicio < ?
+            """, (limite,))
+            return cursor.rowcount
+
+    def exportar_csv(self, caminho):
+        """Exporta todos os atendimentos em CSV (UTF-8 com BOM)."""
+        import csv
+
+        colunas = [
+            ("id", "ID do registro"),
+            ("connection_id", "ID da conexão"),
+            ("peer_id", "ID RustDesk do cliente"),
+            ("peer_name", "Cliente"),
+            ("peer_platform", "Sistema operacional"),
+            ("tecnico", "Técnico"),
+            ("inicio", "Início"),
+            ("fim", "Encerramento"),
+            ("duracao_segundos", "Duração (segundos)"),
+            ("status", "Status"),
+        ]
+        with self._conectar() as conexao:
+            registros = conexao.execute("""
+                SELECT * FROM atendimentos ORDER BY inicio ASC, id ASC
+            """).fetchall()
+        with open(caminho, "w", newline="", encoding="utf-8-sig") as arquivo:
+            escritor = csv.writer(arquivo, delimiter=";")
+            escritor.writerow([titulo for _, titulo in colunas])
+            for registro in registros:
+                escritor.writerow([
+                    "" if registro[chave] is None else registro[chave]
+                    for chave, _ in colunas
+                ])
+        return len(registros)

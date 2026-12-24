@@ -1,15 +1,20 @@
 import os
 import sys
+from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import ServidorIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
+from app.data.configuracoes import Configuracoes
 from app.ui.atividade import SecaoAtividadeRecente
 from app.ui.atendimentos import PaginaAtendimentos
 from app.ui.barra_sessoes import BarraSessoes
+from app.ui.configuracoes import PaginaConfiguracoes
+from app.ui.consulta_id import ConsultaIDThread  # noqa: F401  (reexportado)
 from app.ui.historico import PaginaHistorico
 
 from pathlib import Path
-from PySide6.QtCore import Qt, Signal, QThread, QLockFile, QTimer
+from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -17,10 +22,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QScrollArea,
     QPushButton,
-    QSizePolicy,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -58,21 +64,10 @@ THEMES = {
 }
 
 
-class ConsultaIDThread(QThread):
-    sucesso = Signal(str)
-    falha = Signal(str)
-
-    def run(self):
-        try:
-            self.sucesso.emit(RustDesk.obter_id())
-        except RuntimeError as erro:
-            self.falha.emit(str(erro))
-
-
 class MainWindow(QMainWindow):
     evento_ipc_recebido = Signal(object)
 
-    def __init__(self, banco_atendimentos=None):
+    def __init__(self, banco_atendimentos=None, configuracoes=None):
         super().__init__()
 
         self.banco_atendimentos = (
@@ -80,8 +75,29 @@ class MainWindow(QMainWindow):
             if banco_atendimentos is not None
             else BancoAtendimentos()
         )
+        # Configurações ao lado do banco: em produção é a pasta de
+        # dados do app; em testes, a pasta temporária do banco.
+        if configuracoes is None:
+            pasta = Path(self.banco_atendimentos.caminho).parent
+            configuracoes = Configuracoes(pasta / "configuracoes.json")
+        elif not isinstance(configuracoes, Configuracoes):
+            configuracoes = Configuracoes(configuracoes)
+        self.config = configuracoes
+        RustDesk.definir_executavel(self.config.rustdesk_bin)
+        # Retenção do histórico aplicada na abertura (nunca apaga
+        # sessões ativas).
+        try:
+            self.banco_atendimentos.apagar_antigos(
+                self.config.retencao_dias
+            )
+        except (OSError, ValueError):
+            pass
 
-        self.current_theme = "dark"
+        self.preferencia_tema = self.config.tema
+        self.current_theme = self._resolver_tema(self.preferencia_tema)
+        self.icone_bandeja = None
+        self._saindo = False
+        self._avisou_bandeja = False
         self.navigation_buttons = []
         self.sessoes_ativas = {}
         self.servidor_ipc = None
@@ -96,6 +112,7 @@ class MainWindow(QMainWindow):
         self.resize(1380, 850)
 
         self.build_interface()
+        self._configurar_bandeja()
         self.evento_ipc_recebido.connect(self.processar_evento_ipc)
         self.iniciar_servidor_ipc()
         self.apply_theme()
@@ -136,7 +153,9 @@ class MainWindow(QMainWindow):
                 evento.peer_id,
                 evento.peer_name,
                 evento.peer_platform,
+                tecnico=self.config.tecnico,
             )
+            self._notificar_conexao(evento)
             self.adicionar_sessao(
                 evento.connection_id,
                 evento.peer_name,
@@ -206,6 +225,22 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event):
+        if (
+            not self._saindo
+            and self.config.minimizar_para_bandeja
+            and self.icone_bandeja is not None
+            and self.icone_bandeja.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._avisou_bandeja:
+                self._avisou_bandeja = True
+                self.icone_bandeja.showMessage(
+                    "Maxcast Assist",
+                    "Continuo rodando na bandeja, com as sessões ativas.",
+                )
+            return
+
         if self.servidor_ipc is not None:
             self.servidor_ipc.encerrar()
             self.servidor_ipc = None
@@ -259,7 +294,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.build_connections_page())
         self.pages.addWidget(self.build_atendimentos_page())
         self.pages.addWidget(self.build_historico_page())
-        self.pages.addWidget(self.build_placeholder_page("Configurações"))
+        self.pages.addWidget(self.build_configuracoes_page())
         self.pages.addWidget(self.build_placeholder_page("Sobre"))
 
         content_layout.addWidget(self.pages, 1)
@@ -337,6 +372,7 @@ class MainWindow(QMainWindow):
 
         description = QLabel("Central de operações e suporte remoto")
         description.setObjectName("mutedText")
+        self.page_description = description
 
         title_area.addWidget(self.page_title)
         title_area.addWidget(description)
@@ -541,6 +577,19 @@ class MainWindow(QMainWindow):
             historico, cores=THEMES[self.current_theme]
         )
 
+        ativo = bool(
+            self.servidor_ipc is not None and self.servidor_ipc.ativo
+        )
+        self.metric_labels["STATUS DO SERVIÇO"]["value"].setText(
+            "Ativo" if ativo else "Inativo"
+        )
+        self.metric_labels["STATUS DO SERVIÇO"]["description"].setText(
+            "Monitoramento local" if ativo
+            else "Comunicação com o RustDesk indisponível"
+        )
+        if hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.atualizar_status_servico()
+
         self.atualizar_duracoes_ativas()
 
     def atualizar_duracoes_ativas(self):
@@ -636,6 +685,109 @@ class MainWindow(QMainWindow):
 
         return page
 
+    def build_configuracoes_page(self):
+        self.configuracoes_page = PaginaConfiguracoes(
+            THEMES[self.current_theme],
+            self.config,
+            self.banco_atendimentos,
+            servico_ativo=lambda: bool(
+                self.servidor_ipc is not None and self.servidor_ipc.ativo
+            ),
+            pasta_dados=Path(self.banco_atendimentos.caminho).parent,
+        )
+        self.configuracoes_page.tema_solicitado.connect(
+            self.definir_preferencia_tema
+        )
+        self.configuracoes_page.iniciar_sistema_solicitado.connect(
+            self._aplicar_iniciar_sistema
+        )
+        self.configuracoes_page.historico_alterado.connect(
+            self.atualizar_dados_interface
+        )
+        self.configuracoes_page.configuracao_alterada.connect(
+            self._configuracao_alterada
+        )
+        return self.configuracoes_page
+
+    def _configuracao_alterada(self):
+        # Efeitos imediatos das configurações salvas na página.
+        RustDesk.definir_executavel(self.config.rustdesk_bin)
+        self._configurar_bandeja()
+
+    def _aplicar_iniciar_sistema(self, ativo):
+        try:
+            definir_iniciar_com_sistema(bool(ativo))
+        except (OSError, RuntimeError) as erro:
+            self.configuracoes_page.reverter_iniciar_sistema(
+                self.config.iniciar_com_sistema,
+                f"Não foi possível alterar o início com o sistema: {erro}",
+            )
+            return
+        self.config.atualizar(iniciar_com_sistema=bool(ativo))
+
+    # -- bandeja do sistema -------------------------------------------
+    def _configurar_bandeja(self):
+        if self.icone_bandeja is not None:
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        pixmap = QPixmap(64, 64)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        pintor = QPainter(pixmap)
+        pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pintor.setPen(Qt.PenStyle.NoPen)
+        pintor.setBrush(QColor("#F28C28"))
+        pintor.drawRoundedRect(pixmap.rect(), 14, 14)
+        pintor.setPen(QColor("#FFFFFF"))
+        fonte = pintor.font()
+        fonte.setPixelSize(36)
+        fonte.setBold(True)
+        pintor.setFont(fonte)
+        pintor.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "M")
+        pintor.end()
+
+        self.icone_bandeja = QSystemTrayIcon(QIcon(pixmap), self)
+        self.icone_bandeja.setToolTip("Maxcast Assist")
+        menu = QMenu()
+        abrir = QAction("Abrir Maxcast Assist", self)
+        abrir.triggered.connect(self._mostrar_da_bandeja)
+        sair = QAction("Sair", self)
+        sair.triggered.connect(self._sair)
+        menu.addAction(abrir)
+        menu.addSeparator()
+        menu.addAction(sair)
+        self.icone_bandeja.setContextMenu(menu)
+        self.icone_bandeja.activated.connect(
+            lambda motivo: self._mostrar_da_bandeja()
+            if motivo == QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
+        self.icone_bandeja.show()
+
+    def _mostrar_da_bandeja(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _sair(self):
+        self._saindo = True
+        if self.icone_bandeja is not None:
+            self.icone_bandeja.hide()
+        self.close()
+        QApplication.quit()
+
+    def _notificar_conexao(self, evento):
+        if not self.config.avisar_conexao:
+            return
+        nome = evento.peer_name or evento.peer_id or "cliente"
+        if self.icone_bandeja is not None and self.icone_bandeja.isVisible():
+            self.icone_bandeja.showMessage(
+                "Cliente conectado",
+                f"{nome} iniciou uma sessão remota.",
+            )
+        # Sem bandeja, o aviso discreto é o feedback da tela de
+        # conexão / status de sessões, já atualizado no evento.
+
     def build_placeholder_page(self, name):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -720,17 +872,49 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
         if index == 1 and not self.id_local_consultado:
             self.consultar_id_local()
+        if index == 4 and hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.ao_exibir()
         self.page_title.setText(
             ("Dashboard", "Conexão Remota", "Atendimentos",
              "Histórico", "Configurações", "Sobre")[index]
+        )
+        self.page_description.setText(
+            "Preferências do Maxcast Assist neste computador."
+            if index == 4
+            else "Central de operações e suporte remoto"
         )
 
         for button_index, button in enumerate(self.navigation_buttons):
             button.setChecked(button_index == index)
 
-    def toggle_theme(self):
-        self.current_theme = "light" if self.current_theme == "dark" else "dark"
+    @staticmethod
+    def _tema_do_sistema():
+        try:
+            esquema = QApplication.styleHints().colorScheme()
+        except (AttributeError, RuntimeError):
+            return "dark"
+        return "light" if esquema == Qt.ColorScheme.Light else "dark"
+
+    def _resolver_tema(self, preferencia):
+        if preferencia == "claro":
+            return "light"
+        if preferencia == "sistema":
+            return self._tema_do_sistema()
+        return "dark"
+
+    def definir_preferencia_tema(self, preferencia):
+        self.preferencia_tema = preferencia
+        self.config.atualizar(tema=preferencia)
+        self.current_theme = self._resolver_tema(preferencia)
         self.apply_theme()
+        if hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.sincronizar_tema(preferencia)
+
+    def toggle_theme(self):
+        # Botão do topo alterna claro/escuro e salva a preferência.
+        self.definir_preferencia_tema(
+            "claro" if self.current_theme == "dark" else "escuro"
+        )
 
     def apply_theme(self):
         c = THEMES[self.current_theme]
@@ -929,6 +1113,9 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "barra_sessoes"):
             self.barra_sessoes.atualizar_tema(c)
+
+        if hasattr(self, "configuracoes_page"):
+            self.configuracoes_page.atualizar_tema(c)
 
 
 def main():

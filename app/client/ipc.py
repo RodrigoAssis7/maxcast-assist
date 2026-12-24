@@ -188,6 +188,10 @@ class ServidorIPC:
                     if len(buffer) > TAMANHO_MAXIMO:
                         break
 
+    @property
+    def ativo(self):
+        return self._executando and self._socket is not None
+
     def encerrar(self):
         import os
 
@@ -203,3 +207,4 @@ class ServidorIPC:
 
         if os.path.exists(self.caminho):
             os.unlink(self.caminho)
+

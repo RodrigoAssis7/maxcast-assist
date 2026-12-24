@@ -30,6 +30,12 @@ class JanelaRemota:
     pid: int | None = None
     titulo: str = ""
     processo: str = ""
+    largura: int = 0
+    altura: int = 0
+
+    @property
+    def area(self):
+        return max(self.largura, 0) * max(self.altura, 0)
 
 
 def ambiente_grafico(env=None, sistema=None):
@@ -88,12 +94,27 @@ def _pontuacao(janela, peer_id="", peer_name=""):
 
 
 def escolher_janela(janelas, peer_id="", peer_name="",
-                    excluir_ids=()):
-    """Escolhe a única candidata segura, ou None se ambíguo."""
+                    excluir_ids=(), pid_esperado=None,
+                    titulo_esperado=""):
+    """Escolhe a única candidata segura, ou None se ambíguo.
+
+    Com ``pid_esperado`` + ``titulo_esperado`` (modo de teste), só
+    serve a janela daquele processo exato e com aquele título
+    exato — é a janela que o próprio Maxcast abriu, então a
+    validação continua estrita sem exigir processo RustDesk.
+    """
     excluir = {int(i) for i in excluir_ids if i}
     candidatas = []
     for janela in janelas:
         if janela.window_id in excluir:
+            continue
+        if pid_esperado or titulo_esperado:
+            if (
+                janela.pid is not None
+                and int(janela.pid) == int(pid_esperado or 0)
+                and janela.titulo == titulo_esperado
+            ):
+                candidatas.append((10, janela))
             continue
         pontos = _pontuacao(janela, peer_id, peer_name)
         if pontos >= 0:
@@ -105,6 +126,83 @@ def escolher_janela(janelas, peer_id="", peer_name="",
         # Empate: na dúvida, não encaixa a janela errada.
         return None
     return candidatas[0][1]
+
+
+def eh_janela_rustdesk(janela, processo_esperado=""):
+    """Processo/classe/título indicam janela do RustDesk (ou do
+    executável configurado, que pode ter outro nome no fork)."""
+    processo = _normalizar(janela.processo)
+    titulo = _normalizar(janela.titulo)
+    esperado = _normalizar(processo_esperado)
+    if "rustdesk" in processo or "rustdesk" in titulo:
+        return True
+    return bool(esperado) and esperado in processo
+
+
+def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
+                      ids_antes=(), processo_esperado=""):
+    """Janelas que podem ser a sessão, da mais provável para a menos.
+
+    Robusto ao título real da sessão (que pode ser o nome do
+    computador do cliente, o código ou outra coisa): o que manda é
+    ser janela do RustDesk, não ser a janela principal e — quando
+    há snapshot de antes da conexão — ter aparecido depois que o
+    técnico clicou em Conectar. Janela grande pontua mais que
+    diálogos pequenos.
+    """
+    excluir = {int(i) for i in excluir_ids if i}
+    antes = {int(i) for i in ids_antes if i}
+    codigo = re.sub(r"\D", "", str(peer_id or ""))
+    pontuadas = []
+    for janela in janelas:
+        if janela.window_id in excluir:
+            continue
+        if not eh_janela_rustdesk(janela, processo_esperado):
+            continue
+        titulo = _normalizar(janela.titulo)
+        digitos_titulo = re.sub(r"\D", "", janela.titulo or "")
+        tem_codigo = bool(codigo) and codigo in digitos_titulo
+        # Janela principal do RustDesk não é sessão, salvo se o
+        # título trouxer o código do cliente.
+        if titulo in ("", "rustdesk", "maxcast assist") and not tem_codigo:
+            continue
+        pontos = 2
+        if tem_codigo:
+            pontos += 5
+        if antes and janela.window_id not in antes:
+            pontos += 4
+        if janela.area >= 800 * 500:
+            pontos += 3
+        elif janela.area >= 400 * 300:
+            pontos += 1
+        pontuadas.append((pontos, janela))
+    pontuadas.sort(key=lambda item: item[0], reverse=True)
+    return [janela for _pontos, janela in pontuadas]
+
+
+def escolher_candidata_sessao(janelas, peer_id="", excluir_ids=(),
+                              ids_antes=(), processo_esperado=""):
+    """Melhor candidata, ou None se nada seguro.
+
+    Com snapshot de antes, uma janela nova do RustDesk já é
+    evidência forte. Sem snapshot, exige código no título ou uma
+    única candidata — na dúvida, não rouba janela errada.
+    """
+    candidatas = candidatas_sessao(
+        janelas, peer_id, excluir_ids, ids_antes, processo_esperado
+    )
+    if not candidatas:
+        return None
+    if ids_antes:
+        return candidatas[0]
+    codigo = re.sub(r"\D", "", str(peer_id or ""))
+    if codigo and codigo in re.sub(
+        r"\D", "", candidatas[0].titulo or ""
+    ):
+        return candidatas[0]
+    if len(candidatas) == 1:
+        return candidatas[0]
+    return None
 
 
 class GerenciadorJanelaRemota:
@@ -119,7 +217,8 @@ class GerenciadorJanelaRemota:
         return ambiente_grafico(self._env, self._sistema)
 
     # -- localização -------------------------------------------------
-    def localizar(self, peer_id="", peer_name="", excluir_ids=()):
+    def localizar(self, peer_id="", peer_name="", excluir_ids=(),
+                  pid_esperado=None, titulo_esperado=""):
         ambiente = self.ambiente()
         if ambiente == "wayland":
             raise ErroEncaixe(
@@ -135,7 +234,33 @@ class GerenciadorJanelaRemota:
                 "Encaixe de janela não suportado neste ambiente."
             )
         return escolher_janela(
-            janelas, peer_id, peer_name, excluir_ids
+            janelas, peer_id, peer_name, excluir_ids,
+            pid_esperado=pid_esperado,
+            titulo_esperado=titulo_esperado,
+        )
+
+    def listar_janelas(self):
+        """Todas as janelas visíveis/conhecidas do ambiente."""
+        ambiente = self.ambiente()
+        if ambiente == "wayland":
+            raise ErroEncaixe(
+                "Neste Linux (Wayland) não dá para encaixar a "
+                "janela de outro programa dentro do Maxcast."
+            )
+        if ambiente == "x11":
+            return self._janelas_x11()
+        if ambiente == "windows":
+            return self._janelas_windows()
+        raise ErroEncaixe(
+            "Encaixe de janela não suportado neste ambiente."
+        )
+
+    def localizar_sessao(self, peer_id="", excluir_ids=(),
+                         ids_antes=(), processo_esperado=""):
+        """Detecção ativa da janela da sessão, sem depender do IPC."""
+        return escolher_candidata_sessao(
+            self.listar_janelas(), peer_id, excluir_ids,
+            ids_antes, processo_esperado,
         )
 
     def obter(self, window_id):
@@ -409,11 +534,16 @@ class GerenciadorJanelaRemota:
                 classe = self._classe_x11(lib, display, atual)
                 pid = self._pid_x11(lib, display, atual)
                 if titulo or classe:
+                    largura, altura = self._tamanho_x11(
+                        lib, display, atual
+                    )
                     janelas.append(JanelaRemota(
                         window_id=int(atual),
                         pid=pid,
                         titulo=titulo,
                         processo=self._processo_linux(pid) or classe,
+                        largura=largura,
+                        altura=altura,
                     ))
             return janelas
         finally:
@@ -558,6 +688,20 @@ class GerenciadorJanelaRemota:
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
+    def _tamanho_x11(self, lib, display, janela):
+        import ctypes
+
+        atributos = ctypes.create_string_buffer(256)
+        if not lib.XGetWindowAttributes(
+            display, int(janela), atributos
+        ):
+            return 0, 0
+        # XWindowAttributes começa com x, y, width, height (int).
+        valores = ctypes.cast(
+            atributos, ctypes.POINTER(ctypes.c_int * 4)
+        ).contents
+        return max(int(valores[2]), 0), max(int(valores[3]), 0)
+
     def _existe_x11(self, janela):
         import ctypes
 
@@ -658,11 +802,24 @@ class GerenciadorJanelaRemota:
                 titulo = buffer.value.strip()
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+
+            class Retangulo(ctypes.Structure):
+                _fields_ = [
+                    ("left", wintypes.LONG),
+                    ("top", wintypes.LONG),
+                    ("right", wintypes.LONG),
+                    ("bottom", wintypes.LONG),
+                ]
+
+            retangulo = Retangulo()
+            user32.GetWindowRect(hwnd, ctypes.byref(retangulo))
             janelas.append(JanelaRemota(
                 window_id=int(hwnd),
                 pid=int(pid.value) or None,
                 titulo=titulo,
                 processo=self._processo_windows(int(pid.value)),
+                largura=max(retangulo.right - retangulo.left, 0),
+                altura=max(retangulo.bottom - retangulo.top, 0),
             ))
             return True
 

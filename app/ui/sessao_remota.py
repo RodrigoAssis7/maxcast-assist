@@ -195,6 +195,40 @@ class PaginaSessaoRemota(QWidget):
         self.atualizar_tema(self.cores)
 
     # -- estado -------------------------------------------------------
+    def atualizar_dados(self, nome="", peer_id="", plataforma=""):
+        if str(nome or "").strip():
+            self.nome = str(nome).strip()
+            self.nome_label.setText(self.nome)
+        if str(peer_id or "").strip():
+            self.peer_id = str(peer_id).strip()
+            codigo = _agrupar_codigo(self.peer_id)
+            self.codigo_label.setText(
+                f"ID {codigo}" if codigo else ""
+            )
+        if plataforma:
+            self.plataforma = plataforma
+
+    def mostrar_aguardando(self, mensagem=""):
+        """Conexão iniciada, janela da sessão ainda não localizada."""
+        self.estado = "aguardando"
+        self.fallback_titulo.setText(
+            "Aguardando a janela da sessão…"
+        )
+        self.fallback_mensagem.setText(
+            mensagem
+            or "Assim que a tela do cliente abrir, ela aparece "
+               "aqui dentro do Maxcast."
+        )
+        self.botao_trazer_frente.setEnabled(False)
+        self.botao_trazer_frente.setToolTip(
+            "A janela desta sessão ainda não foi localizada."
+        )
+        self.pilha.setCurrentWidget(self.fallback)
+        self.rodape_label.setText(
+            "Aguardando autorização do cliente e a abertura da "
+            "tela dele."
+        )
+
     def mostrar_encaixe(self, container=None):
         """Mostra a área encaixada (container Linux ou área Windows)."""
         if container is not None and container is not self.container:
@@ -214,6 +248,9 @@ class PaginaSessaoRemota(QWidget):
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):
         self.estado = "separada"
+        self.fallback_titulo.setText(
+            "Tela aberta em janela separada"
+        )
         if mensagem:
             self.fallback_mensagem.setText(mensagem)
         self.botao_trazer_frente.setEnabled(bool(pode_trazer))

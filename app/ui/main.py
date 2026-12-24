@@ -4,17 +4,13 @@ from app.client.ipc import ServidorIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.ui.atividade import SecaoAtividadeRecente
+from app.ui.atendimentos import PaginaAtendimentos
 from app.ui.historico import PaginaHistorico
 
 from pathlib import Path
-from datetime import datetime
 from PySide6.QtCore import Qt, Signal, QThread, QLockFile, QTimer
 from PySide6.QtWidgets import (
     QApplication,
-    QAbstractItemView,
-    QHeaderView,
-    QTableWidget,
-    QTableWidgetItem,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -262,6 +258,9 @@ class MainWindow(QMainWindow):
         self.session_tabs.setTabsClosable(False)
         self.session_tabs.setMovable(True)
         self.session_tabs.setDocumentMode(True)
+        self.session_tabs.currentChanged.connect(
+            self._ao_trocar_aba_sessao
+        )
         self.session_tabs.hide()
         content_layout.addWidget(self.session_tabs)
 
@@ -509,87 +508,48 @@ class MainWindow(QMainWindow):
 
         return card
 
-    def criar_tabela(self, colunas):
-        tabela = QTableWidget(0, len(colunas))
-        tabela.setHorizontalHeaderLabels(colunas)
-        tabela.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
-        tabela.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        tabela.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        tabela.setAlternatingRowColors(True)
-        tabela.setShowGrid(False)
-        tabela.verticalHeader().setVisible(False)
-        tabela.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Stretch
-        )
-        tabela.setMinimumHeight(220)
-        return tabela
-
     def build_atendimentos_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(14)
-
-        descricao = QLabel(
-            "Acompanhamento das conexões remotas em andamento."
+        self.atendimentos_page = PaginaAtendimentos(
+            THEMES[self.current_theme]
         )
-        descricao.setObjectName("mutedText")
-        layout.addWidget(descricao)
+        self.atendimentos_page.nova_conexao_solicitada.connect(
+            lambda: self.show_page(1)
+        )
+        self.atendimentos_page.sessao_selecionada.connect(
+            self.selecionar_sessao
+        )
+        return self.atendimentos_page
 
-        self.atendimentos_table = self.criar_tabela([
-            "Cliente", "ID RustDesk", "Sistema operacional",
-            "Conexão", "Início", "Duração", "Status"
-        ])
-        layout.addWidget(self.atendimentos_table, 1)
+    def _ao_trocar_aba_sessao(self, _indice):
+        # Trocar de aba também destaca o card da sessão, sem
+        # desconectar nenhuma outra.
+        pagina = self.session_tabs.currentWidget()
+        for connection_id, aba in self.sessoes_ativas.items():
+            if aba is pagina and hasattr(self, "atendimentos_page"):
+                self.atendimentos_page.selecionar_sessao(connection_id)
+                break
 
-        return page
+    def selecionar_sessao(self, connection_id):
+        """Navega para a sessão clicada, sem desconectar as outras.
+
+        Ativa a aba correspondente na faixa "SESSÕES REMOTAS" e
+        destaca o card. PONTO DE EXTENSÃO: trazer a janela remota do
+        RustDesk daquela sessão para frente ainda não é possível —
+        não há comando IPC no RustDesk modificado nem controle de
+        janela do SO no código. Quando existir, ligue-o aqui.
+        """
+        pagina = self.sessoes_ativas.get(connection_id)
+        if pagina is not None:
+            self.session_tabs.setVisible(True)
+            self.session_tabs.setCurrentWidget(pagina)
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.selecionar_sessao(connection_id)
 
     def build_historico_page(self):
         self.historico_page = PaginaHistorico(
             THEMES[self.current_theme]
         )
         return self.historico_page
-
-    @staticmethod
-    def formatar_data(valor):
-        if not valor:
-            return "—"
-
-        try:
-            return datetime.fromisoformat(valor).astimezone().strftime(
-                "%d/%m/%Y %H:%M:%S"
-            )
-        except (ValueError, TypeError):
-            return str(valor)
-
-    @staticmethod
-    def formatar_duracao(segundos):
-        segundos = max(0, int(segundos or 0))
-        horas, resto = divmod(segundos, 3600)
-        minutos, segundos = divmod(resto, 60)
-        return f"{horas:02d}:{minutos:02d}:{segundos:02d}"
-
-    def preencher_tabela(self, tabela, registros, colunas):
-        tabela.setRowCount(len(registros))
-
-        for linha, registro in enumerate(registros):
-            for coluna, chave in enumerate(colunas):
-                valor = registro.get(chave, "")
-                item = QTableWidgetItem(str(valor or "—"))
-
-                if chave == "inicio":
-                    item.setData(
-                        Qt.ItemDataRole.UserRole,
-                        registro.get("inicio")
-                    )
-
-                tabela.setItem(linha, coluna, item)
 
     def atualizar_dados_interface(self):
         ativos = self.banco_atendimentos.listar_em_andamento()
@@ -613,39 +573,9 @@ class MainWindow(QMainWindow):
             "Iniciados na data de hoje"
         )
 
-        linhas_ativos = []
-        for registro in ativos:
-            linhas_ativos.append({
-                "peer_name": registro["peer_name"] or "Cliente sem nome",
-                "peer_id": registro["peer_id"],
-                "peer_platform": registro.get("peer_platform") or "Não informado",
-                "connection_id": registro["connection_id"],
-                "inicio": registro["inicio"],
-                "duracao": self.duracao_atendimento(registro["inicio"]),
-                "status": "Em andamento",
-            })
-
-        self.atendimentos_table.setRowCount(len(linhas_ativos))
-
-        for linha, registro in enumerate(linhas_ativos):
-            valores = [
-                registro["peer_name"],
-                registro["peer_id"],
-                registro["peer_platform"],
-                registro["connection_id"],
-                self.formatar_data(registro["inicio"]),
-                registro["duracao"],
-                registro["status"],
-            ]
-
-            for coluna, valor in enumerate(valores):
-                item = QTableWidgetItem(str(valor))
-                if coluna == 4:
-                    item.setData(
-                        Qt.ItemDataRole.UserRole,
-                        registro["inicio"]
-                    )
-                self.atendimentos_table.setItem(linha, coluna, item)
+        self.atendimentos_page.atualizar(
+            ativos, cores=THEMES[self.current_theme]
+        )
 
         self.historico_page.atualizar(
             historico, cores=THEMES[self.current_theme]
@@ -657,26 +587,10 @@ class MainWindow(QMainWindow):
 
         self.atualizar_duracoes_ativas()
 
-    def duracao_atendimento(self, inicio):
-        try:
-            data_inicio = datetime.fromisoformat(inicio)
-            agora = datetime.now(data_inicio.tzinfo)
-            segundos = (agora - data_inicio).total_seconds()
-            return self.formatar_duracao(segundos)
-        except (ValueError, TypeError):
-            return "00:00:00"
-
     def atualizar_duracoes_ativas(self):
-        for linha in range(self.atendimentos_table.rowCount()):
-            item_inicio = self.atendimentos_table.item(linha, 3)
-            item_duracao = self.atendimentos_table.item(linha, 4)
-
-            if item_inicio is None or item_duracao is None:
-                continue
-
-            inicio = item_inicio.data(Qt.ItemDataRole.UserRole)
-            if inicio:
-                item_duracao.setText(self.duracao_atendimento(inicio))
+        # Tick de 1s: cronômetros dos cards de Atendimentos.
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.atualizar_cronometros()
 
     def build_connections_page(self):
         page = QWidget()
@@ -1053,6 +967,9 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "historico_page"):
             self.historico_page.atualizar_tema(c)
+
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.atualizar_tema(c)
 
 
 def main():

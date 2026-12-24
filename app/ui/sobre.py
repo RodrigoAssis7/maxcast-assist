@@ -44,7 +44,7 @@ TELEFONES_SUPORTE = (
 
 class PaginaSobre(QWidget):
     def __init__(self, cores, servico_ativo=None, pasta_dados=None,
-                 rustdesk_status=None):
+                 rustdesk_status=None, servico_detalhe=None):
         super().__init__()
         self._cores = cores
         self._servico_ativo = servico_ativo or (lambda: False)
@@ -54,6 +54,9 @@ class PaginaSobre(QWidget):
         # Callable devolvendo (ok, mensagem), como
         # RustDesk.validar_executavel; sem ele, status desconhecido.
         self._rustdesk_status = rustdesk_status
+        # Detalhe técnico do monitoramento (só para o texto
+        # copiado de suporte, nunca para as telas do dia a dia).
+        self._servico_detalhe = servico_detalhe
         self._icones_cards = []
         self._montar()
         self.atualizar_diagnostico()
@@ -450,6 +453,15 @@ class PaginaSobre(QWidget):
                 else "não encontrado ou sem permissão"
             ),
         ]
+        if not self._diag_servico_ativo and self._servico_detalhe:
+            try:
+                detalhe = str(self._servico_detalhe() or "").strip()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                detalhe = ""
+            if detalhe:
+                linhas.append(
+                    f"Detalhe do serviço de sessões: {detalhe}"
+                )
         if self._diag_rustdesk_msg:
             linhas.append(f"Detalhe do RustDesk: {self._diag_rustdesk_msg}")
         linhas.append(

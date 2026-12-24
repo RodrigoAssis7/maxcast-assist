@@ -226,6 +226,56 @@ class TestConexaoEDashboard(unittest.TestCase):
             "Digite o código do cliente",
         )
 
+    def test_aviso_monitoramento_fora_da_barra_de_abas(self):
+        # Mesmo com o monitoramento indisponível, a barra de abas
+        # mostra só a contagem de sessões, sem texto técnico.
+        self.window.erro_ipc = "socket de teste indisponível"
+        self.window.atualizar_status_sessoes()
+        self.window.atualizar_banner_monitoramento()
+        texto_barra = self.window.session_status.text()
+        self.assertEqual(texto_barra, "Nenhuma sessão ativa")
+        self.assertNotIn("socket", texto_barra.lower())
+        self.assertNotIn(
+            "socket", self.window.monitoramento_descricao.text().lower()
+        )
+        self.assertIn(
+            "reabra o aplicativo",
+            self.window.monitoramento_descricao.text(),
+        )
+
+    def test_acesso_rapido_alinhado_maximizado(self):
+        self.window.resize(1920, 1080)
+        self.window.show()
+        self.window.show_page(0)
+        QApplication.processEvents()
+        campo = self.window.dashboard_codigo_input
+        conectar = self.window.dashboard_conectar_button
+        abrir = self.window.dashboard_abrir_conexao_button
+        # Campo com teto: não estica até a borda maximizado.
+        self.assertLessEqual(campo.width(), 620)
+        # Conectar logo depois do campo, centrado na vertical dele.
+        self.assertLess(
+            conectar.geometry().left() - campo.geometry().right(), 40
+        )
+        centro_campo = campo.geometry().center().y()
+        centro_botao = conectar.geometry().center().y()
+        self.assertLessEqual(abs(centro_campo - centro_botao), 2)
+        self.assertEqual(conectar.height(), campo.height())
+        # Abrir tela de conexão embaixo, alinhado à direita do grupo.
+        self.assertGreater(
+            abrir.geometry().top(), conectar.geometry().bottom() - 5
+        )
+        self.assertLess(
+            abs(abrir.geometry().right() - conectar.geometry().right()),
+            90,
+        )
+        # Janela menor também não quebra.
+        self.window.resize(1050, 680)
+        QApplication.processEvents()
+        self.assertGreater(campo.width(), 200)
+        self.assertTrue(conectar.isVisible())
+
+
     def test_temas_nas_tres_telas(self):
         for tema in ("claro", "escuro"):
             self.window.definir_preferencia_tema(tema)

@@ -164,3 +164,73 @@ class TestServidorIPC(unittest.TestCase):
         self.assertEqual(self.eventos[0].connection_id, 456)
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRecuperacaoSocket(unittest.TestCase):
+    """Arquivo morto recupera; servidor vivo nunca é roubado."""
+
+    def setUp(self):
+        self.diretorio = tempfile.TemporaryDirectory()
+        self.caminho = os.path.join(
+            self.diretorio.name, "maxcast-assist.sock"
+        )
+        self.servidores = []
+
+    def tearDown(self):
+        for servidor in self.servidores:
+            servidor.encerrar()
+        self.diretorio.cleanup()
+
+    def _servidor(self):
+        servidor = ServidorIPC(
+            callback=lambda evento: None, caminho=self.caminho
+        )
+        self.servidores.append(servidor)
+        return servidor
+
+    def test_caminho_livre_sobe_e_limpa_ao_fechar(self):
+        servidor = self._servidor()
+        servidor.iniciar()
+        self.assertTrue(servidor.ativo)
+        self.assertTrue(os.path.exists(self.caminho))
+        servidor.encerrar()
+        self.assertFalse(os.path.exists(self.caminho))
+
+    def test_arquivo_morto_recupera_sozinho(self):
+        # Simula execução anterior que caiu sem limpar: socket
+        # criado e fechado sem unlink.
+        morto = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        morto.bind(self.caminho)
+        morto.close()
+        self.assertTrue(os.path.exists(self.caminho))
+
+        servidor = self._servidor()
+        servidor.iniciar()
+        self.assertTrue(servidor.ativo)
+        permissoes = os.stat(self.caminho).st_mode & 0o777
+        self.assertEqual(permissoes, 0o600)
+
+    def test_servidor_vivo_nao_e_roubado(self):
+        primeiro = self._servidor()
+        primeiro.iniciar()
+        inode = os.lstat(self.caminho).st_ino
+
+        segundo = self._servidor()
+        with self.assertRaisesRegex(RuntimeError, "Outra instância"):
+            segundo.iniciar()
+        self.assertFalse(segundo.ativo)
+        # Arquivo e servidor original intactos.
+        self.assertEqual(os.lstat(self.caminho).st_ino, inode)
+        self.assertTrue(primeiro.ativo)
+        # Encerrar o que nunca subiu não apaga o arquivo do outro.
+        segundo.encerrar()
+        self.assertTrue(os.path.exists(self.caminho))
+
+    def test_arquivo_comum_nao_e_apagado(self):
+        with open(self.caminho, "w", encoding="utf-8") as arquivo:
+            arquivo.write("não apague")
+        servidor = self._servidor()
+        with self.assertRaises(RuntimeError):
+            servidor.iniciar()
+        with open(self.caminho, encoding="utf-8") as arquivo:
+            self.assertEqual(arquivo.read(), "não apague")

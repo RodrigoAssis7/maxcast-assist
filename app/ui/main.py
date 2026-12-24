@@ -150,11 +150,15 @@ class MainWindow(QMainWindow):
             self.servidor_ipc = servidor
             self.erro_ipc = ""
             os.environ["MAXCAST_ASSIST_SOCKET"] = servidor.caminho
-            self.session_status.setText("Monitoramento de sessões ativo")
         except (OSError, RuntimeError) as erro:
             self.servidor_ipc = None
+            # Detalhe técnico fica só para diagnóstico/copiar
+            # informações; nada de aviso repetido na barra de abas.
             self.erro_ipc = str(erro)
-            self.session_status.setText(f"Monitoramento indisponível: {erro}")
+        # A barra de abas mostra só a contagem de sessões; o estado
+        # do monitoramento aparece no Dashboard, no banner da
+        # Conexão e no diagnóstico do Sobre/Configurações.
+        self.atualizar_status_sessoes()
         self.atualizar_banner_monitoramento()
 
     def processar_evento_ipc(self, evento):
@@ -164,8 +168,6 @@ class MainWindow(QMainWindow):
                 self.connection_feedback.setText(mensagem)
             if hasattr(self, "dashboard_feedback"):
                 self.dashboard_feedback.setText(mensagem)
-            if not self.sessoes_ativas:
-                self.session_status.setText(mensagem)
             return
 
         if evento.event == "connected":
@@ -484,6 +486,8 @@ class MainWindow(QMainWindow):
 
         quick_layout = QHBoxLayout()
         quick_layout.setSpacing(16)
+        # Grupo centrado no card, como na prévia, mesmo maximizado.
+        quick_layout.addStretch()
         self.icone_nova_conexao = IconeModulo(
             "conexao", THEMES[self.current_theme]
         )
@@ -491,7 +495,15 @@ class MainWindow(QMainWindow):
             self.icone_nova_conexao, 0, Qt.AlignmentFlag.AlignVCenter
         )
 
-        quick_text = QVBoxLayout()
+        # Largura fixa dos textos para o campo e os botões ficarem
+        # alinhados como na prévia aprovada, mesmo maximizado.
+        quick_textos_widget = QWidget()
+        quick_textos_widget.setFixedWidth(180)
+        quick_textos_widget.setStyleSheet(
+            "background: transparent;"
+        )
+        quick_text = QVBoxLayout(quick_textos_widget)
+        quick_text.setContentsMargins(0, 0, 0, 0)
         quick_text.setSpacing(3)
         quick_title = QLabel("Conectar a um cliente")
         quick_title.setObjectName("cardTitle")
@@ -499,7 +511,9 @@ class MainWindow(QMainWindow):
         quick_description.setObjectName("mutedText")
         quick_text.addWidget(quick_title)
         quick_text.addWidget(quick_description)
-        quick_layout.addLayout(quick_text)
+        quick_layout.addWidget(
+            quick_textos_widget, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
         self.dashboard_codigo_input = QLineEdit()
         self.dashboard_codigo_input.setPlaceholderText(
@@ -507,7 +521,11 @@ class MainWindow(QMainWindow):
         )
         self.dashboard_codigo_input.setMaxLength(17)
         self.dashboard_codigo_input.setClearButtonEnabled(True)
-        self.dashboard_codigo_input.setMinimumHeight(42)
+        self.dashboard_codigo_input.setFixedHeight(42)
+        # Sem teto, maximizado o campo estica até a borda e empurra
+        # o Conectar para o canto, longe da prévia aprovada.
+        self.dashboard_codigo_input.setMinimumWidth(240)
+        self.dashboard_codigo_input.setMaximumWidth(620)
         self.dashboard_codigo_input.returnPressed.connect(
             self.conectar_pelo_dashboard
         )
@@ -532,18 +550,24 @@ class MainWindow(QMainWindow):
         self.dashboard_conectar_button.clicked.connect(
             self.conectar_pelo_dashboard
         )
-        quick_layout.addWidget(self.dashboard_conectar_button)
+        quick_layout.addWidget(
+            self.dashboard_conectar_button, 0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        quick_layout.addStretch()
         quick_coluna.addLayout(quick_layout)
 
         quick_rodape = QHBoxLayout()
         quick_rodape.setSpacing(12)
-        # Alinha o feedback com o campo, depois ícone + textos.
-        quick_rodape.addSpacing(60)
+        quick_rodape.addStretch()
+        # Alinha o feedback com o campo: ícone + textos + respiros.
+        quick_rodape.addSpacing(256)
         self.dashboard_feedback = QLabel(
             "Enter também inicia. O cliente ainda precisa autorizar."
         )
         self.dashboard_feedback.setObjectName("mutedText")
         self.dashboard_feedback.setWordWrap(True)
+        self.dashboard_feedback.setMaximumWidth(620)
         quick_rodape.addWidget(self.dashboard_feedback, 1)
 
         self.dashboard_abrir_conexao_button = QPushButton(
@@ -555,10 +579,15 @@ class MainWindow(QMainWindow):
         self.dashboard_abrir_conexao_button.setCursor(
             Qt.CursorShape.PointingHandCursor
         )
+        self.dashboard_abrir_conexao_button.setFixedHeight(36)
         self.dashboard_abrir_conexao_button.clicked.connect(
             lambda: self.show_page(1)
         )
-        quick_rodape.addWidget(self.dashboard_abrir_conexao_button)
+        quick_rodape.addWidget(
+            self.dashboard_abrir_conexao_button, 0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        quick_rodape.addStretch()
         quick_coluna.addLayout(quick_rodape)
 
         layout.addWidget(quick_card)
@@ -824,10 +853,12 @@ class MainWindow(QMainWindow):
             self.monitoramento_titulo.setText(
                 "Monitoramento de sessões indisponível"
             )
-            detalhe = f" ({self.erro_ipc})" if self.erro_ipc else ""
+            # Linguagem simples aqui; o detalhe técnico fica no
+            # diagnóstico do Sobre (copiar informações de suporte).
             self.monitoramento_descricao.setText(
-                "Os atendimentos podem não ser registrados"
-                f"{detalhe}."
+                "Os atendimentos podem não ser registrados. "
+                "Feche outra cópia do Maxcast Assist, se houver, "
+                "e reabra o aplicativo."
             )
             self.monitoramento_alerta_titulo.setText(
                 "⚠  O que fazer"
@@ -1206,6 +1237,7 @@ class MainWindow(QMainWindow):
             rustdesk_status=lambda: RustDesk.validar_executavel(
                 self.config.rustdesk_bin
             ),
+            servico_detalhe=lambda: self.erro_ipc,
         )
         return self.sobre_page
 

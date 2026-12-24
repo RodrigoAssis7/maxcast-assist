@@ -133,11 +133,12 @@ def _formatar_horario(data, agora):
 class IconeSistema(QWidget):
     """Ícone do sistema operacional desenhado com QPainter."""
 
-    def __init__(self, sistema, cores, parent=None):
+    def __init__(self, sistema, cores, parent=None, tamanho=46):
         super().__init__(parent)
         self.sistema = sistema
         self.cores = cores
-        self.setFixedSize(46, 46)
+        self.tamanho = tamanho
+        self.setFixedSize(tamanho, tamanho)
         self.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
@@ -157,13 +158,15 @@ class IconeSistema(QWidget):
             # Imagem oficial fornecida pelo Rodrigo, sem redesenho:
             # só escala proporcional dentro da caixa do ícone.
             destino = pixmap.size()
-            destino.scale(42, 42, Qt.AspectRatioMode.KeepAspectRatio)
+            lado = max(1, self.tamanho - 4)
+            destino.scale(lado, lado, Qt.AspectRatioMode.KeepAspectRatio)
             x = (self.width() - destino.width()) // 2
             y = (self.height() - destino.height()) // 2
             painter.drawPixmap(x, y, destino.width(), destino.height(),
                                pixmap)
             painter.end()
             return
+        painter.scale(self.tamanho / 46, self.tamanho / 46)
         painter.translate(2, 2)
         desenho = {
             "windows": self._desenhar_windows,

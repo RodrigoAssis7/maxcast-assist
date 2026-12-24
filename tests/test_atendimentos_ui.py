@@ -213,21 +213,25 @@ class TestAtendimentosNaJanela(unittest.TestCase):
         self.conectar(222, "987654321", "Linux Mint", "Linux Mint 22")
         pagina = self.window.atendimentos_page
         self.assertEqual(len(pagina.cartoes), 2)
-        self.assertEqual(self.window.session_tabs.count(), 2)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 2)
 
         por_id = {c.connection_id: c for c in pagina.cartoes}
         por_id[111].clicado.emit(111)
-        self.assertIs(
-            self.window.session_tabs.currentWidget(),
-            self.window.sessoes_ativas[111],
+        self.assertEqual(
+            self.window.barra_sessoes.selecionada_id, 111
+        )
+        self.assertTrue(
+            self.window.barra_sessoes.abas[111].selecionada
         )
         self.assertTrue(por_id[111].selecionado)
 
         # Navegar para a outra conexão mantém as duas ativas.
         por_id[222].clicado.emit(222)
-        self.assertIs(
-            self.window.session_tabs.currentWidget(),
-            self.window.sessoes_ativas[222],
+        self.assertEqual(
+            self.window.barra_sessoes.selecionada_id, 222
+        )
+        self.assertFalse(
+            self.window.barra_sessoes.abas[111].selecionada
         )
         self.assertEqual(len(pagina.cartoes), 2)
         self.assertEqual(len(self.window.sessoes_ativas), 2)
@@ -245,8 +249,112 @@ class TestAtendimentosNaJanela(unittest.TestCase):
         pagina = self.window.atendimentos_page
         self.assertEqual(len(pagina.cartoes), 1)
         self.assertEqual(pagina.cartoes[0].connection_id, 222)
-        self.assertEqual(self.window.session_tabs.count(), 1)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 1)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBarraSessoes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        caminho = Path(self.tempdir.name) / "teste.db"
+        banco = BancoAtendimentos(caminho)
+        with patch.object(MainWindow, "iniciar_servidor_ipc"):
+            self.window = MainWindow(banco_atendimentos=banco)
+
+    def tearDown(self):
+        self.window.close()
+        self.tempdir.cleanup()
+
+    def conectar(self, connection_id, nome="DESKTOP-PC",
+                 plataforma="Windows 11"):
+        self.window.processar_evento_ipc(EventoIPC(
+            "connected", connection_id, str(connection_id), nome,
+            plataforma,
+        ))
+
+    def test_abas_aparecem_e_somem_com_sessoes(self):
+        barra = self.window.barra_sessoes
+        self.assertEqual(barra.quantidade(), 0)
+        self.conectar(111)
+        self.conectar(222, "Linux Mint", "Linux Mint 22")
+        self.assertEqual(barra.quantidade(), 2)
+        self.assertEqual(
+            barra.abas[222].nome_label.text(), "Linux Mint"
+        )
+        self.window.processar_evento_ipc(
+            EventoIPC("disconnected", 222)
+        )
+        self.assertEqual(barra.quantidade(), 1)
+        self.assertNotIn(222, barra.abas)
+
+    def test_clique_na_aba_sincroniza_com_card(self):
+        self.conectar(111)
+        self.conectar(222, "Linux Mint", "Linux Mint 22")
+        barra = self.window.barra_sessoes
+        barra.abas[111].clicada.emit(111)
+        self.assertEqual(barra.selecionada_id, 111)
+        pagina = self.window.atendimentos_page
+        por_id = {c.connection_id: c for c in pagina.cartoes}
+        self.assertTrue(por_id[111].selecionado)
+        self.assertFalse(por_id[222].selecionado)
+        # Alternar não desconecta nenhuma.
+        barra.abas[222].clicada.emit(222)
+        self.assertEqual(len(self.window.sessoes_ativas), 2)
+        self.assertTrue(por_id[222].selecionado)
+
+    def test_home_e_nova_conexao_navegam(self):
+        barra = self.window.barra_sessoes
+        self.window.show_page(2)
+        barra.botao_home.click()
+        self.assertEqual(self.window.pages.currentIndex(), 0)
+        barra.botao_nova_conexao.click()
+        self.assertEqual(self.window.pages.currentIndex(), 1)
+
+    def test_selecionada_encerrar_seleciona_outra(self):
+        self.conectar(111)
+        self.conectar(222)
+        barra = self.window.barra_sessoes
+        barra.abas[222].clicada.emit(222)
+        self.window.processar_evento_ipc(
+            EventoIPC("disconnected", 222)
+        )
+        self.assertEqual(barra.selecionada_id, 111)
+        self.window.processar_evento_ipc(
+            EventoIPC("disconnected", 111)
+        )
+        self.assertIsNone(barra.selecionada_id)
+        self.assertEqual(barra.quantidade(), 0)
+
+    def test_muitas_abas_nao_quebram_layout(self):
+        for i in range(15):
+            self.conectar(1000 + i, f"Aparelho número {i} bem longo")
+        barra = self.window.barra_sessoes
+        self.assertEqual(barra.quantidade(), 15)
+        self.window.resize(1050, 680)
+        self.window.show()
+        self.app.processEvents()
+        self.assertLessEqual(barra.width(), self.window.width())
+        # Nome longo truncado na aba.
+        nome = barra.abas[1014].nome_label.text()
+        self.assertLessEqual(len(nome), 18)
+        self.assertTrue(nome.endswith("…"))
+
+    def test_barra_visivel_nas_telas_principais_e_tema(self):
+        self.conectar(111)
+        for indice in range(4):
+            self.window.show_page(indice)
+            self.assertTrue(
+                self.window.barra_sessoes.isVisibleTo(self.window)
+            )
+        self.window.toggle_theme()
+        self.assertIn(
+            THEMES["light"]["surface"],
+            self.window.barra_sessoes.styleSheet(),
+        )

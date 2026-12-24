@@ -36,18 +36,18 @@ class TestSessoesUI(unittest.TestCase):
     def test_duas_sessoes_criam_duas_abas(self):
         self.evento("connected", 111)
         self.evento("connected", 222)
-        self.assertEqual(self.window.session_tabs.count(), 2)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 2)
 
     def test_evento_duplicado_nao_cria_aba(self):
         self.evento("connected", 111)
         self.evento("connected", 111)
-        self.assertEqual(self.window.session_tabs.count(), 1)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 1)
 
     def test_encerrar_uma_sessao_preserva_outra(self):
         self.evento("connected", 111)
         self.evento("connected", 222)
         self.evento("disconnected", 111)
-        self.assertEqual(self.window.session_tabs.count(), 1)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 1)
         self.assertIn(222, self.window.sessoes_ativas)
         self.assertNotIn(111, self.window.sessoes_ativas)
 
@@ -80,14 +80,14 @@ class TestSessoesUI(unittest.TestCase):
             self.window.connection_feedback.text(),
             "Conexão estabelecida. Atendimento em andamento."
         )
-        self.assertEqual(self.window.session_tabs.count(), 1)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 1)
 
         self.evento("disconnected", 333)
         self.assertEqual(
             self.window.connection_feedback.text(),
             "Sessão encerrada."
         )
-        self.assertEqual(self.window.session_tabs.count(), 0)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 0)
 
 
     def test_feedback_ao_encerrar_uma_de_duas_sessoes(self):
@@ -95,7 +95,7 @@ class TestSessoesUI(unittest.TestCase):
         self.evento("connected", 222)
         self.evento("disconnected", 111)
 
-        self.assertEqual(self.window.session_tabs.count(), 1)
+        self.assertEqual(self.window.barra_sessoes.quantidade(), 1)
         self.assertIn(222, self.window.sessoes_ativas)
         self.assertEqual(
             self.window.connection_feedback.text(),

@@ -5,6 +5,7 @@ from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.ui.atividade import SecaoAtividadeRecente
 from app.ui.atendimentos import PaginaAtendimentos
+from app.ui.barra_sessoes import BarraSessoes
 from app.ui.historico import PaginaHistorico
 
 from pathlib import Path
@@ -20,7 +21,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStackedWidget,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -137,7 +137,11 @@ class MainWindow(QMainWindow):
                 evento.peer_name,
                 evento.peer_platform,
             )
-            self.adicionar_sessao(evento.connection_id)
+            self.adicionar_sessao(
+                evento.connection_id,
+                evento.peer_name,
+                evento.peer_platform,
+            )
 
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(
@@ -167,50 +171,31 @@ class MainWindow(QMainWindow):
 
             self.atualizar_dados_interface()
 
-    def adicionar_sessao(self, connection_id):
+    def adicionar_sessao(self, connection_id, nome="", plataforma=""):
         if connection_id in self.sessoes_ativas:
             return
-
-        pagina = QWidget()
-        layout = QVBoxLayout(pagina)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
-
-        titulo = QLabel(f"Sessão remota {connection_id}")
-        titulo.setObjectName("cardTitle")
-
-        descricao = QLabel(
-            "Conexão estabelecida. A visualização remota "
-            "permanece na janela do RustDesk."
+        self.sessoes_ativas[connection_id] = {
+            "nome": nome or "",
+            "plataforma": plataforma or "",
+        }
+        self.barra_sessoes.adicionar_aba(
+            connection_id, nome, plataforma
         )
-        descricao.setObjectName("mutedText")
-        descricao.setWordWrap(True)
-
-        layout.addWidget(titulo)
-        layout.addWidget(descricao)
-        layout.addStretch()
-
-        self.sessoes_ativas[connection_id] = pagina
-        self.session_tabs.addTab(pagina, f"Sessão {connection_id}")
-        self.session_tabs.setCurrentWidget(pagina)
+        self.selecionar_sessao(connection_id)
         self.atualizar_status_sessoes()
 
     def remover_sessao(self, connection_id):
-        pagina = self.sessoes_ativas.pop(connection_id, None)
-        if pagina is None:
+        if self.sessoes_ativas.pop(connection_id, None) is None:
             return
-
-        indice = self.session_tabs.indexOf(pagina)
-        if indice >= 0:
-            self.session_tabs.removeTab(indice)
-
-        pagina.deleteLater()
+        # A aba some; se era a selecionada, a barra seleciona outra
+        # sessão restante (sem desconectar nenhuma).
+        selecionada = self.barra_sessoes.remover_aba(connection_id)
+        if hasattr(self, "atendimentos_page"):
+            self.atendimentos_page.selecionar_sessao(selecionada)
         self.atualizar_status_sessoes()
 
     def atualizar_status_sessoes(self):
         quantidade = len(self.sessoes_ativas)
-        self.session_tabs.setVisible(quantidade > 0)
-
         if quantidade == 0:
             self.session_status.setText("Nenhuma sessão ativa")
         elif quantidade == 1:
@@ -253,35 +238,20 @@ class MainWindow(QMainWindow):
         header = self.build_header()
         content_layout.addWidget(header)
 
-        self.session_tabs = QTabWidget()
-        self.session_tabs.setObjectName("sessionTabs")
-        self.session_tabs.setTabsClosable(False)
-        self.session_tabs.setMovable(True)
-        self.session_tabs.setDocumentMode(True)
-        self.session_tabs.currentChanged.connect(
-            self._ao_trocar_aba_sessao
+        # Barra de abas de sessões: home + nova conexão + uma aba
+        # por conexão ativa, visível em todas as telas principais.
+        self.barra_sessoes = BarraSessoes(THEMES[self.current_theme])
+        self.barra_sessoes.home_solicitada.connect(
+            lambda: self.show_page(0)
         )
-        self.session_tabs.hide()
-        content_layout.addWidget(self.session_tabs)
-
-        self.session_placeholder = QFrame()
-        self.session_placeholder.setObjectName("sessionPlaceholder")
-        self.session_placeholder.setFixedHeight(42)
-
-        session_layout = QHBoxLayout(self.session_placeholder)
-        session_layout.setContentsMargins(14, 0, 14, 0)
-
-        session_label = QLabel("SESSÕES REMOTAS")
-        session_label.setObjectName("sectionEyebrow")
-
-        self.session_status = QLabel("Nenhuma sessão ativa")
-        self.session_status.setObjectName("mutedText")
-
-        session_layout.addWidget(session_label)
-        session_layout.addStretch()
-        session_layout.addWidget(self.session_status)
-
-        content_layout.addWidget(self.session_placeholder)
+        self.barra_sessoes.nova_conexao_solicitada.connect(
+            lambda: self.show_page(1)
+        )
+        self.barra_sessoes.sessao_selecionada.connect(
+            self.selecionar_sessao
+        )
+        self.session_status = self.barra_sessoes.status_label
+        content_layout.addWidget(self.barra_sessoes)
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_dashboard())
@@ -520,28 +490,17 @@ class MainWindow(QMainWindow):
         )
         return self.atendimentos_page
 
-    def _ao_trocar_aba_sessao(self, _indice):
-        # Trocar de aba também destaca o card da sessão, sem
-        # desconectar nenhuma outra.
-        pagina = self.session_tabs.currentWidget()
-        for connection_id, aba in self.sessoes_ativas.items():
-            if aba is pagina and hasattr(self, "atendimentos_page"):
-                self.atendimentos_page.selecionar_sessao(connection_id)
-                break
-
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.
 
-        Ativa a aba correspondente na faixa "SESSÕES REMOTAS" e
-        destaca o card. PONTO DE EXTENSÃO: trazer a janela remota do
+        Sincroniza a aba na barra de sessões e o card em
+        Atendimentos. PONTO DE EXTENSÃO: trazer a janela remota do
         RustDesk daquela sessão para frente ainda não é possível —
         não há comando IPC no RustDesk modificado nem controle de
         janela do SO no código. Quando existir, ligue-o aqui.
         """
-        pagina = self.sessoes_ativas.get(connection_id)
-        if pagina is not None:
-            self.session_tabs.setVisible(True)
-            self.session_tabs.setCurrentWidget(pagina)
+        if hasattr(self, "barra_sessoes"):
+            self.barra_sessoes.selecionar(connection_id)
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.selecionar_sessao(connection_id)
 
@@ -970,6 +929,9 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.atualizar_tema(c)
+
+        if hasattr(self, "barra_sessoes"):
+            self.barra_sessoes.atualizar_tema(c)
 
 
 def main():

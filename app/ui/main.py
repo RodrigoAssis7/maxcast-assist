@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import ServidorIPC
@@ -115,6 +116,8 @@ class MainWindow(QMainWindow):
         self.servidor_ipc = None
         self.consulta_id_thread = None
         self.id_local_consultado = False
+        self.id_local_valor = ""
+        self.erro_ipc = ""
         self._socket_env_anterior = os.environ.get(
             'MAXCAST_ASSIST_SOCKET'
         )
@@ -145,16 +148,22 @@ class MainWindow(QMainWindow):
             )
             servidor.iniciar()
             self.servidor_ipc = servidor
+            self.erro_ipc = ""
             os.environ["MAXCAST_ASSIST_SOCKET"] = servidor.caminho
             self.session_status.setText("Monitoramento de sessões ativo")
         except (OSError, RuntimeError) as erro:
+            self.servidor_ipc = None
+            self.erro_ipc = str(erro)
             self.session_status.setText(f"Monitoramento indisponível: {erro}")
+        self.atualizar_banner_monitoramento()
 
     def processar_evento_ipc(self, evento):
         if evento.event == "authorization_pending":
             mensagem = "Aguardando autorização do dispositivo..."
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(mensagem)
+            if hasattr(self, "dashboard_feedback"):
+                self.dashboard_feedback.setText(mensagem)
             if not self.sessoes_ativas:
                 self.session_status.setText(mensagem)
             return
@@ -464,10 +473,16 @@ class MainWindow(QMainWindow):
         acesso_linha.addStretch()
         layout.addLayout(acesso_linha)
 
+        # Acesso rápido aprovado: conectar pelo código sem sair do
+        # Dashboard, com botão laranja pequeno e atalho para a tela
+        # de conexão completa.
         quick_card = QFrame()
         quick_card.setObjectName("panel")
-        quick_layout = QHBoxLayout(quick_card)
-        quick_layout.setContentsMargins(20, 18, 20, 18)
+        quick_coluna = QVBoxLayout(quick_card)
+        quick_coluna.setContentsMargins(20, 16, 20, 14)
+        quick_coluna.setSpacing(8)
+
+        quick_layout = QHBoxLayout()
         quick_layout.setSpacing(16)
         self.icone_nova_conexao = IconeModulo(
             "conexao", THEMES[self.current_theme]
@@ -477,24 +492,74 @@ class MainWindow(QMainWindow):
         )
 
         quick_text = QVBoxLayout()
-        quick_title = QLabel("Nova conexão remota")
+        quick_text.setSpacing(3)
+        quick_title = QLabel("Conectar a um cliente")
         quick_title.setObjectName("cardTitle")
-
-        quick_description = QLabel(
-            "Inicie um atendimento utilizando o ID RustDesk do cliente."
-        )
+        quick_description = QLabel("Sem sair do Dashboard.")
         quick_description.setObjectName("mutedText")
-        quick_description.setWordWrap(True)
-
         quick_text.addWidget(quick_title)
         quick_text.addWidget(quick_description)
         quick_layout.addLayout(quick_text)
-        quick_layout.addStretch()
 
-        connection_button = QPushButton("Ir para conexões")
-        connection_button.setObjectName("primaryButton")
-        connection_button.clicked.connect(lambda: self.show_page(1))
-        quick_layout.addWidget(connection_button)
+        self.dashboard_codigo_input = QLineEdit()
+        self.dashboard_codigo_input.setPlaceholderText(
+            "Digite o código do cliente"
+        )
+        self.dashboard_codigo_input.setMaxLength(17)
+        self.dashboard_codigo_input.setClearButtonEnabled(True)
+        self.dashboard_codigo_input.setMinimumHeight(42)
+        self.dashboard_codigo_input.returnPressed.connect(
+            self.conectar_pelo_dashboard
+        )
+        self.dashboard_codigo_input.textChanged.connect(
+            lambda _texto: self._validar_campo_codigo(
+                self.dashboard_codigo_input,
+                self.dashboard_feedback,
+                padrao="Enter também inicia. O cliente ainda "
+                       "precisa autorizar.",
+            )
+        )
+        quick_layout.addWidget(self.dashboard_codigo_input, 1)
+
+        self.dashboard_conectar_button = QPushButton("Conectar")
+        self.dashboard_conectar_button.setObjectName(
+            "primaryButtonSmall"
+        )
+        self.dashboard_conectar_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.dashboard_conectar_button.setFixedHeight(42)
+        self.dashboard_conectar_button.clicked.connect(
+            self.conectar_pelo_dashboard
+        )
+        quick_layout.addWidget(self.dashboard_conectar_button)
+        quick_coluna.addLayout(quick_layout)
+
+        quick_rodape = QHBoxLayout()
+        quick_rodape.setSpacing(12)
+        # Alinha o feedback com o campo, depois ícone + textos.
+        quick_rodape.addSpacing(60)
+        self.dashboard_feedback = QLabel(
+            "Enter também inicia. O cliente ainda precisa autorizar."
+        )
+        self.dashboard_feedback.setObjectName("mutedText")
+        self.dashboard_feedback.setWordWrap(True)
+        quick_rodape.addWidget(self.dashboard_feedback, 1)
+
+        self.dashboard_abrir_conexao_button = QPushButton(
+            "Abrir tela de conexão"
+        )
+        self.dashboard_abrir_conexao_button.setObjectName(
+            "primaryButtonSmall"
+        )
+        self.dashboard_abrir_conexao_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.dashboard_abrir_conexao_button.clicked.connect(
+            lambda: self.show_page(1)
+        )
+        quick_rodape.addWidget(self.dashboard_abrir_conexao_button)
+        quick_coluna.addLayout(quick_rodape)
 
         layout.addWidget(quick_card)
 
@@ -672,8 +737,11 @@ class MainWindow(QMainWindow):
                 " font-weight: 700;"
             )
         self.atualizar_boas_vindas()
+        self.atualizar_banner_monitoramento()
         if hasattr(self, "configuracoes_page"):
             self.configuracoes_page.atualizar_status_servico()
+        if hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_diagnostico()
 
         self.atualizar_duracoes_ativas()
 
@@ -682,17 +750,126 @@ class MainWindow(QMainWindow):
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.atualizar_cronometros()
 
+    def _banner_monitoramento(self):
+        banner = QFrame()
+        banner.setObjectName("monitoramentoBanner")
+        linha = QHBoxLayout(banner)
+        linha.setContentsMargins(18, 13, 18, 13)
+        linha.setSpacing(14)
+        self.icone_monitoramento = IconeModulo(
+            "pulso", THEMES[self.current_theme]
+        )
+        linha.addWidget(
+            self.icone_monitoramento, 0, Qt.AlignmentFlag.AlignVCenter
+        )
+        textos = QVBoxLayout()
+        textos.setSpacing(2)
+        self.monitoramento_titulo = QLabel(
+            "Monitoramento de sessões ativo"
+        )
+        self.monitoramento_titulo.setObjectName("cardTitle")
+        self.monitoramento_descricao = QLabel(
+            "O Maxcast registra início, fim e duração quando o "
+            "cliente conecta."
+        )
+        self.monitoramento_descricao.setObjectName("mutedText")
+        self.monitoramento_descricao.setWordWrap(True)
+        textos.addWidget(self.monitoramento_titulo)
+        textos.addWidget(self.monitoramento_descricao)
+        linha.addLayout(textos, 1)
+
+        alerta = QFrame()
+        alerta.setObjectName("monitoramentoAlerta")
+        alerta_layout = QVBoxLayout(alerta)
+        alerta_layout.setContentsMargins(14, 8, 14, 8)
+        alerta_layout.setSpacing(2)
+        self.monitoramento_alerta_titulo = QLabel(
+            "⚠  Se ficar indisponível"
+        )
+        self.monitoramento_alerta_titulo.setObjectName(
+            "monitoramentoAlertaTitulo"
+        )
+        self.monitoramento_alerta_texto = QLabel(
+            "Feche outra instância e reabra o app."
+        )
+        self.monitoramento_alerta_texto.setObjectName("mutedText")
+        alerta_layout.addWidget(self.monitoramento_alerta_titulo)
+        alerta_layout.addWidget(self.monitoramento_alerta_texto)
+        linha.addWidget(alerta)
+        self.monitoramento_banner = banner
+        return banner
+
+    def atualizar_banner_monitoramento(self):
+        """Banner da Conexão refletindo o estado real do IPC."""
+        if not hasattr(self, "monitoramento_banner"):
+            return
+        ativo = bool(
+            self.servidor_ipc is not None and self.servidor_ipc.ativo
+        )
+        c = THEMES[self.current_theme]
+        if ativo:
+            self.monitoramento_titulo.setText(
+                "Monitoramento de sessões ativo"
+            )
+            self.monitoramento_descricao.setText(
+                "O Maxcast registra início, fim e duração quando "
+                "o cliente conecta."
+            )
+            self.monitoramento_alerta_titulo.setText(
+                "⚠  Se ficar indisponível"
+            )
+            fundo = "rgba(34, 197, 94, 0.10)"
+            borda = c["green"]
+        else:
+            self.monitoramento_titulo.setText(
+                "Monitoramento de sessões indisponível"
+            )
+            detalhe = f" ({self.erro_ipc})" if self.erro_ipc else ""
+            self.monitoramento_descricao.setText(
+                "Os atendimentos podem não ser registrados"
+                f"{detalhe}."
+            )
+            self.monitoramento_alerta_titulo.setText(
+                "⚠  O que fazer"
+            )
+            fundo = "rgba(242, 140, 40, 0.10)"
+            borda = c["orange"]
+        self.monitoramento_alerta_texto.setText(
+            "Feche outra instância e reabra o app."
+        )
+        self.monitoramento_banner.setStyleSheet(
+            "#monitoramentoBanner {"
+            f" background-color: {fundo};"
+            f" border: 1px solid {borda}; border-radius: 10px; }}"
+            "#monitoramentoAlerta {"
+            f" background-color: {c['surface']};"
+            f" border: 1px solid {c['orange']};"
+            " border-radius: 8px; }"
+            "#monitoramentoAlertaTitulo {"
+            " background: transparent;"
+            f" color: {c['orange']}; font-weight: 700; }}"
+        )
+        self.monitoramento_banner.setProperty(
+            "monitoramento_ativo", ativo
+        )
+
     def build_connections_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(18)
+        layout.setContentsMargins(0, 4, 4, 0)
+        layout.setSpacing(16)
 
+        layout.addWidget(self._banner_monitoramento())
+
+        colunas = QHBoxLayout()
+        colunas.setSpacing(16)
+
+        # -- Este dispositivo -------------------------------------
         local_panel = QFrame()
         local_panel.setObjectName("panel")
         local_layout = QVBoxLayout(local_panel)
-        local_layout.setContentsMargins(24, 22, 24, 22)
-        local_layout.setSpacing(12)
+        local_layout.setContentsMargins(22, 18, 22, 18)
+        local_layout.setSpacing(10)
 
         local_cabecalho = QHBoxLayout()
         local_cabecalho.setSpacing(14)
@@ -700,42 +877,77 @@ class MainWindow(QMainWindow):
             "dispositivo", THEMES[self.current_theme]
         )
         local_cabecalho.addWidget(self.icone_este_dispositivo)
-        local_title = QLabel("ESTE DISPOSITIVO")
-        local_title.setObjectName("sectionEyebrow")
-        local_cabecalho.addWidget(local_title)
-        local_cabecalho.addStretch()
+        local_textos = QVBoxLayout()
+        local_textos.setSpacing(2)
+        local_title = QLabel("Este dispositivo")
+        local_title.setObjectName("cardTitle")
+        local_sub = QLabel(
+            "Código deste computador para receber suporte."
+        )
+        local_sub.setObjectName("mutedText")
+        local_sub.setWordWrap(True)
+        local_textos.addWidget(local_title)
+        local_textos.addWidget(local_sub)
+        local_cabecalho.addLayout(local_textos, 1)
+        local_layout.addLayout(local_cabecalho)
 
         self.local_id_label = QLabel("Aguardando consulta...")
         self.local_id_label.setObjectName("cardTitle")
-        self.local_id_label.setStyleSheet("font-size: 28px; font-weight: 800;")
+        self.local_id_label.setStyleSheet(
+            "font-size: 34px; font-weight: 800; letter-spacing: 2px;"
+        )
+        local_layout.addWidget(self.local_id_label)
 
         self.local_status_label = QLabel("ID ainda não consultado")
         self.local_status_label.setObjectName("mutedText")
+        self.local_status_label.setWordWrap(True)
+        local_layout.addWidget(self.local_status_label)
 
         local_buttons = QHBoxLayout()
-
-        self.refresh_id_button = QPushButton("Atualizar ID")
+        local_buttons.setSpacing(10)
+        self.refresh_id_button = QPushButton("Consultar novamente")
         self.refresh_id_button.setObjectName("secondaryButton")
+        self.refresh_id_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.refresh_id_button.setToolTip(
+            "Relê o ID atual no RustDesk, sem trocar o código."
+        )
         self.refresh_id_button.clicked.connect(self.consultar_id_local)
 
         self.copy_id_button = QPushButton("Copiar ID")
         self.copy_id_button.setObjectName("primaryButton")
+        self.copy_id_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
         self.copy_id_button.clicked.connect(self.copiar_id_local)
 
         local_buttons.addWidget(self.refresh_id_button)
         local_buttons.addWidget(self.copy_id_button)
         local_buttons.addStretch()
-
-        local_layout.addLayout(local_cabecalho)
-        local_layout.addWidget(self.local_id_label)
-        local_layout.addWidget(self.local_status_label)
         local_layout.addLayout(local_buttons)
 
+        nota_consulta = QFrame()
+        nota_consulta.setObjectName("notaDiscreta")
+        nota_layout = QHBoxLayout(nota_consulta)
+        nota_layout.setContentsMargins(14, 10, 14, 10)
+        nota_texto = QLabel(
+            "ⓘ  \u201cConsultar novamente\u201d só relê o ID atual. "
+            "Ele não troca nem embaralha o código."
+        )
+        nota_texto.setObjectName("mutedText")
+        nota_texto.setWordWrap(True)
+        nota_layout.addWidget(nota_texto)
+        local_layout.addWidget(nota_consulta)
+        local_layout.addStretch()
+        colunas.addWidget(local_panel, 1)
+
+        # -- Conectar a um dispositivo ----------------------------
         remote_panel = QFrame()
         remote_panel.setObjectName("panel")
         remote_layout = QVBoxLayout(remote_panel)
-        remote_layout.setContentsMargins(24, 22, 24, 22)
-        remote_layout.setSpacing(14)
+        remote_layout.setContentsMargins(22, 18, 22, 18)
+        remote_layout.setSpacing(10)
 
         remote_cabecalho = QHBoxLayout()
         remote_cabecalho.setSpacing(14)
@@ -743,48 +955,140 @@ class MainWindow(QMainWindow):
             "conexao", THEMES[self.current_theme]
         )
         remote_cabecalho.addWidget(self.icone_conectar)
-        remote_title = QLabel("CONECTAR A UM DISPOSITIVO")
-        remote_title.setObjectName("sectionEyebrow")
-        remote_cabecalho.addWidget(remote_title)
-        remote_cabecalho.addStretch()
+        remote_textos = QVBoxLayout()
+        remote_textos.setSpacing(2)
+        remote_title = QLabel("Conectar a um dispositivo")
+        remote_title.setObjectName("cardTitle")
+        remote_sub = QLabel("Digite o código informado pelo cliente.")
+        remote_sub.setObjectName("mutedText")
+        remote_sub.setWordWrap(True)
+        remote_textos.addWidget(remote_title)
+        remote_textos.addWidget(remote_sub)
+        remote_cabecalho.addLayout(remote_textos, 1)
+        remote_layout.addLayout(remote_cabecalho)
 
-        remote_description = QLabel(
-            "Digite o ID RustDesk do computador que receberá o suporte."
-        )
-        remote_description.setObjectName("mutedText")
+        rotulo_codigo = QLabel("Código do cliente")
+        rotulo_codigo.setObjectName("campoRotulo")
+        remote_layout.addWidget(rotulo_codigo)
 
+        linha_codigo = QHBoxLayout()
+        linha_codigo.setSpacing(10)
         self.remote_id_input = QLineEdit()
-        self.remote_id_input.setPlaceholderText("Digite o ID RustDesk")
-        self.remote_id_input.setMaxLength(12)
+        self.remote_id_input.setPlaceholderText(
+            "Digite o código do cliente"
+        )
+        self.remote_id_input.setMaxLength(17)
         self.remote_id_input.setClearButtonEnabled(True)
+        self.remote_id_input.setMinimumHeight(46)
+        self.remote_id_input.returnPressed.connect(
+            self.solicitar_conexao
+        )
+        self.remote_id_input.textChanged.connect(
+            lambda _texto: self._validar_campo_codigo(
+                self.remote_id_input, self.connection_feedback,
+                padrao="Aguardando solicitação.",
+            )
+        )
+        linha_codigo.addWidget(self.remote_id_input, 1)
 
-        self.connect_button = QPushButton("Iniciar conexão")
-        self.connect_button.setObjectName("primaryButton")
-        self.connect_button.clicked.connect(self.solicitar_conexao)
+        self.paste_button = QPushButton("Colar")
+        self.paste_button.setObjectName("secondaryButton")
+        self.paste_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.paste_button.setMinimumHeight(46)
+        self.paste_button.clicked.connect(self.colar_codigo_cliente)
+        linha_codigo.addWidget(self.paste_button)
+        remote_layout.addLayout(linha_codigo)
 
         self.connection_feedback = QLabel("Aguardando solicitação.")
         self.connection_feedback.setObjectName("mutedText")
         self.connection_feedback.setWordWrap(True)
-
-        remote_layout.addLayout(remote_cabecalho)
-        remote_layout.addWidget(remote_description)
-        remote_layout.addWidget(self.remote_id_input)
-        remote_layout.addWidget(self.connect_button)
         remote_layout.addWidget(self.connection_feedback)
 
-        note = QLabel(
-            "A sessão remota será aberta na janela do RustDesk. "
-            "A visualização integrada por abas ainda está em desenvolvimento."
-        )
-        note.setObjectName("mutedText")
-        note.setWordWrap(True)
+        self.connect_button = QPushButton("Iniciar conexão")
+        self.connect_button.setObjectName("primaryButton")
+        self.connect_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.connect_button.setMinimumHeight(46)
+        self.connect_button.clicked.connect(self.solicitar_conexao)
+        remote_layout.addWidget(self.connect_button)
 
-        layout.addWidget(local_panel)
-        layout.addWidget(remote_panel)
-        layout.addWidget(note)
+        remote_nota = QLabel(
+            "Depois de iniciar, aguarde o cliente autorizar. "
+            "A tela remota abre na janela do RustDesk."
+        )
+        remote_nota.setObjectName("mutedText")
+        remote_nota.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        remote_nota.setWordWrap(True)
+        remote_layout.addWidget(remote_nota)
+        remote_layout.addStretch()
+        colunas.addWidget(remote_panel, 1)
+        layout.addLayout(colunas)
+
+        # -- Como conectar ----------------------------------------
+        como_panel = QFrame()
+        como_panel.setObjectName("panel")
+        como_layout = QVBoxLayout(como_panel)
+        como_layout.setContentsMargins(22, 18, 22, 20)
+        como_layout.setSpacing(16)
+        como_cabecalho = QHBoxLayout()
+        como_cabecalho.setSpacing(14)
+        self.icone_como_conectar = IconeModulo(
+            "lista", THEMES[self.current_theme]
+        )
+        como_cabecalho.addWidget(self.icone_como_conectar)
+        como_textos = QVBoxLayout()
+        como_textos.setSpacing(2)
+        como_titulo = QLabel("Como conectar")
+        como_titulo.setObjectName("cardTitle")
+        como_sub = QLabel("Fluxo rápido para atender o cliente.")
+        como_sub.setObjectName("mutedText")
+        como_textos.addWidget(como_titulo)
+        como_textos.addWidget(como_sub)
+        como_cabecalho.addLayout(como_textos, 1)
+        como_layout.addLayout(como_cabecalho)
+
+        passos = QHBoxLayout()
+        passos.setSpacing(18)
+        for numero, titulo, descricao in (
+            ("1", "Peça o código",
+             "O cliente lê o código grande na tela dele."),
+            ("2", "Digite ou cole aqui",
+             "Confira se o código ficou válido antes de iniciar."),
+            ("3", "Aguarde a autorização",
+             "O cliente aceita e a tela remota abre na janela "
+             "do RustDesk."),
+            ("4", "Alterne pelas abas",
+             "Cada conexão ativa ganha uma aba no topo, "
+             "sem desconectar."),
+        ):
+            passo = QVBoxLayout()
+            passo.setSpacing(7)
+            circulo = QLabel(numero)
+            circulo.setObjectName("passoNumero")
+            circulo.setFixedSize(30, 30)
+            circulo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            passo.addWidget(circulo)
+            passo_titulo = QLabel(titulo)
+            passo_titulo.setObjectName("cardTitle")
+            passo.addWidget(passo_titulo)
+            passo_texto = QLabel(descricao)
+            passo_texto.setObjectName("mutedText")
+            passo_texto.setWordWrap(True)
+            passo.addWidget(passo_texto)
+            passo.addStretch()
+            passos.addLayout(passo, 1)
+        como_layout.addLayout(passos)
+        layout.addWidget(como_panel)
         layout.addStretch()
 
-        return page
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        scroll.setWidget(page)
+        self.atualizar_banner_monitoramento()
+        return scroll
 
     def build_configuracoes_page(self):
         self.configuracoes_page = PaginaConfiguracoes(
@@ -815,6 +1119,8 @@ class MainWindow(QMainWindow):
         RustDesk.definir_executavel(self.config.rustdesk_bin)
         self._configurar_bandeja()
         self.atualizar_boas_vindas()
+        if hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_diagnostico()
 
     def _aplicar_iniciar_sistema(self, ativo):
         try:
@@ -891,7 +1197,16 @@ class MainWindow(QMainWindow):
         # conexão / status de sessões, já atualizado no evento.
 
     def build_sobre_page(self):
-        self.sobre_page = PaginaSobre(THEMES[self.current_theme])
+        self.sobre_page = PaginaSobre(
+            THEMES[self.current_theme],
+            servico_ativo=lambda: bool(
+                self.servidor_ipc is not None and self.servidor_ipc.ativo
+            ),
+            pasta_dados=Path(self.banco_atendimentos.caminho).parent,
+            rustdesk_status=lambda: RustDesk.validar_executavel(
+                self.config.rustdesk_bin
+            ),
+        )
         return self.sobre_page
 
     def consultar_id_local(self):
@@ -911,45 +1226,155 @@ class MainWindow(QMainWindow):
 
         self.id_local_consultado = True
 
+    @staticmethod
+    def _normalizar_codigo(texto):
+        """Aceita código colado com espaços ou hífens de agrupamento."""
+        return re.sub(r"[\s\-]", "", str(texto or ""))
+
+    @staticmethod
+    def _agrupar_codigo(codigo):
+        return " ".join(
+            codigo[i:i + 3] for i in range(0, len(codigo), 3)
+        )
+
+    def _validar_campo_codigo(self, campo, feedback, padrao):
+        """Feedback visual ao digitar: verde válido, neutro digitando."""
+        codigo = self._normalizar_codigo(campo.text())
+        c = THEMES[self.current_theme]
+        if not codigo:
+            campo.setStyleSheet("")
+            feedback.setText(padrao)
+            feedback.setStyleSheet("")
+        elif RustDesk.validar_id(codigo):
+            campo.setStyleSheet(
+                f"border: 1px solid {c['green']};"
+            )
+            feedback.setText("●  Código válido — pronto para conectar.")
+            feedback.setStyleSheet(
+                f"color: {c['green']}; background: transparent;"
+            )
+        else:
+            campo.setStyleSheet("")
+            feedback.setText(
+                "Digite o código do cliente (9 a 12 dígitos)."
+            )
+            feedback.setStyleSheet("")
+
     def atualizar_id_local(self, identificador):
-        self.local_id_label.setText(identificador)
-        self.local_status_label.setText("RustDesk disponível")
+        self.id_local_valor = self._normalizar_codigo(identificador)
+        self.local_id_label.setText(
+            self._agrupar_codigo(self.id_local_valor)
+        )
+        verde = THEMES[self.current_theme]["green"]
+        self.local_status_label.setText(
+            f'<span style="color:{verde}">●</span>  RustDesk disponível'
+        )
 
     def falha_id_local(self, mensagem):
+        self.id_local_valor = ""
         self.local_id_label.setText("Indisponível")
         self.local_status_label.setText(mensagem)
 
     def copiar_id_local(self):
-        identificador = self.local_id_label.text()
-
+        identificador = self.id_local_valor or self._normalizar_codigo(
+            self.local_id_label.text()
+        )
         if RustDesk.validar_id(identificador):
             QApplication.clipboard().setText(identificador)
-            self.local_status_label.setText("ID copiado para a área de transferência")
+            self.local_status_label.setText(
+                "ID copiado para a área de transferência"
+            )
 
-    def solicitar_conexao(self):
-        identificador = self.remote_id_input.text().strip()
+    def colar_codigo_cliente(self):
+        texto = QApplication.clipboard().text()
+        codigo = self._normalizar_codigo(texto)
+        if not codigo:
+            self.connection_feedback.setText(
+                "A área de transferência está vazia. "
+                "Copie o código do cliente e tente de novo."
+            )
+            return
+        # Mostra agrupado como na prévia; a validação usa os dígitos.
+        self.remote_id_input.setText(self._agrupar_codigo(codigo))
+        if not RustDesk.validar_id(codigo):
+            self.connection_feedback.setText(
+                "O texto colado não é um código válido "
+                "(9 a 12 dígitos). Confira e tente de novo."
+            )
+            self.connection_feedback.setStyleSheet(
+                f"color: {THEMES[self.current_theme]['orange']};"
+                " background: transparent;"
+            )
+
+    def _id_local_conhecido(self):
+        if RustDesk.validar_id(self.id_local_valor):
+            return self.id_local_valor
+        rotulo = self._normalizar_codigo(self.local_id_label.text())
+        return rotulo if RustDesk.validar_id(rotulo) else ""
+
+    def _conectar_com_codigo(self, texto, feedback):
+        """Fluxo único de conexão: Dashboard e tela Conexão.
+
+        Devolve True quando a solicitação foi enviada. O feedback
+        vai para a tela de onde o técnico conectou e é espelhado na
+        tela de conexão.
+        """
+        identificador = self._normalizar_codigo(texto)
+        laranja = THEMES[self.current_theme]["orange"]
+
+        def avisar(mensagem, erro=False):
+            feedback.setText(mensagem)
+            feedback.setStyleSheet(
+                f"color: {laranja}; background: transparent;"
+                if erro else ""
+            )
+            if feedback is not self.connection_feedback:
+                self.connection_feedback.setText(mensagem)
+                self.connection_feedback.setStyleSheet(
+                    feedback.styleSheet()
+                )
 
         if not RustDesk.validar_id(identificador):
-            self.connection_feedback.setText(
-                "Informe um ID RustDesk válido (9 a 12 dígitos)."
+            avisar(
+                "Informe um código válido do cliente "
+                "(9 a 12 dígitos).",
+                erro=True,
             )
-            return
+            return False
 
-        id_local = self.local_id_label.text().strip()
-        if RustDesk.validar_id(id_local) and identificador == id_local:
-            self.connection_feedback.setText(
-                "Você não pode iniciar uma conexão com seu próprio dispositivo."
+        if identificador == self._id_local_conhecido():
+            avisar(
+                "Você não pode iniciar uma conexão com seu "
+                "próprio dispositivo.",
+                erro=True,
             )
-            return
+            return False
 
         try:
             RustDesk.conectar(identificador)
-            self.connection_feedback.setText(
-                f"Solicitação enviada para {identificador}. "
-                "Aguardando autorização do cliente..."
-            )
         except (ValueError, RuntimeError) as erro:
-            self.connection_feedback.setText(str(erro))
+            avisar(str(erro), erro=True)
+            return False
+
+        self.remote_id_input.setText(
+            self._agrupar_codigo(identificador)
+        )
+        avisar(
+            f"Solicitação enviada para {identificador}. "
+            "Aguardando autorização do cliente..."
+        )
+        return True
+
+    def solicitar_conexao(self):
+        return self._conectar_com_codigo(
+            self.remote_id_input.text(), self.connection_feedback
+        )
+
+    def conectar_pelo_dashboard(self):
+        return self._conectar_com_codigo(
+            self.dashboard_codigo_input.text(),
+            self.dashboard_feedback,
+        )
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
@@ -957,6 +1382,8 @@ class MainWindow(QMainWindow):
             self.consultar_id_local()
         if index == 4 and hasattr(self, "configuracoes_page"):
             self.configuracoes_page.ao_exibir()
+        if index == 5 and hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_diagnostico()
         self.page_title.setText(
             ("Dashboard", "Conexão Remota", "Atendimentos",
              "Histórico", "Configurações", "Sobre")[index]
@@ -964,7 +1391,7 @@ class MainWindow(QMainWindow):
         self.page_description.setText(
             {
                 4: "Preferências do Maxcast Assist neste computador.",
-                5: "O aplicativo, a Maxcast e onde pedir ajuda.",
+                5: "Ferramenta interna da equipe técnica Maxcast.",
             }.get(index, "Central de operações e suporte remoto")
         )
 
@@ -1011,7 +1438,8 @@ class MainWindow(QMainWindow):
         for atributo in (
             "icone_boas_vindas", "icone_acesso_rapido",
             "icone_nova_conexao", "icone_este_dispositivo",
-            "icone_conectar",
+            "icone_conectar", "icone_monitoramento",
+            "icone_como_conectar",
         ):
             icone = getattr(self, atributo, None)
             if icone is not None:
@@ -1154,6 +1582,38 @@ class MainWindow(QMainWindow):
                 background-color: #D97720;
             }}
 
+            #primaryButtonSmall {{
+                background-color: {c['orange']};
+                color: #FFFFFF;
+                border: none;
+                border-radius: 7px;
+                padding: 7px 16px;
+                font-weight: 700;
+            }}
+
+            #primaryButtonSmall:hover {{
+                background-color: #D97720;
+            }}
+
+            #notaDiscreta {{
+                background-color: {c['input']};
+                border: 1px solid {c['border']};
+                border-radius: 8px;
+            }}
+
+            #campoRotulo {{
+                background: transparent;
+                font-weight: 650;
+            }}
+
+            #passoNumero {{
+                background: transparent;
+                color: {c['orange']};
+                border: 1px solid {c['orange']};
+                border-radius: 15px;
+                font-weight: 800;
+            }}
+
             #secondaryButton {{
                 background-color: {c['input']};
                 color: {c['text']};
@@ -1229,6 +1689,8 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "sobre_page"):
             self.sobre_page.atualizar_tema(c)
+
+        self.atualizar_banner_monitoramento()
 
 
 def main():

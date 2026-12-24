@@ -11,6 +11,7 @@ from app.ui.barra_sessoes import BarraSessoes
 from app.ui.configuracoes import PaginaConfiguracoes
 from app.ui.consulta_id import ConsultaIDThread  # noqa: F401  (reexportado)
 from app.ui.historico import PaginaHistorico
+from app.ui.icones_modulo import IconeModulo
 from app.ui.sobre import PaginaSobre
 from app.versao import VERSAO
 
@@ -48,20 +49,29 @@ THEMES = {
         "green": "#22C55E",
         "input": "#101827",
         "activity_card": "#141F33",
+        "icon_bg": "#22314A",
+        "icon_border": "#2B3B52",
+        "toggle_off": "#2B3B52",
     },
     "light": {
-        "window": "#F3F6FA",
-        "sidebar": "#FFFFFF",
-        "surface": "#FFFFFF",
-        "surface_alt": "#EDF2F8",
-        "border": "#DCE4EE",
+        # Módulos acinzentados sobre fundo quase branco, para cada
+        # módulo se distinguir (sugestão do Rodrigo); cards internos
+        # brancos (activity_card) e campos brancos (input).
+        "window": "#F4F7FB",
+        "sidebar": "#EDF1F6",
+        "surface": "#E8EDF3",
+        "surface_alt": "#DCE5EF",
+        "border": "#C3D0DE",
         "text": "#172338",
-        "muted": "#64748B",
+        "muted": "#5B6B80",
         "blue": "#1769AA",
         "orange": "#E87920",
         "green": "#16A34A",
-        "input": "#F8FAFC",
-        "activity_card": "#F8FAFC",
+        "input": "#FFFFFF",
+        "activity_card": "#FFFFFF",
+        "icon_bg": "#FDEBD7",
+        "icon_border": "#F5D9B8",
+        "toggle_off": "#AFC3D8",
     },
 }
 
@@ -311,12 +321,11 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(18, 24, 18, 20)
         layout.setSpacing(8)
 
-        brand = QLabel(
-            '<span style="color:#F28C28">MAX</span>'
-            '<span style="color:#FFFFFF">CAST</span>'
-        )
-        brand.setObjectName("brand")
-        layout.addWidget(brand)
+        # Texto montado em apply_theme: "CAST" acompanha a cor do
+        # texto para não sumir no tema claro (branco sobre branco).
+        self.brand_label = QLabel()
+        self.brand_label.setObjectName("brand")
+        layout.addWidget(self.brand_label)
 
         subtitle = QLabel("ASSIST")
         subtitle.setObjectName("brandSubtitle")
@@ -398,47 +407,74 @@ class MainWindow(QMainWindow):
 
         welcome = QFrame()
         welcome.setObjectName("welcomePanel")
-        welcome_layout = QVBoxLayout(welcome)
+        welcome_layout = QHBoxLayout(welcome)
         welcome_layout.setContentsMargins(24, 20, 24, 20)
+        welcome_layout.setSpacing(16)
 
-        welcome_title = QLabel("Bem-vindo ao Maxcast Assist")
-        welcome_title.setObjectName("welcomeTitle")
+        self.icone_boas_vindas = IconeModulo(
+            "radio", THEMES[self.current_theme]
+        )
+        welcome_layout.addWidget(
+            self.icone_boas_vindas, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
+        welcome_textos = QVBoxLayout()
+        welcome_textos.setSpacing(4)
+        self.welcome_title = QLabel("Bem-vindo ao Maxcast Assist")
+        self.welcome_title.setObjectName("welcomeTitle")
         welcome_text = QLabel(
             "Gerencie conexões remotas e acompanhe seus atendimentos "
             "em um único lugar."
         )
         welcome_text.setObjectName("mutedText")
         welcome_text.setWordWrap(True)
-
-        welcome_layout.addWidget(welcome_title)
-        welcome_layout.addWidget(welcome_text)
+        welcome_textos.addWidget(self.welcome_title)
+        welcome_textos.addWidget(welcome_text)
+        welcome_layout.addLayout(welcome_textos, 1)
         layout.addWidget(welcome)
+        self.atualizar_boas_vindas()
 
         self.metric_labels = {}
         metrics = QHBoxLayout()
         metrics.setSpacing(14)
 
         metrics.addWidget(self.create_metric(
-            "SESSÕES ATIVAS", "0", "Nenhuma conexão"
+            "SESSÕES ATIVAS", "0", "Nenhuma conexão", "monitores"
         ))
         metrics.addWidget(self.create_metric(
-            "ATENDIMENTOS HOJE", "0", "Iniciados hoje"
+            "ATENDIMENTOS HOJE", "0", "Iniciados hoje", "calendario"
         ))
         metrics.addWidget(self.create_metric(
-            "STATUS DO SERVIÇO", "Ativo", "Monitoramento local"
+            "STATUS DO SERVIÇO", "Ativo", "Monitoramento local",
+            "pulso", pill="Ativo",
         ))
 
         layout.addLayout(metrics)
 
+        acesso_linha = QHBoxLayout()
+        acesso_linha.setSpacing(7)
+        self.icone_acesso_rapido = IconeModulo(
+            "raio", THEMES[self.current_theme],
+            tamanho=16, quadradinho=False,
+        )
+        acesso_linha.addWidget(self.icone_acesso_rapido)
         section_title = QLabel("ACESSO RÁPIDO")
         section_title.setObjectName("sectionEyebrow")
-        layout.addWidget(section_title)
+        acesso_linha.addWidget(section_title)
+        acesso_linha.addStretch()
+        layout.addLayout(acesso_linha)
 
         quick_card = QFrame()
         quick_card.setObjectName("panel")
         quick_layout = QHBoxLayout(quick_card)
         quick_layout.setContentsMargins(20, 18, 20, 18)
+        quick_layout.setSpacing(16)
+        self.icone_nova_conexao = IconeModulo(
+            "conexao", THEMES[self.current_theme]
+        )
+        quick_layout.addWidget(
+            self.icone_nova_conexao, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
         quick_text = QVBoxLayout()
         quick_title = QLabel("Nova conexão remota")
@@ -487,34 +523,69 @@ class MainWindow(QMainWindow):
         scroll.setWidget(page)
         return scroll
 
-    def create_metric(self, title, value, description):
+    def create_metric(self, title, value, description, icone=None,
+                      pill=None):
         card = QFrame()
         card.setObjectName("panel")
         card.setMinimumHeight(116)
 
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 15, 18, 15)
-        layout.setSpacing(5)
+        layout.setSpacing(8)
 
+        topo = QHBoxLayout()
+        topo.setSpacing(14)
+        icone_widget = None
+        if icone:
+            icone_widget = IconeModulo(
+                icone, THEMES[self.current_theme]
+            )
+            topo.addWidget(
+                icone_widget, 0, Qt.AlignmentFlag.AlignVCenter
+            )
+
+        textos = QVBoxLayout()
+        textos.setSpacing(2)
         title_label = QLabel(title)
         title_label.setObjectName("sectionEyebrow")
-
         value_label = QLabel(value)
         value_label.setObjectName("metricValue")
+        textos.addWidget(title_label)
+        textos.addWidget(value_label)
+        topo.addLayout(textos)
+        topo.addStretch()
+
+        pill_label = None
+        if pill:
+            pill_label = QLabel(f"●  {pill}")
+            pill_label.setObjectName("metricPill")
+            topo.addWidget(
+                pill_label, 0, Qt.AlignmentFlag.AlignTop
+            )
+        layout.addLayout(topo)
 
         description_label = QLabel(description)
         description_label.setObjectName("mutedText")
-
-        layout.addWidget(title_label)
-        layout.addWidget(value_label)
         layout.addWidget(description_label)
 
         self.metric_labels[title] = {
             "value": value_label,
             "description": description_label,
+            "pill": pill_label,
+            "icone": icone_widget,
         }
 
         return card
+
+    def atualizar_boas_vindas(self):
+        """Saudação com o nome do técnico salvo nas Configurações."""
+        if not hasattr(self, "welcome_title"):
+            return
+        nome = (getattr(self.config, "tecnico", "") or "").strip()
+        if nome:
+            self.welcome_title.setText(f"Bem-vindo, {nome}")
+        else:
+            self.welcome_title.setText("Bem-vindo ao Maxcast Assist")
 
     def build_atendimentos_page(self):
         self.atendimentos_page = PaginaAtendimentos(
@@ -589,6 +660,18 @@ class MainWindow(QMainWindow):
             "Monitoramento local" if ativo
             else "Comunicação com o RustDesk indisponível"
         )
+        pill = self.metric_labels["STATUS DO SERVIÇO"].get("pill")
+        if pill is not None:
+            pill.setText("●  Ativo" if ativo else "●  Inativo")
+            cor = THEMES[self.current_theme]["green"] if ativo \
+                else THEMES[self.current_theme]["muted"]
+            pill.setStyleSheet(
+                "background-color: rgba(34, 197, 94, 0.16);"
+                f" color: {cor}; border-radius: 10px;"
+                " padding: 4px 11px; font-size: 11px;"
+                " font-weight: 700;"
+            )
+        self.atualizar_boas_vindas()
         if hasattr(self, "configuracoes_page"):
             self.configuracoes_page.atualizar_status_servico()
 
@@ -611,8 +694,16 @@ class MainWindow(QMainWindow):
         local_layout.setContentsMargins(24, 22, 24, 22)
         local_layout.setSpacing(12)
 
+        local_cabecalho = QHBoxLayout()
+        local_cabecalho.setSpacing(14)
+        self.icone_este_dispositivo = IconeModulo(
+            "dispositivo", THEMES[self.current_theme]
+        )
+        local_cabecalho.addWidget(self.icone_este_dispositivo)
         local_title = QLabel("ESTE DISPOSITIVO")
         local_title.setObjectName("sectionEyebrow")
+        local_cabecalho.addWidget(local_title)
+        local_cabecalho.addStretch()
 
         self.local_id_label = QLabel("Aguardando consulta...")
         self.local_id_label.setObjectName("cardTitle")
@@ -635,7 +726,7 @@ class MainWindow(QMainWindow):
         local_buttons.addWidget(self.copy_id_button)
         local_buttons.addStretch()
 
-        local_layout.addWidget(local_title)
+        local_layout.addLayout(local_cabecalho)
         local_layout.addWidget(self.local_id_label)
         local_layout.addWidget(self.local_status_label)
         local_layout.addLayout(local_buttons)
@@ -646,8 +737,16 @@ class MainWindow(QMainWindow):
         remote_layout.setContentsMargins(24, 22, 24, 22)
         remote_layout.setSpacing(14)
 
+        remote_cabecalho = QHBoxLayout()
+        remote_cabecalho.setSpacing(14)
+        self.icone_conectar = IconeModulo(
+            "conexao", THEMES[self.current_theme]
+        )
+        remote_cabecalho.addWidget(self.icone_conectar)
         remote_title = QLabel("CONECTAR A UM DISPOSITIVO")
         remote_title.setObjectName("sectionEyebrow")
+        remote_cabecalho.addWidget(remote_title)
+        remote_cabecalho.addStretch()
 
         remote_description = QLabel(
             "Digite o ID RustDesk do computador que receberá o suporte."
@@ -667,7 +766,7 @@ class MainWindow(QMainWindow):
         self.connection_feedback.setObjectName("mutedText")
         self.connection_feedback.setWordWrap(True)
 
-        remote_layout.addWidget(remote_title)
+        remote_layout.addLayout(remote_cabecalho)
         remote_layout.addWidget(remote_description)
         remote_layout.addWidget(self.remote_id_input)
         remote_layout.addWidget(self.connect_button)
@@ -715,6 +814,7 @@ class MainWindow(QMainWindow):
         # Efeitos imediatos das configurações salvas na página.
         RustDesk.definir_executavel(self.config.rustdesk_bin)
         self._configurar_bandeja()
+        self.atualizar_boas_vindas()
 
     def _aplicar_iniciar_sistema(self, ativo):
         try:
@@ -903,6 +1003,23 @@ class MainWindow(QMainWindow):
     def apply_theme(self):
         c = THEMES[self.current_theme]
 
+        if hasattr(self, "brand_label"):
+            self.brand_label.setText(
+                f'<span style="color:{c["orange"]}">MAX</span>'
+                f'<span style="color:{c["text"]}">CAST</span>'
+            )
+        for atributo in (
+            "icone_boas_vindas", "icone_acesso_rapido",
+            "icone_nova_conexao", "icone_este_dispositivo",
+            "icone_conectar",
+        ):
+            icone = getattr(self, atributo, None)
+            if icone is not None:
+                icone.atualizar_tema(c)
+        for metrica in getattr(self, "metric_labels", {}).values():
+            if metrica.get("icone") is not None:
+                metrica["icone"].atualizar_tema(c)
+
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
                 background-color: {c['window']};
@@ -997,6 +1114,15 @@ class MainWindow(QMainWindow):
                 font-weight: 750;
             }}
 
+            #metricPill {{
+                background-color: rgba(34, 197, 94, 0.16);
+                color: {c['green']};
+                border-radius: 10px;
+                padding: 4px 11px;
+                font-size: 11px;
+                font-weight: 700;
+            }}
+
             #mutedText {{
                 background: transparent;
                 color: {c['muted']};
@@ -1029,7 +1155,7 @@ class MainWindow(QMainWindow):
             }}
 
             #secondaryButton {{
-                background-color: {c['surface']};
+                background-color: {c['input']};
                 color: {c['text']};
                 border: 1px solid {c['border']};
                 border-radius: 7px;

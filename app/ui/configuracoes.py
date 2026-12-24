@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from app.client.rustdesk import RustDesk
 from app.data.configuracoes import RETENCOES_HISTORICO
 from app.ui.consulta_id import ConsultaIDThread
+from app.ui.icones_modulo import IconeModulo
 
 # PONTO DE EXTENSÃO: quando existir um servidor de atualizações,
 # informe a URL aqui e implemente a verificação em
@@ -55,8 +56,10 @@ class Interruptor(QAbstractButton):
         pintor = QPainter(self)
         pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
         ligado = self.isChecked()
-        fundo = QColor(self._cores["orange"] if ligado
-                       else self._cores["surface_alt"])
+        fundo = QColor(
+            self._cores["orange"] if ligado
+            else self._cores.get("toggle_off", self._cores["surface_alt"])
+        )
         pintor.setPen(Qt.PenStyle.NoPen)
         pintor.setBrush(fundo)
         pintor.drawRoundedRect(self.rect(), 13, 13)
@@ -82,6 +85,7 @@ class PaginaConfiguracoes(QWidget):
         self.pasta_dados = Path(
             pasta_dados or Path(banco.caminho).parent
         )
+        self._icones_secao = []
         self._consulta_thread = None
         self._id_dispositivo = ""
         self._id_consultado = False
@@ -134,17 +138,25 @@ class PaginaConfiguracoes(QWidget):
         self.feedback.setObjectName("cfgMuted")
         layout.addWidget(self.feedback)
 
-    def _card(self, titulo, descricao):
+    def _card(self, titulo, descricao, icone=None):
         card = QFrame()
         card.setObjectName("cfgCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(22, 15, 22, 15)
         layout.setSpacing(8)
         cabecalho = QHBoxLayout()
-        barra = QFrame()
-        barra.setObjectName("cfgBarra")
-        barra.setFixedWidth(4)
-        cabecalho.addWidget(barra)
+        cabecalho.setSpacing(14)
+        if icone:
+            icone_widget = IconeModulo(icone, self._cores)
+            self._icones_secao.append(icone_widget)
+            cabecalho.addWidget(
+                icone_widget, 0, Qt.AlignmentFlag.AlignVCenter
+            )
+        else:
+            barra = QFrame()
+            barra.setObjectName("cfgBarra")
+            barra.setFixedWidth(4)
+            cabecalho.addWidget(barra)
         textos = QVBoxLayout()
         textos.setSpacing(2)
         rotulo = QLabel(titulo)
@@ -160,7 +172,8 @@ class PaginaConfiguracoes(QWidget):
 
     def _card_aparencia(self):
         card, layout = self._card(
-            "Aparência", "Tema da interface do técnico."
+            "Aparência", "Tema da interface do técnico.",
+            icone="aparencia",
         )
         linha = QHBoxLayout()
         linha.setSpacing(10)
@@ -184,7 +197,8 @@ class PaginaConfiguracoes(QWidget):
 
     def _card_conexao(self):
         card, layout = self._card(
-            "Conexão remota", "Executável do RustDesk usado nas conexões."
+            "Conexão remota", "Executável do RustDesk usado nas conexões.",
+            icone="conexao",
         )
         layout.addWidget(QLabel("Caminho do executável"))
         linha = QHBoxLayout()
@@ -225,6 +239,7 @@ class PaginaConfiguracoes(QWidget):
         card, layout = self._card(
             "Atendimentos",
             "Identificação do técnico e registros das sessões.",
+            icone="lista",
         )
         layout.addWidget(QLabel("Nome do técnico"))
         self.campo_tecnico = QLineEdit()
@@ -299,6 +314,7 @@ class PaginaConfiguracoes(QWidget):
         card, layout = self._card(
             "Notificações e comportamento",
             "Como o Maxcast Assist se comporta no dia a dia.",
+            icone="sino",
         )
         self.toggle_avisar = self._linha_toggle(
             layout, "Avisar quando um cliente conectar",
@@ -325,6 +341,7 @@ class PaginaConfiguracoes(QWidget):
         card, layout = self._card(
             "Serviço e dados",
             "Monitoramento local e arquivos do aplicativo.",
+            icone="escudo",
         )
         self.status_servico = QLabel()
         self.status_servico.setObjectName("cfgItemTitulo")
@@ -349,14 +366,13 @@ class PaginaConfiguracoes(QWidget):
 
     def _card_sobre(self):
         card, layout = self._card(
-            "Sobre", "Versão instalada neste computador."
+            "Sobre", "Versão instalada neste computador.",
+            icone="info",
         )
         linha = QHBoxLayout()
-        marca = QLabel(
-            '<span style="color:#F28C28">MAX</span>CAST ASSIST'
-        )
-        marca.setObjectName("cfgMarca")
-        linha.addWidget(marca)
+        self.marca_sobre = QLabel()
+        self.marca_sobre.setObjectName("cfgMarca")
+        linha.addWidget(self.marca_sobre)
         linha.addStretch()
         prototipo = QLabel("Protótipo")
         prototipo.setObjectName("cfgMuted")
@@ -426,14 +442,14 @@ class PaginaConfiguracoes(QWidget):
             #cfgIdDispositivo {{ background: transparent; font-size: 16px;
                                  font-weight: 750; letter-spacing: 2px; }}
             #cfgBotao {{
-                background-color: {c['surface_alt']};
+                background-color: {c.get('input', c['surface_alt'])};
                 color: {c['text']};
                 border: 1px solid {c['border']};
                 border-radius: 7px; padding: 10px 16px; font-weight: 600;
             }}
             #cfgBotao:hover {{ border-color: {c['orange']}; }}
             #cfgTemaBotao {{
-                background-color: {c['surface_alt']};
+                background-color: {c.get('input', c['surface_alt'])};
                 color: {c['text']};
                 border: 1px solid {c['border']};
                 border-radius: 7px; padding: 11px 26px; font-weight: 650;
@@ -451,7 +467,8 @@ class PaginaConfiguracoes(QWidget):
                 border-color: {c['orange']};
             }}
             #cfgRetencao QAbstractItemView {{
-                background-color: {c['surface']}; color: {c['text']};
+                background-color: {c.get('input', c['surface'])};
+                color: {c['text']};
                 border: 1px solid {c['border']};
                 selection-background-color: {c['orange']};
                 selection-color: #FFFFFF; outline: none;
@@ -463,6 +480,13 @@ class PaginaConfiguracoes(QWidget):
         for toggle in (self.toggle_avisar, self.toggle_iniciar,
                        self.toggle_bandeja):
             toggle.atualizar_tema(cores)
+        for icone in getattr(self, "_icones_secao", []):
+            icone.atualizar_tema(cores)
+        if getattr(self, "marca_sobre", None) is not None:
+            self.marca_sobre.setText(
+                f'<span style="color:{c["orange"]}">MAX</span>'
+                f'<span style="color:{c["text"]}">CAST ASSIST</span>'
+            )
         self._atualizar_status_rustdesk()
         self.atualizar_status_servico()
 

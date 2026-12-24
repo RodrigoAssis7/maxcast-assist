@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.ui.icones_modulo import IconeModulo
 from app.ui.atividade import (
     IconeSistema,
     detectar_sistema,
@@ -209,7 +210,7 @@ class CartaoAtendimento(QFrame):
             fundo = cores.get("surface_alt", cores["surface"])
         else:
             borda = cores["border"]
-            fundo = cores.get("activity_card", cores["surface"])
+            fundo = cores["surface"]
         self.setStyleSheet(f"""
             #activeCard {{
                 background-color: {fundo};
@@ -224,7 +225,7 @@ class CartaoAtendimento(QFrame):
                 border-color: {cores['orange']};
             }}
             #activeIconBox {{
-                background-color: {cores.get('surface_alt', cores['surface'])};
+                background-color: {cores.get('input', cores['surface_alt'])};
                 border-radius: 10px;
             }}
             #activeDeviceName {{
@@ -310,11 +311,17 @@ class PaginaAtendimentos(QWidget):
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(14)
 
+        cabecalho = QHBoxLayout()
+        cabecalho.setSpacing(14)
+        self.icone_cabecalho = IconeModulo("lista", cores)
+        cabecalho.addWidget(self.icone_cabecalho)
         descricao = QLabel(
             "Acompanhamento das conexões remotas em andamento."
         )
         descricao.setObjectName("mutedText")
-        layout.addWidget(descricao)
+        descricao.setWordWrap(True)
+        cabecalho.addWidget(descricao, 1)
+        layout.addLayout(cabecalho)
 
         topo = QHBoxLayout()
         topo.setSpacing(10)
@@ -481,7 +488,7 @@ class PaginaAtendimentos(QWidget):
             """
         else:
             contador_estilo = f"""
-                background-color: {cores['surface']};
+                background-color: {cores.get('input', cores['surface'])};
                 color: {cores['muted']};
                 border: 1px solid {cores['border']};
             """
@@ -503,7 +510,7 @@ class PaginaAtendimentos(QWidget):
                 padding-top: 2px;
             }}
             #activeEmpty {{
-                background-color: {cores.get('activity_card', cores['surface'])};
+                background-color: {cores['surface']};
                 border: 1px solid {cores['border']};
                 border-radius: 14px;
             }}
@@ -521,6 +528,8 @@ class PaginaAtendimentos(QWidget):
         """)
         for cartao in self.cartoes:
             cartao.atualizar_tema(cores)
+        if getattr(self, "icone_cabecalho", None) is not None:
+            self.icone_cabecalho.atualizar_tema(cores)
         if getattr(self, "icone_vazio", None) is not None:
             try:
                 self.icone_vazio.atualizar_tema(cores)

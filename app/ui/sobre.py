@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.ui.icones_modulo import IconeModulo
 from app.versao import VERSAO
 
 URL_SITE = "https://maxcast.com.br/"
@@ -40,6 +41,7 @@ class PaginaSobre(QWidget):
     def __init__(self, cores):
         super().__init__()
         self._cores = cores
+        self._icones_cards = []
         self._montar()
         self.atualizar_tema(cores)
 
@@ -87,7 +89,7 @@ class PaginaSobre(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(rolagem, 1)
 
-    def _card(self, titulo=None, descricao=None):
+    def _card(self, titulo=None, descricao=None, icone=None):
         card = QFrame()
         card.setObjectName("sobreCard")
         layout = QVBoxLayout(card)
@@ -95,10 +97,18 @@ class PaginaSobre(QWidget):
         layout.setSpacing(8)
         if titulo is not None:
             cabecalho = QHBoxLayout()
-            barra = QFrame()
-            barra.setObjectName("sobreBarra")
-            barra.setFixedWidth(4)
-            cabecalho.addWidget(barra)
+            cabecalho.setSpacing(14)
+            if icone:
+                icone_widget = IconeModulo(icone, self._cores)
+                self._icones_cards.append(icone_widget)
+                cabecalho.addWidget(
+                    icone_widget, 0, Qt.AlignmentFlag.AlignVCenter
+                )
+            else:
+                barra = QFrame()
+                barra.setObjectName("sobreBarra")
+                barra.setFixedWidth(4)
+                cabecalho.addWidget(barra)
             textos = QVBoxLayout()
             textos.setSpacing(2)
             rotulo = QLabel(titulo)
@@ -146,7 +156,8 @@ class PaginaSobre(QWidget):
 
     def _card_maxcast(self):
         card, layout = self._card(
-            "Sobre a Maxcast", "A plataforma por trás deste aplicativo."
+            "Sobre a Maxcast", "A plataforma por trás deste aplicativo.",
+            icone="radio",
         )
         texto = QLabel(
             "A Maxcast é uma plataforma para criar sua web rádio: "
@@ -167,7 +178,8 @@ class PaginaSobre(QWidget):
 
     def _card_aplicativo(self):
         card, layout = self._card(
-            "Este aplicativo", "O que o Maxcast Assist faz pela equipe."
+            "Este aplicativo", "O que o Maxcast Assist faz pela equipe.",
+            icone="aplicativo",
         )
         itens = (
             (
@@ -217,7 +229,8 @@ class PaginaSobre(QWidget):
 
     def _card_ajuda(self):
         card, layout = self._card(
-            "Precisa de ajuda?", "Canais oficiais de suporte da Maxcast."
+            "Precisa de ajuda?", "Canais oficiais de suporte da Maxcast.",
+            icone="ajuda",
         )
 
         linha_botoes = QHBoxLayout()
@@ -358,7 +371,7 @@ class PaginaSobre(QWidget):
             #sobreDivisor {{ background-color: {c['border']};
                              border: none; }}
             #sobreBotao {{
-                background-color: {c['surface_alt']};
+                background-color: {c.get('input', c['surface_alt'])};
                 color: {c['text']};
                 border: 1px solid {c['border']};
                 border-radius: 7px; padding: 10px 16px; font-weight: 600;
@@ -381,3 +394,5 @@ class PaginaSobre(QWidget):
             #sobreLink {{ background: transparent; }}
             #sobreLink a {{ color: {c['blue']}; text-decoration: none; }}
         """)
+        for icone in getattr(self, "_icones_cards", []):
+            icone.atualizar_tema(cores)

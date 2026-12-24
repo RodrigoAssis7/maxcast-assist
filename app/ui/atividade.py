@@ -12,6 +12,7 @@ from datetime import datetime
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from app.ui.icones import pixmap_sistema
+from app.ui.icones_modulo import IconeModulo
 
 from PySide6.QtWidgets import (
     QFrame,
@@ -376,9 +377,8 @@ class SecaoAtividadeRecente(QWidget):
 
         cabecalho = QHBoxLayout()
         cabecalho.setSpacing(10)
-        icone_titulo = QLabel("◷")
-        icone_titulo.setObjectName("activitySectionIcon")
-        cabecalho.addWidget(icone_titulo)
+        self.icone_titulo = IconeModulo("relogio", cores)
+        cabecalho.addWidget(self.icone_titulo)
         titulo = QLabel("Atividade Recente")
         titulo.setObjectName("activitySectionTitle")
         cabecalho.addWidget(titulo)
@@ -444,7 +444,7 @@ class SecaoAtividadeRecente(QWidget):
                 font-weight: 750;
             }}
             #activityHistoryButton {{
-                background-color: {cores['surface']};
+                background-color: {cores.get('input', cores['surface'])};
                 color: {cores['text']};
                 border: 1px solid {cores['border']};
                 border-radius: 7px;
@@ -465,6 +465,8 @@ class SecaoAtividadeRecente(QWidget):
         """)
         for cartao in self.cartoes:
             cartao.atualizar_tema(cores)
+        if getattr(self, "icone_titulo", None) is not None:
+            self.icone_titulo.atualizar_tema(cores)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

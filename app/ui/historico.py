@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.ui.icones_modulo import IconeModulo
 from app.ui.atividade import (
     IconeSistema,
     detectar_sistema,
@@ -221,7 +222,7 @@ class CartaoHistorico(QFrame):
         )
         self.setStyleSheet(f"""
             #historyCard {{
-                background-color: {cores.get('activity_card', cores['surface'])};
+                background-color: {cores['surface']};
                 border: 1px solid {cores['border']};
                 border-radius: 12px;
             }}
@@ -263,11 +264,17 @@ class PaginaHistorico(QWidget):
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(14)
 
+        cabecalho = QHBoxLayout()
+        cabecalho.setSpacing(14)
+        self.icone_cabecalho = IconeModulo("relogio", cores)
+        cabecalho.addWidget(self.icone_cabecalho)
         descricao = QLabel(
             "Registro dos atendimentos finalizados ou interrompidos."
         )
         descricao.setObjectName("mutedText")
-        layout.addWidget(descricao)
+        descricao.setWordWrap(True)
+        cabecalho.addWidget(descricao, 1)
+        layout.addLayout(cabecalho)
 
         ferramentas = QHBoxLayout()
         ferramentas.setSpacing(10)
@@ -411,7 +418,7 @@ class PaginaHistorico(QWidget):
                 border: 1px solid {cores['blue']};
             }}
             #historyFilter {{
-                background-color: {cores['surface']};
+                background-color: {cores.get('input', cores['surface'])};
                 color: {cores['text']};
                 border: 1px solid {cores['border']};
                 border-radius: 17px;
@@ -436,7 +443,7 @@ class PaginaHistorico(QWidget):
                 padding-top: 6px;
             }}
             #historyEmpty {{
-                background-color: {cores.get('activity_card', cores['surface'])};
+                background-color: {cores['surface']};
                 color: {cores['muted']};
                 border: 1px solid {cores['border']};
                 border-radius: 12px;
@@ -445,3 +452,5 @@ class PaginaHistorico(QWidget):
         """)
         for cartao in self.cartoes:
             cartao.atualizar_tema(cores)
+        if getattr(self, "icone_cabecalho", None) is not None:
+            self.icone_cabecalho.atualizar_tema(cores)

@@ -958,18 +958,6 @@ class MainWindow(QMainWindow):
         local_buttons.addStretch()
         local_layout.addLayout(local_buttons)
 
-        nota_consulta = QFrame()
-        nota_consulta.setObjectName("notaDiscreta")
-        nota_layout = QHBoxLayout(nota_consulta)
-        nota_layout.setContentsMargins(14, 10, 14, 10)
-        nota_texto = QLabel(
-            "ⓘ  \u201cConsultar novamente\u201d só relê o ID atual. "
-            "Ele não troca nem embaralha o código."
-        )
-        nota_texto.setObjectName("mutedText")
-        nota_texto.setWordWrap(True)
-        nota_layout.addWidget(nota_texto)
-        local_layout.addWidget(nota_consulta)
         local_layout.addStretch()
         colunas.addWidget(local_panel, 1)
 
@@ -1625,12 +1613,6 @@ class MainWindow(QMainWindow):
 
             #primaryButtonSmall:hover {{
                 background-color: #D97720;
-            }}
-
-            #notaDiscreta {{
-                background-color: {c['input']};
-                border: 1px solid {c['border']};
-                border-radius: 8px;
             }}
 
             #campoRotulo {{

@@ -106,7 +106,13 @@ class TestConexaoEDashboard(unittest.TestCase):
         textos = " ".join(
             r.text() for r in self.window.findChildren(QLabel)
         )
-        self.assertIn("não troca nem embaralha", textos)
+        # A caixinha explicativa saiu da tela; a explicação fica
+        # só no tooltip discreto do botão.
+        self.assertNotIn("não troca nem embaralha", textos)
+        self.assertIn(
+            "sem trocar o código",
+            self.window.refresh_id_button.toolTip(),
+        )
         self.assertIn("Como conectar", textos)
         self.assertIn("Aguarde a autorização", textos)
         botoes = [b.text() for b in self.window.findChildren(QPushButton)]

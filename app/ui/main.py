@@ -3,6 +3,7 @@ import sys
 from app.client.ipc import ServidorIPC
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
+from app.ui.atividade import SecaoAtividadeRecente
 
 from pathlib import Path
 from datetime import datetime
@@ -41,6 +42,7 @@ THEMES = {
         "orange": "#F28C28",
         "green": "#22C55E",
         "input": "#101827",
+        "activity_card": "#141F33",
     },
     "light": {
         "window": "#F3F6FA",
@@ -54,6 +56,7 @@ THEMES = {
         "orange": "#E87920",
         "green": "#16A34A",
         "input": "#F8FAFC",
+        "activity_card": "#F8FAFC",
     },
 }
 
@@ -382,7 +385,7 @@ class MainWindow(QMainWindow):
     def build_dashboard(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setContentsMargins(0, 4, 4, 0)
         layout.setSpacing(18)
 
         welcome = QFrame()
@@ -451,28 +454,30 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(quick_card)
 
-        activity_title = QLabel("ATIVIDADE RECENTE")
-        activity_title.setObjectName("sectionEyebrow")
-        layout.addWidget(activity_title)
+        activity_panel = QFrame()
+        activity_panel.setObjectName("panel")
+        activity_layout = QVBoxLayout(activity_panel)
+        activity_layout.setContentsMargins(20, 18, 20, 20)
+        activity_layout.setSpacing(0)
 
-        self.dashboard_scroll = QScrollArea()
-        self.dashboard_scroll.setWidgetResizable(True)
-        self.dashboard_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.dashboard_scroll.setHorizontalScrollBarPolicy(
+        self.activity_section = SecaoAtividadeRecente(
+            THEMES[self.current_theme]
+        )
+        self.activity_section.historico_solicitado.connect(
+            lambda: self.show_page(3)
+        )
+        activity_layout.addWidget(self.activity_section)
+        layout.addWidget(activity_panel)
+        layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-
-        self.dashboard_activity = QWidget()
-        self.dashboard_activity_layout = QVBoxLayout(
-            self.dashboard_activity
-        )
-        self.dashboard_activity_layout.setContentsMargins(0, 0, 4, 0)
-        self.dashboard_activity_layout.setSpacing(10)
-
-        self.dashboard_scroll.setWidget(self.dashboard_activity)
-        layout.addWidget(self.dashboard_scroll, 1)
-
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def create_metric(self, title, value, description):
         card = QFrame()
@@ -599,92 +604,6 @@ class MainWindow(QMainWindow):
 
                 tabela.setItem(linha, coluna, item)
 
-    def criar_cartao_atividade(self, registro):
-        card = QFrame()
-        card.setObjectName("activityCard")
-        card.setMinimumHeight(88)
-
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(14)
-
-        plataforma = (
-            registro.get("peer_platform") or "Não informado"
-        ).strip()
-
-        sistema = plataforma.lower()
-        if "windows" in sistema:
-            sigla = "WIN"
-        elif "mac" in sistema or "darwin" in sistema:
-            sigla = "MAC"
-        elif "linux" in sistema:
-            sigla = "LIN"
-        else:
-            sigla = "PC"
-
-        os_label = QLabel(sigla)
-        os_label.setObjectName("activityOS")
-        os_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        os_label.setFixedSize(42, 42)
-        layout.addWidget(os_label)
-
-        detalhes = QVBoxLayout()
-        detalhes.setSpacing(4)
-
-        nome = QLabel(
-            registro.get("peer_name") or "Cliente sem nome"
-        )
-        nome.setObjectName("activityName")
-
-        identificador = QLabel(
-            f'ID RustDesk: {registro.get("peer_id") or "—"}'
-            f'  •  {plataforma}'
-        )
-        identificador.setObjectName("activityMeta")
-
-        detalhes.addWidget(nome)
-        detalhes.addWidget(identificador)
-        layout.addLayout(detalhes, 1)
-
-        informacoes = QVBoxLayout()
-        informacoes.setSpacing(4)
-
-        status = registro.get("status", "")
-        status_config = {
-            "em_andamento": ("Em andamento", "activityBadgeActive"),
-            "finalizado": ("Finalizado", "activityBadgeDone"),
-            "interrompido": ("Interrompido", "activityBadgeInterrupted"),
-        }
-        texto_status, estilo_status = status_config.get(
-            status, (status or "Desconhecido", "activityBadgeDone")
-        )
-
-        badge = QLabel(texto_status)
-        badge.setObjectName(estilo_status)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        inicio = QLabel(self.formatar_data(registro.get("inicio")))
-        inicio.setObjectName("activityMeta")
-        inicio.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        if status == "em_andamento":
-            duracao = self.duracao_atendimento(registro.get("inicio"))
-        else:
-            duracao = self.formatar_duracao(
-                registro.get("duracao_segundos")
-            )
-
-        tempo = QLabel(f"Duração: {duracao}")
-        tempo.setObjectName("activityMeta")
-        tempo.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        informacoes.addWidget(badge, alignment=Qt.AlignmentFlag.AlignRight)
-        informacoes.addWidget(inicio)
-        informacoes.addWidget(tempo)
-        layout.addLayout(informacoes)
-
-        return card
-
     def atualizar_dados_interface(self):
         ativos = self.banco_atendimentos.listar_em_andamento()
         historico = self.banco_atendimentos.listar_atendimentos()
@@ -765,25 +684,9 @@ class MainWindow(QMainWindow):
                     linha, coluna, QTableWidgetItem(str(valor))
                 )
 
-        recentes = historico[:5]
-
-        while self.dashboard_activity_layout.count():
-            item = self.dashboard_activity_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-
-        if recentes:
-            for registro in recentes:
-                self.dashboard_activity_layout.addWidget(
-                    self.criar_cartao_atividade(registro)
-                )
-        else:
-            vazio = QLabel("Nenhuma atividade registrada ainda.")
-            vazio.setObjectName("mutedText")
-            self.dashboard_activity_layout.addWidget(vazio)
-
-        self.dashboard_activity_layout.addStretch()
+        self.activity_section.atualizar(
+            historico, cores=THEMES[self.current_theme]
+        )
 
         self.atualizar_duracoes_ativas()
 
@@ -1077,61 +980,6 @@ class MainWindow(QMainWindow):
                 border-radius: 9px;
             }}
 
-            #activityCard {{
-                background-color: {c['surface']};
-                border: 1px solid {c['border']};
-                border-radius: 10px;
-            }}
-
-            #activityOS {{
-                background-color: {c['surface_alt']};
-                color: {c['orange']};
-                border: 1px solid {c['border']};
-                border-radius: 9px;
-                font-size: 11px;
-                font-weight: 800;
-            }}
-
-            #activityName {{
-                background: transparent;
-                color: {c['text']};
-                font-size: 14px;
-                font-weight: 700;
-            }}
-
-            #activityMeta {{
-                background: transparent;
-                color: {c['muted']};
-                font-size: 11px;
-            }}
-
-            #activityBadgeActive {{
-                background-color: #14532D;
-                color: #BBF7D0;
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-
-            #activityBadgeDone {{
-                background-color: {c['surface_alt']};
-                color: {c['green']};
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-
-            #activityBadgeInterrupted {{
-                background-color: #7F1D1D;
-                color: #FECACA;
-                border-radius: 10px;
-                padding: 4px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-
             #cardTitle {{
                 background: transparent;
                 font-size: 15px;
@@ -1187,6 +1035,28 @@ class MainWindow(QMainWindow):
                 background-color: {c['surface_alt']};
             }}
 
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 0;
+            }}
+
+            QScrollBar::handle:vertical {{
+                background-color: {c['border']};
+                border-radius: 4px;
+                min-height: 36px;
+            }}
+
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
+
             QTabWidget::pane {{
                 border: 1px solid {c['border']};
                 border-radius: 7px;
@@ -1210,6 +1080,9 @@ class MainWindow(QMainWindow):
         self.theme_button.setText(
             "☀  Tema claro" if self.current_theme == "dark" else "☾  Tema escuro"
         )
+
+        if hasattr(self, "activity_section"):
+            self.activity_section.atualizar_tema(c)
 
 
 def main():

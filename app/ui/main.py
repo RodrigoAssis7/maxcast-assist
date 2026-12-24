@@ -156,10 +156,9 @@ class MainWindow(QMainWindow):
             # informações; nada de aviso repetido na barra de abas.
             self.erro_ipc = str(erro)
         # A barra de abas mostra só a contagem de sessões; o estado
-        # do monitoramento aparece no Dashboard, no banner da
-        # Conexão e no diagnóstico do Sobre/Configurações.
+        # do monitoramento aparece no card Status do serviço do
+        # Dashboard e no diagnóstico do Sobre/Configurações.
         self.atualizar_status_sessoes()
-        self.atualizar_banner_monitoramento()
 
     def processar_evento_ipc(self, evento):
         if evento.event == "authorization_pending":
@@ -486,8 +485,9 @@ class MainWindow(QMainWindow):
 
         quick_layout = QHBoxLayout()
         quick_layout.setSpacing(16)
-        # Grupo centrado no card, como na prévia, mesmo maximizado.
-        quick_layout.addStretch()
+        # Arranjo da prévia: bloco à esquerda, campo ocupando o
+        # meio e Conectar pequeno à direita, centrado na vertical
+        # com o campo. Nada de centralizar o grupo inteiro.
         self.icone_nova_conexao = IconeModulo(
             "conexao", THEMES[self.current_theme]
         )
@@ -522,10 +522,7 @@ class MainWindow(QMainWindow):
         self.dashboard_codigo_input.setMaxLength(17)
         self.dashboard_codigo_input.setClearButtonEnabled(True)
         self.dashboard_codigo_input.setFixedHeight(42)
-        # Sem teto, maximizado o campo estica até a borda e empurra
-        # o Conectar para o canto, longe da prévia aprovada.
         self.dashboard_codigo_input.setMinimumWidth(240)
-        self.dashboard_codigo_input.setMaximumWidth(620)
         self.dashboard_codigo_input.returnPressed.connect(
             self.conectar_pelo_dashboard
         )
@@ -554,20 +551,19 @@ class MainWindow(QMainWindow):
             self.dashboard_conectar_button, 0,
             Qt.AlignmentFlag.AlignVCenter,
         )
-        quick_layout.addStretch()
         quick_coluna.addLayout(quick_layout)
 
         quick_rodape = QHBoxLayout()
         quick_rodape.setSpacing(12)
-        quick_rodape.addStretch()
         # Alinha o feedback com o campo: ícone + textos + respiros.
+        # O "Abrir tela de conexão" fica embaixo, à direita, onde
+        # estava na prévia.
         quick_rodape.addSpacing(256)
         self.dashboard_feedback = QLabel(
             "Enter também inicia. O cliente ainda precisa autorizar."
         )
         self.dashboard_feedback.setObjectName("mutedText")
         self.dashboard_feedback.setWordWrap(True)
-        self.dashboard_feedback.setMaximumWidth(620)
         quick_rodape.addWidget(self.dashboard_feedback, 1)
 
         self.dashboard_abrir_conexao_button = QPushButton(
@@ -587,7 +583,6 @@ class MainWindow(QMainWindow):
             self.dashboard_abrir_conexao_button, 0,
             Qt.AlignmentFlag.AlignVCenter,
         )
-        quick_rodape.addStretch()
         quick_coluna.addLayout(quick_rodape)
 
         layout.addWidget(quick_card)
@@ -766,7 +761,6 @@ class MainWindow(QMainWindow):
                 " font-weight: 700;"
             )
         self.atualizar_boas_vindas()
-        self.atualizar_banner_monitoramento()
         if hasattr(self, "configuracoes_page"):
             self.configuracoes_page.atualizar_status_servico()
         if hasattr(self, "sobre_page"):
@@ -779,118 +773,11 @@ class MainWindow(QMainWindow):
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.atualizar_cronometros()
 
-    def _banner_monitoramento(self):
-        banner = QFrame()
-        banner.setObjectName("monitoramentoBanner")
-        linha = QHBoxLayout(banner)
-        linha.setContentsMargins(18, 13, 18, 13)
-        linha.setSpacing(14)
-        self.icone_monitoramento = IconeModulo(
-            "pulso", THEMES[self.current_theme]
-        )
-        linha.addWidget(
-            self.icone_monitoramento, 0, Qt.AlignmentFlag.AlignVCenter
-        )
-        textos = QVBoxLayout()
-        textos.setSpacing(2)
-        self.monitoramento_titulo = QLabel(
-            "Monitoramento de sessões ativo"
-        )
-        self.monitoramento_titulo.setObjectName("cardTitle")
-        self.monitoramento_descricao = QLabel(
-            "O Maxcast registra início, fim e duração quando o "
-            "cliente conecta."
-        )
-        self.monitoramento_descricao.setObjectName("mutedText")
-        self.monitoramento_descricao.setWordWrap(True)
-        textos.addWidget(self.monitoramento_titulo)
-        textos.addWidget(self.monitoramento_descricao)
-        linha.addLayout(textos, 1)
-
-        alerta = QFrame()
-        alerta.setObjectName("monitoramentoAlerta")
-        alerta_layout = QVBoxLayout(alerta)
-        alerta_layout.setContentsMargins(14, 8, 14, 8)
-        alerta_layout.setSpacing(2)
-        self.monitoramento_alerta_titulo = QLabel(
-            "⚠  Se ficar indisponível"
-        )
-        self.monitoramento_alerta_titulo.setObjectName(
-            "monitoramentoAlertaTitulo"
-        )
-        self.monitoramento_alerta_texto = QLabel(
-            "Feche outra instância e reabra o app."
-        )
-        self.monitoramento_alerta_texto.setObjectName("mutedText")
-        alerta_layout.addWidget(self.monitoramento_alerta_titulo)
-        alerta_layout.addWidget(self.monitoramento_alerta_texto)
-        linha.addWidget(alerta)
-        self.monitoramento_banner = banner
-        return banner
-
-    def atualizar_banner_monitoramento(self):
-        """Banner da Conexão refletindo o estado real do IPC."""
-        if not hasattr(self, "monitoramento_banner"):
-            return
-        ativo = bool(
-            self.servidor_ipc is not None and self.servidor_ipc.ativo
-        )
-        c = THEMES[self.current_theme]
-        if ativo:
-            self.monitoramento_titulo.setText(
-                "Monitoramento de sessões ativo"
-            )
-            self.monitoramento_descricao.setText(
-                "O Maxcast registra início, fim e duração quando "
-                "o cliente conecta."
-            )
-            self.monitoramento_alerta_titulo.setText(
-                "⚠  Se ficar indisponível"
-            )
-            fundo = "rgba(34, 197, 94, 0.10)"
-            borda = c["green"]
-        else:
-            self.monitoramento_titulo.setText(
-                "Monitoramento de sessões indisponível"
-            )
-            # Linguagem simples aqui; o detalhe técnico fica no
-            # diagnóstico do Sobre (copiar informações de suporte).
-            self.monitoramento_descricao.setText(
-                "Os atendimentos podem não ser registrados. "
-                "Feche outra cópia do Maxcast Assist, se houver, "
-                "e reabra o aplicativo."
-            )
-            self.monitoramento_alerta_titulo.setText(
-                "⚠  O que fazer"
-            )
-            fundo = "rgba(242, 140, 40, 0.10)"
-            borda = c["orange"]
-        self.monitoramento_alerta_texto.setText(
-            "Feche outra instância e reabra o app."
-        )
-        self.monitoramento_banner.setStyleSheet(
-            "#monitoramentoBanner {"
-            f" background-color: {fundo};"
-            f" border: 1px solid {borda}; border-radius: 10px; }}"
-            "#monitoramentoAlerta {"
-            f" background-color: {c['surface']};"
-            f" border: 1px solid {c['orange']};"
-            " border-radius: 8px; }"
-            "#monitoramentoAlertaTitulo {"
-            " background: transparent;"
-            f" color: {c['orange']}; font-weight: 700; }}"
-        )
-        self.monitoramento_banner.setProperty(
-            "monitoramento_ativo", ativo
-        )
-
     def build_connections_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 4, 4, 0)
         layout.setSpacing(16)
-
-        layout.addWidget(self._banner_monitoramento())
 
         colunas = QHBoxLayout()
         colunas.setSpacing(16)
@@ -1106,7 +993,6 @@ class MainWindow(QMainWindow):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         scroll.setWidget(page)
-        self.atualizar_banner_monitoramento()
         return scroll
 
     def build_configuracoes_page(self):
@@ -1458,7 +1344,7 @@ class MainWindow(QMainWindow):
         for atributo in (
             "icone_boas_vindas", "icone_acesso_rapido",
             "icone_nova_conexao", "icone_este_dispositivo",
-            "icone_conectar", "icone_monitoramento",
+            "icone_conectar",
             "icone_como_conectar",
         ):
             icone = getattr(self, atributo, None)
@@ -1704,7 +1590,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "sobre_page"):
             self.sobre_page.atualizar_tema(c)
 
-        self.atualizar_banner_monitoramento()
 
 
 def main():

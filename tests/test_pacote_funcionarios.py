@@ -120,34 +120,16 @@ class TestConexaoEDashboard(unittest.TestCase):
         self.assertNotIn("Nova conexão remota", botoes)
         self.assertNotIn("Ir para conexões", botoes)
 
-    def test_banner_monitoramento_estados(self):
-        # Sem servidor IPC (patch no setUp): indisponível.
-        self.window.atualizar_banner_monitoramento()
-        self.assertIn(
-            "indisponível", self.window.monitoramento_titulo.text()
+    def test_conexao_sem_banner_de_monitoramento(self):
+        # O banner do topo da Conexão saiu de vez, nos dois
+        # estados; o estado segue no Dashboard e no diagnóstico.
+        textos = " ".join(
+            r.text() for r in self.window.findChildren(QLabel)
         )
-        self.assertFalse(
-            self.window.monitoramento_banner.property(
-                "monitoramento_ativo"
-            )
-        )
-        self.assertIn(
-            "Feche outra instância",
-            self.window.monitoramento_alerta_texto.text(),
-        )
-
-        class ServidorFake:
-            ativo = True
-
-        self.window.servidor_ipc = ServidorFake()
-        self.window.atualizar_banner_monitoramento()
-        self.assertIn("ativo", self.window.monitoramento_titulo.text())
-        self.assertTrue(
-            self.window.monitoramento_banner.property(
-                "monitoramento_ativo"
-            )
-        )
-        self.window.servidor_ipc = None
+        self.assertNotIn("Monitoramento de sessões", textos)
+        self.assertNotIn("Se ficar indisponível", textos)
+        self.assertNotIn("O que fazer", textos)
+        self.assertFalse(hasattr(self.window, "monitoramento_banner"))
 
     def test_colar_codigo_valido_e_invalido(self):
         QApplication.clipboard().setText("987 654 321")
@@ -237,17 +219,9 @@ class TestConexaoEDashboard(unittest.TestCase):
         # mostra só a contagem de sessões, sem texto técnico.
         self.window.erro_ipc = "socket de teste indisponível"
         self.window.atualizar_status_sessoes()
-        self.window.atualizar_banner_monitoramento()
         texto_barra = self.window.session_status.text()
         self.assertEqual(texto_barra, "Nenhuma sessão ativa")
         self.assertNotIn("socket", texto_barra.lower())
-        self.assertNotIn(
-            "socket", self.window.monitoramento_descricao.text().lower()
-        )
-        self.assertIn(
-            "reabra o aplicativo",
-            self.window.monitoramento_descricao.text(),
-        )
 
     def test_acesso_rapido_alinhado_maximizado(self):
         self.window.resize(1920, 1080)
@@ -257,8 +231,12 @@ class TestConexaoEDashboard(unittest.TestCase):
         campo = self.window.dashboard_codigo_input
         conectar = self.window.dashboard_conectar_button
         abrir = self.window.dashboard_abrir_conexao_button
-        # Campo com teto: não estica até a borda maximizado.
-        self.assertLessEqual(campo.width(), 620)
+        # Bloco à esquerda e campo ocupando o meio, sem
+        # centralizar o grupo inteiro.
+        self.assertLess(
+            self.window.icone_nova_conexao.geometry().left(), 40
+        )
+        self.assertGreater(campo.width(), 620)
         # Conectar logo depois do campo, centrado na vertical dele.
         self.assertLess(
             conectar.geometry().left() - campo.geometry().right(), 40
@@ -267,13 +245,13 @@ class TestConexaoEDashboard(unittest.TestCase):
         centro_botao = conectar.geometry().center().y()
         self.assertLessEqual(abs(centro_campo - centro_botao), 2)
         self.assertEqual(conectar.height(), campo.height())
-        # Abrir tela de conexão embaixo, alinhado à direita do grupo.
+        # Abrir tela de conexão embaixo, à direita, onde estava.
         self.assertGreater(
             abrir.geometry().top(), conectar.geometry().bottom() - 5
         )
         self.assertLess(
             abs(abrir.geometry().right() - conectar.geometry().right()),
-            90,
+            5,
         )
         # Janela menor também não quebra.
         self.window.resize(1050, 680)

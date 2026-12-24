@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.client.ipc import EventoIPC, interpretar_evento
 from app.client.janela_remota import (
@@ -144,6 +144,30 @@ class TestSessaoDentroApp(unittest.TestCase):
         self.assertEqual(
             self.window.barra_sessoes.selecionada_id, 111
         )
+
+    def test_pagina_sessao_sem_botoes_simulados(self):
+        self.conectar()
+        pagina = self.pagina()
+        self.window.show()
+        QApplication.processEvents()
+        botoes = pagina.findChildren(QPushButton)
+        self.assertEqual(
+            {botao.text() for botao in botoes},
+            {"Encerrar", "Tentar encaixar", "Trazer para frente"},
+        )
+        # Encaixada, só o Encerrar aparece; os do fallback ficam
+        # escondidos e nenhuma grade inventada ocupa a tela.
+        visiveis = [b.text() for b in botoes if b.isVisible()]
+        self.assertEqual(visiveis, ["Encerrar"])
+        textos = {
+            rotulo.text()
+            for rotulo in pagina.findChildren(QLabel)
+        }
+        for inventado in (
+            "Navegador", "Documentos", "Configurações", "Rádio",
+            "Arquivos", "Lixeira",
+        ):
+            self.assertNotIn(inventado, textos)
 
     def test_alternar_abas_e_home_sem_desconectar(self):
         self.conectar()

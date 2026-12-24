@@ -253,13 +253,35 @@ class TestConexaoEDashboard(unittest.TestCase):
         centro_botao = conectar.geometry().center().y()
         self.assertLessEqual(abs(centro_campo - centro_botao), 2)
         self.assertEqual(conectar.height(), campo.height())
-        # Abrir tela de conexão embaixo, à direita, onde estava.
-        self.assertGreater(
-            abrir.geometry().top(), conectar.geometry().bottom() - 5
+        # Abrir tela de conexão no canto inferior direito do
+        # card, encostado na margem direita — não embaixo do
+        # Conectar/conjunto.
+        def no_dashboard(widget):
+            canto = widget.mapTo(
+                self.window, widget.rect().topLeft()
+            )
+            return canto.x(), canto.y()
+
+        abrir_x, abrir_y = no_dashboard(abrir)
+        conectar_x, conectar_y = no_dashboard(conectar)
+        card_x, card_y = no_dashboard(card)
+        self.assertGreater(abrir_y, conectar_y + conectar.height())
+        self.assertLessEqual(
+            abs(
+                (abrir_x + abrir.width())
+                - (card_x + card.width() - 20)
+            ),
+            2,
         )
-        self.assertLess(
-            abs(abrir.geometry().right() - conectar.geometry().right()),
-            5,
+        self.assertGreater(
+            (abrir_x + abrir.width())
+            - (conectar_x + conectar.width()),
+            250,
+        )
+        self.assertLessEqual(
+            abs((abrir_y + abrir.height())
+                - (card_y + card.height() - 14)),
+            2,
         )
         # Janela menor também não quebra.
         self.window.resize(1050, 680)

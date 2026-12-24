@@ -836,12 +836,10 @@ class MainWindow(QMainWindow):
             quick_textos_widget, 0, Qt.AlignmentFlag.AlignVCenter
         )
 
-        # Conjunto campo + botões com largura contida, como na
-        # prévia aprovada: em janela maximizada ele não estica
-        # até a borda direita do card. O bloco da esquerda e o
-        # "Abrir tela de conexão" ficam nos lugares da prévia;
-        # a borda direita do botão de baixo alinha com a do
-        # conjunto campo + Conectar.
+        # Conjunto campo + Conectar com largura contida: em
+        # janela maximizada ele não estica até a borda direita
+        # do card. Só o "Abrir tela de conexão" vai para o canto
+        # inferior direito do card, fora deste conjunto.
         self.dashboard_codigo_conjunto = QWidget()
         self.dashboard_codigo_conjunto.setMaximumWidth(808)
         self.dashboard_codigo_conjunto.setSizePolicy(
@@ -902,18 +900,27 @@ class MainWindow(QMainWindow):
         )
         conjunto_coluna.addLayout(conjunto_linha)
 
-        quick_rodape = QHBoxLayout()
-        quick_rodape.setSpacing(12)
-        # Feedback embaixo do campo e "Abrir tela de conexão"
-        # embaixo, à direita, com a borda direita alinhada à do
-        # conjunto campo + Conectar, como na prévia.
+        # Feedback continua embaixo do campo.
         self.dashboard_feedback = QLabel(
             "Enter também inicia. O cliente ainda precisa autorizar."
         )
         self.dashboard_feedback.setObjectName("mutedText")
         self.dashboard_feedback.setWordWrap(True)
-        quick_rodape.addWidget(self.dashboard_feedback, 1)
+        conjunto_coluna.addWidget(self.dashboard_feedback)
+        quick_layout.addWidget(
+            self.dashboard_codigo_conjunto, 10,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        quick_layout.addStretch(1)
+        quick_coluna.addLayout(quick_layout)
 
+        # "Abrir tela de conexão" no canto inferior direito do
+        # card, encostado na margem direita mesmo maximizado —
+        # não embaixo do Conectar/conjunto.
+        quick_rodape = QHBoxLayout()
+        quick_rodape.setContentsMargins(0, 0, 0, 0)
+        quick_rodape.setSpacing(0)
+        quick_rodape.addStretch(1)
         self.dashboard_abrir_conexao_button = QPushButton(
             "Abrir tela de conexão"
         )
@@ -929,15 +936,10 @@ class MainWindow(QMainWindow):
         )
         quick_rodape.addWidget(
             self.dashboard_abrir_conexao_button, 0,
-            Qt.AlignmentFlag.AlignVCenter,
+            Qt.AlignmentFlag.AlignRight
+            | Qt.AlignmentFlag.AlignVCenter,
         )
-        conjunto_coluna.addLayout(quick_rodape)
-        quick_layout.addWidget(
-            self.dashboard_codigo_conjunto, 10,
-            Qt.AlignmentFlag.AlignVCenter,
-        )
-        quick_layout.addStretch(1)
-        quick_coluna.addLayout(quick_layout)
+        quick_coluna.addLayout(quick_rodape)
 
         layout.addWidget(quick_card)
 

@@ -98,6 +98,16 @@ class TestCartoesAtividade(unittest.TestCase):
         self.assertIn("Atendimento concluído", cartao.rodape_label.text())
         self.assertEqual(cartao.relativo_label.text(), "52 min atrás")
 
+    def test_pill_finalizado_verdinha_nos_dois_temas(self):
+        for tema in ("dark", "light"):
+            cartao = CartaoAtividade(
+                registro(), THEMES[tema], agora=AGORA
+            )
+            estilo = cartao.styleSheet()
+            self.assertIn(THEMES[tema]["green"], estilo)
+            self.assertIn("rgba(34, 197, 94, 0.13)", estilo)
+            self.assertNotIn("rgba(148, 163, 184", estilo)
+
     def test_card_linux_interrompido(self):
         cartao = self.cartao(
             status="interrompido", plataforma="Linux Mint",

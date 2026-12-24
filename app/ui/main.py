@@ -482,9 +482,6 @@ class MainWindow(QMainWindow):
         self.atendimentos_page = PaginaAtendimentos(
             THEMES[self.current_theme]
         )
-        self.atendimentos_page.nova_conexao_solicitada.connect(
-            lambda: self.show_page(1)
-        )
         self.atendimentos_page.sessao_selecionada.connect(
             self.selecionar_sessao
         )

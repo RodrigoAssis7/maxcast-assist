@@ -30,13 +30,13 @@ STATUS_INFO = {
         "pill": "Conectado",
         "rodape": "Conexão em andamento",
         "cor": "#22C55E",
-        "fundo": "rgba(34, 197, 94, 0.16)",
+        "fundo": "rgba(34, 197, 94, 0.20)",
     },
     "finalizado": {
         "pill": "Finalizado",
         "rodape": "Atendimento concluído",
         "cor": "#22C55E",
-        "fundo": "rgba(148, 163, 184, 0.18)",
+        "fundo": "rgba(34, 197, 94, 0.13)",
     },
     "interrompido": {
         "pill": "Interrompido",
@@ -46,11 +46,14 @@ STATUS_INFO = {
     },
 }
 
-# A pill de "Finalizado" é neutra (cinza), como no mockup aprovado,
-# embora o rodapé continue verde ("Atendimento concluído").
+# "Finalizado" verdinho, como pediu o Rodrigo, no mesmo espírito da
+# pill do Histórico. "Conectado" usa o mesmo verde, mas com fundo um
+# pouco mais forte para diferenciar o "ao vivo" do "concluído".
+# Em atualizar_tema, o verde da pill vem do tema (cores["green"]),
+# para manter contraste no tema claro.
 PILL_CORES = {
     "em_andamento": "#22C55E",
-    "finalizado": "#94A3B8",
+    "finalizado": "#22C55E",
     "interrompido": "#F28C28",
 }
 
@@ -313,7 +316,9 @@ class CartaoAtividade(QFrame):
     def atualizar_tema(self, cores):
         self.cores = cores
         info = STATUS_INFO.get(self.status, STATUS_INFO["finalizado"])
-        cor_pill = PILL_CORES.get(self.status, "#94A3B8")
+        cor_pill = PILL_CORES.get(self.status, "#22C55E")
+        if self.status in ("em_andamento", "finalizado"):
+            cor_pill = cores.get("green", cor_pill)
         self.setStyleSheet(f"""
             #activityCard {{
                 background-color: {cores.get('activity_card', cores['surface'])};

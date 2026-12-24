@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -296,7 +295,6 @@ class _IconeMonitorVazio(QWidget):
 class PaginaAtendimentos(QWidget):
     """Sessões em andamento: cards ao vivo e navegação entre elas."""
 
-    nova_conexao_solicitada = Signal()
     sessao_selecionada = Signal(object)  # connection_id
 
     def __init__(self, cores, parent=None):
@@ -306,7 +304,6 @@ class PaginaAtendimentos(QWidget):
         self.cartoes = []
         self.sessao_selecionada_id = None
         self.estado_vazio = None
-        self.botao_iniciar_conexao = None
         self._agora = None
 
         layout = QVBoxLayout(self)
@@ -325,15 +322,9 @@ class PaginaAtendimentos(QWidget):
         self.contador_label.setObjectName("activeCounter")
         topo.addWidget(self.contador_label)
         topo.addStretch()
-        self.botao_nova_conexao = QPushButton("+ Nova conexão")
-        self.botao_nova_conexao.setObjectName("primaryButton")
-        self.botao_nova_conexao.setCursor(
-            Qt.CursorShape.PointingHandCursor
-        )
-        self.botao_nova_conexao.clicked.connect(
-            self.nova_conexao_solicitada.emit
-        )
-        topo.addWidget(self.botao_nova_conexao)
+        # Sem botão "+ Nova conexão" aqui: ele já vive na barra de
+        # abas de sessões, visível em todas as telas. Repetir na
+        # página polui a tela (reclamação do Rodrigo).
         layout.addLayout(topo)
 
         self.scroll = QScrollArea()
@@ -398,7 +389,6 @@ class PaginaAtendimentos(QWidget):
                 self._limpar_layout(item.layout())
         self.cartoes = []
         self.estado_vazio = None
-        self.botao_iniciar_conexao = None
 
     def _limpar_layout(self, layout):
         while layout.count():
@@ -469,28 +459,12 @@ class PaginaAtendimentos(QWidget):
 
         frase = QLabel(
             "Quando uma conexão remota começar, ela aparece aqui\n"
-            "em tempo real, com o cronômetro da sessão."
+            "em tempo real, com o cronômetro da sessão.\n"
+            "Use a aba + Nova conexão no topo para começar."
         )
         frase.setObjectName("activeMuted")
         frase.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(frase)
-
-        layout.addSpacing(8)
-        self.botao_iniciar_conexao = QPushButton(
-            "Iniciar nova conexão"
-        )
-        self.botao_iniciar_conexao.setObjectName("primaryButton")
-        self.botao_iniciar_conexao.setCursor(
-            Qt.CursorShape.PointingHandCursor
-        )
-        self.botao_iniciar_conexao.clicked.connect(
-            self.nova_conexao_solicitada.emit
-        )
-        layout.addWidget(
-            self.botao_iniciar_conexao,
-            0,
-            Qt.AlignmentFlag.AlignHCenter,
-        )
 
         self.estado_vazio = card
         return card

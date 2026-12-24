@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from app.client.ipc import EventoIPC
 from app.data.atendimentos import BancoAtendimentos
@@ -105,23 +105,26 @@ class TestPaginaAtendimentos(unittest.TestCase):
         pagina = self.pagina([])
         self.assertEqual(pagina.cartoes, [])
         self.assertIsNotNone(pagina.estado_vazio)
-        self.assertIsNotNone(pagina.botao_iniciar_conexao)
+        # Sem botão duplicado: "+ Nova conexão" só na barra de abas.
+        self.assertFalse(hasattr(pagina, "botao_iniciar_conexao"))
+        textos = [
+            rotulo.text()
+            for rotulo in pagina.estado_vazio.findChildren(QLabel)
+        ]
+        self.assertTrue(
+            any("+ Nova conexão" in texto for texto in textos)
+        )
         self.assertEqual(
             pagina.contador_label.text(), "●  Nenhuma sessão ativa"
         )
 
-    def test_botoes_pedem_nova_conexao(self):
+    def test_sem_botao_nova_conexao_duplicado(self):
+        # A única entrada de nova conexão é a aba na barra de
+        # sessões; a página não repete o botão.
         pagina = self.pagina([registro()])
-        pedidos = []
-        pagina.nova_conexao_solicitada.connect(
-            lambda: pedidos.append(True)
-        )
-        pagina.botao_nova_conexao.click()
-        self.assertEqual(len(pedidos), 1)
-
+        self.assertFalse(hasattr(pagina, "botao_nova_conexao"))
         pagina.atualizar([], agora=AGORA)
-        pagina.botao_iniciar_conexao.click()
-        self.assertEqual(len(pedidos), 2)
+        self.assertFalse(hasattr(pagina, "botao_iniciar_conexao"))
 
     def test_sessao_encerrada_sai_da_lista(self):
         pagina = self.pagina([registro(), registro(222)])
@@ -203,9 +206,9 @@ class TestAtendimentosNaJanela(unittest.TestCase):
         self.assertEqual(pagina.cartoes, [])
         self.assertIsNotNone(pagina.estado_vazio)
 
-    def test_botao_nova_conexao_navega(self):
+    def test_aba_nova_conexao_navega(self):
         self.window.show_page(2)
-        self.window.atendimentos_page.botao_nova_conexao.click()
+        self.window.barra_sessoes.botao_nova_conexao.click()
         self.assertEqual(self.window.pages.currentIndex(), 1)
 
     def test_clique_no_card_ativa_aba_sem_desconectar(self):

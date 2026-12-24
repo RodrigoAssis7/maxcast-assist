@@ -65,7 +65,14 @@ class JanelaCliente(QMainWindow):
 
         layout.addLayout(self.build_header())
         layout.addStretch()
-        layout.addWidget(self.build_codigo_panel())
+
+        painel_codigo = self.build_codigo_panel()
+        painel_codigo.setMaximumWidth(680)
+        layout.addWidget(
+            painel_codigo,
+            alignment=Qt.AlignmentFlag.AlignHCenter,
+        )
+
         layout.addStretch()
 
         rodape = QLabel("MAXCAST ASSIST  •  SUPORTE REMOTO")
@@ -104,8 +111,8 @@ class JanelaCliente(QMainWindow):
         panel.setObjectName("panel")
 
         panel_layout = QVBoxLayout(panel)
-        panel_layout.setContentsMargins(28, 26, 28, 26)
-        panel_layout.setSpacing(12)
+        panel_layout.setContentsMargins(36, 32, 36, 32)
+        panel_layout.setSpacing(16)
 
         titulo = QLabel("ESTE DISPOSITIVO")
         titulo.setObjectName("sectionEyebrow")
@@ -253,7 +260,7 @@ class JanelaCliente(QMainWindow):
 
             #codigoCliente {{
                 background: transparent;
-                font-size: 42px;
+                font-size: 46px;
                 font-weight: 800;
                 letter-spacing: 2px;
             }}

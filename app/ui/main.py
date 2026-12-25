@@ -46,10 +46,12 @@ TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 # o RustDesk dentro da área de trabalho remota). A única janela
 # genérica grande que surge depois do clique, filha do processo
 # que o Maxcast lançou, É a sessão. Ela só espera um pouco pelo
-# IPC connected (que chega rápido) antes de encaixar; se uma
-# segunda janela grande surgir nesse meio-tempo, a ordem de
-# surgimento decide e a ambiguidade real não encaixa.
-ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=5)
+# IPC connected antes de encaixar; se uma segunda janela
+# grande surgir nesse meio-tempo, a ordem de surgimento decide
+# e a ambiguidade real não encaixa. O prazo é generoso porque
+# a autorização do cliente pode demorar (log real: connected
+# não chegou em 5s e encaixou ainda no "Conectando...").
+ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=30)
 
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
@@ -818,6 +820,16 @@ class MainWindow(QMainWindow):
             )
             self._notificar_conexao(evento)
             self._confirmar_sessao(existente)
+            if sessao.get("encaixada"):
+                # Connected chegou com a janela já encaixada:
+                # reforça geometria/redesenho para o conteúdo
+                # sair do "Conectando..." para a tela remota.
+                for atraso in (0, 300, 1000):
+                    QTimer.singleShot(
+                        atraso,
+                        lambda cid=existente:
+                            self._redimensionar_sessao(cid),
+                    )
 
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(
@@ -1075,6 +1087,7 @@ class MainWindow(QMainWindow):
         )
         pagina.encerrar_solicitado.connect(self.encerrar_sessao)
         pagina.ao_redimensionar_area = self._redimensionar_sessao
+        pagina.ao_clicar_area = self._focar_sessao_encaixada
         sessao["pagina"] = pagina
         self.pages.addWidget(pagina)
         return pagina
@@ -1106,6 +1119,40 @@ class MainWindow(QMainWindow):
             peer_name=sessao["nome"],
             excluir_ids=excluir,
             **extras,
+        )
+
+    def _preparar_area_encaixe(self, pagina):
+        """Garante o tamanho REAL da área antes do reparent.
+
+        Log real: encaixe feito numa área de 640x480 (padrão de
+        widget nunca mostrado), com a janela do Maxcast em
+        1380x850 — margem preta, janela menor e fantasma. Se a
+        página ainda não é a atual, dimensiona ela pelo tamanho
+        da pilha de páginas e ativa o layout antes de encaixar.
+        """
+        pagina.mostrar_encaixe(None)
+        if hasattr(self, "pages") and self.pages.width() > 0:
+            if self.pages.currentWidget() is not pagina:
+                pagina.resize(self.pages.size())
+        if pagina.layout() is not None:
+            pagina.layout().activate()
+        pagina.area_encaixe.updateGeometry()
+        area = pagina.area_encaixe
+        if (
+            hasattr(self, "pages")
+            and self.pages.width() > 700
+            and area.width() <= 640
+        ):
+            # Layout ainda não assentou: estima pela pilha
+            # (barra fina + rodapé ocupam ~80px verticais).
+            area.resize(
+                self.pages.width(),
+                max(self.pages.height() - 80, 240),
+            )
+        _log_encaixe(
+            f"área de encaixe preparada: {area.width()}x"
+            f"{area.height()} (página atual: "
+            f"{hasattr(self, 'pages') and self.pages.currentWidget() is pagina})"
         )
 
     def tentar_encaixar_sessao(self, connection_id,
@@ -1179,6 +1226,11 @@ class MainWindow(QMainWindow):
                 return False
             sessao["janela"] = janela
             pagina.janela = janela
+            # Mostra a área ANTES de encaixar: ela precisa estar
+            # visível e com o tamanho final do layout, senão a
+            # janela filha entra com tamanho velho/menor e sobra
+            # margem preta com fantasma (foto real do Rodrigo).
+            self._preparar_area_encaixe(pagina)
             container = self.gerenciador_janela.preparar_encaixe(
                 janela, pagina.area_encaixe
             )
@@ -1219,6 +1271,16 @@ class MainWindow(QMainWindow):
         self.gerenciador_janela.redimensionar(
             janela, pagina.area_encaixe
         )
+        # O layout e a janela filha (Flutter/GL) assentam em
+        # tempos diferentes: reforça geometria+redesenho alguns
+        # instantes depois, inclusive quando o conteúdo sai do
+        # "Conectando..." para a tela remota de verdade.
+        for atraso in (0, 150, 600, 1500):
+            QTimer.singleShot(
+                atraso,
+                lambda cid=connection_id:
+                    self._redimensionar_sessao(cid),
+            )
         if self.pages.currentWidget() is pagina:
             pagina.focar()
             self.gerenciador_janela.focar(janela)
@@ -1300,6 +1362,15 @@ class MainWindow(QMainWindow):
             pagina.definir_pode_encerrar(True)
         return False
 
+    def _focar_sessao_encaixada(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is not None
+            and sessao.get("encaixada")
+            and sessao.get("janela") is not None
+        ):
+            self.gerenciador_janela.focar(sessao["janela"])
+
     def _redimensionar_sessao(self, connection_id):
         sessao = self.sessoes_ativas.get(connection_id)
         if (
@@ -1307,6 +1378,14 @@ class MainWindow(QMainWindow):
             and sessao.get("encaixada")
             and sessao.get("janela") is not None
             and sessao.get("pagina") is not None
+            # Página fora da tela pode estar com tamanho padrão
+            # (640x480): não encolhe a janela filha; ao voltar
+            # para a aba, selecionar_sessao redimensiona.
+            and (
+                not hasattr(self, "pages")
+                or self.pages.currentWidget()
+                is sessao["pagina"]
+            )
         ):
             self.gerenciador_janela.redimensionar(
                 sessao["janela"], sessao["pagina"].area_encaixe
@@ -1912,6 +1991,15 @@ class MainWindow(QMainWindow):
         pagina.focar()
         if sessao.get("janela") is not None:
             self.gerenciador_janela.focar(sessao["janela"])
+        if sessao.get("encaixada"):
+            # Voltar para a aba: geometria e redesenho de novo,
+            # depois que o layout assentar.
+            for atraso in (0, 150):
+                QTimer.singleShot(
+                    atraso,
+                    lambda cid=connection_id:
+                        self._redimensionar_sessao(cid),
+                )
 
     def build_historico_page(self):
         self.historico_page = PaginaHistorico(

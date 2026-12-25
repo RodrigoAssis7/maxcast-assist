@@ -114,7 +114,33 @@ class LibX11Fake:
             self.pai = pai
 
     def XMoveResizeWindow(self, display, janela, x, y, w, h):
-        self.chamadas.append(("moveresize", w, h))
+        self.chamadas.append(("moveresize", x, y, w, h))
+        self.tamanho = (w, h)
+
+    def XDeleteProperty(self, display, janela, atomo):
+        self.chamadas.append("apagar_hints")
+        return 1
+
+    def XClearArea(self, display, janela, x, y, w, h, expose):
+        self.chamadas.append(("clear", w, h))
+
+    def XSync(self, display, descartar):
+        self.chamadas.append("sync")
+
+    def XRaiseWindow(self, display, janela):
+        self.chamadas.append("raise")
+
+    def XGetWindowAttributes(self, display, janela, atributos):
+        # XWindowAttributes: x,y,width,height nos primeiros ints.
+        import ctypes
+
+        valores = (ctypes.c_int * 4).from_address(
+            ctypes.addressof(atributos)
+        )
+        largura, altura = getattr(self, "tamanho", (0, 0))
+        valores[0], valores[1] = 0, 0
+        valores[2], valores[3] = largura, altura
+        return 1
 
     def XFlush(self, display):
         pass
@@ -162,3 +188,31 @@ class TestLogDiagnostico(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGeometriaEncaixe(unittest.TestCase):
+    def test_reparent_redimensiona_exato_e_sem_decoracoes(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        ok = gerenciador._reparent_x11(lib, 1, 555, 777, 1620, 590)
+        self.assertTrue(ok)
+        # Decorações/hints tratados antes do reparent.
+        self.assertLess(
+            lib.chamadas.index("hints"),
+            lib.chamadas.index(("reparent", 777)),
+        )
+        self.assertIn("apagar_hints", lib.chamadas)
+        # Janela filha exatamente no tamanho da área, em 0,0.
+        self.assertIn(("moveresize", 0, 0, 1620, 590),
+                      lib.chamadas)
+        # Redesenho forçado após encaixar.
+        self.assertIn(("clear", 1620, 590), lib.chamadas)
+        self.assertIn("raise", lib.chamadas)
+
+    def test_ajustar_geometria_confere_tamanho_real(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        real = gerenciador._ajustar_geometria_x11(
+            lib, 1, 555, 1200, 700
+        )
+        self.assertEqual(real, (1200, 700))

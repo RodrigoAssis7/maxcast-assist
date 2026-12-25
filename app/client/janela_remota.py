@@ -662,12 +662,11 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11":
                 lib, display = self._abrir_display()
                 try:
-                    lib.XMoveResizeWindow(
-                        display, int(janela.window_id), 0, 0,
+                    self._ajustar_geometria_x11(
+                        lib, display, int(janela.window_id),
                         max(int(area.width()), 1),
                         max(int(area.height()), 1),
                     )
-                    lib.XFlush(display)
                 finally:
                     lib.XCloseDisplay(display)
             elif self.ambiente() == "windows":
@@ -813,6 +812,12 @@ class GerenciadorJanelaRemota:
             void_p, ulong, ctypes.c_int, ctypes.c_long, void_p
         ]
         lib.XFlush.argtypes = [void_p]
+        lib.XDeleteProperty.argtypes = [void_p, ulong, ulong]
+        lib.XClearArea.argtypes = [
+            void_p, ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
+        ]
+        lib.XSync.argtypes = [void_p, ctypes.c_int]
         # Erros X (ex.: janela que sumiu) não podem derrubar o app.
         if self._erro_handler is None:
             tipo = ctypes.CFUNCTYPE(
@@ -1198,6 +1203,17 @@ class GerenciadorJanelaRemota:
             lib.XSetInputFocus(
                 display, int(janela.window_id), 2, 0
             )
+            try:
+                largura, altura = self._tamanho_x11(
+                    lib, display, int(janela.window_id)
+                )
+                if largura and altura:
+                    lib.XClearArea(
+                        display, int(janela.window_id), 0, 0,
+                        largura, altura, True,
+                    )
+            except Exception:
+                pass
             lib.XFlush(display)
         finally:
             lib.XCloseDisplay(display)
@@ -1217,6 +1233,78 @@ class GerenciadorJanelaRemota:
         if filhos:
             lib.XFree(filhos)
         return int(pai.value) if ok else None
+
+
+    def _sem_decoracoes_x11(self, lib, display, janela_id):
+        """Tira decorações e limites de tamanho da janela filha.
+
+        _MOTIF_WM_HINTS com decorations=0 esconde barra de título
+        e botões do gerenciador. Apagar WM_NORMAL_HINTS remove
+        min/max/aspecto que o RustDesk/Flutter possa ter fixado —
+        sem isso o XMoveResizeWindow é ignorado e a janela fica
+        menor que a área, com margens e fantasma (foto real).
+        """
+        import ctypes
+
+        try:
+            hints = (ctypes.c_ulong * 5)(2, 0, 0, 0, 0)
+            lib.XChangeProperty(
+                display, janela_id,
+                lib.XInternAtom(display, b"_MOTIF_WM_HINTS", False),
+                lib.XInternAtom(display, b"_MOTIF_WM_HINTS", False),
+                32, 0, hints, 5,
+            )
+        except Exception:
+            pass
+        try:
+            lib.XDeleteProperty(
+                display, janela_id,
+                lib.XInternAtom(
+                    display, b"WM_NORMAL_HINTS", False
+                ),
+            )
+        except Exception:
+            pass
+
+    def _ajustar_geometria_x11(self, lib, display, janela_id,
+                               largura, altura):
+        """Força a janela filha a ocupar exatamente a área.
+
+        Move/redimensiona para 0,0,largura,altura, mapeia, sobe,
+        limpa a área (expose) para matar fantasma/duplicação e
+        confere a geometria real; se divergir, tenta de novo.
+        Devolve (largura_real, altura_real).
+        """
+        largura = max(int(largura), 1)
+        altura = max(int(altura), 1)
+        self._sem_decoracoes_x11(lib, display, janela_id)
+        real = (0, 0)
+        for _tentativa in range(3):
+            lib.XMoveResizeWindow(
+                display, janela_id, 0, 0, largura, altura
+            )
+            lib.XMapWindow(display, janela_id)
+            lib.XRaiseWindow(display, janela_id)
+            try:
+                lib.XClearArea(
+                    display, janela_id, 0, 0, largura, altura, True
+                )
+            except Exception:
+                pass
+            try:
+                lib.XSync(display, False)
+            except Exception:
+                lib.XFlush(display)
+            real = self._tamanho_x11(lib, display, janela_id)
+            if real == (largura, altura):
+                break
+        if real != (largura, altura):
+            _log(
+                f"geometria X11 divergente: área "
+                f"{largura}x{altura}, janela {janela_id} "
+                f"ficou {real[0]}x{real[1]}"
+            )
+        return real
 
     def _reparent_x11(self, lib, display, janela_id, pai_id,
                       largura, altura):
@@ -1239,33 +1327,24 @@ class GerenciadorJanelaRemota:
             f"{pai_antes} -> área {pai_id}"
         )
         if pai_antes == pai_id:
-            lib.XMoveResizeWindow(
-                display, janela_id, 0, 0,
-                max(int(largura), 1), max(int(altura), 1),
+            self._ajustar_geometria_x11(
+                lib, display, janela_id, largura, altura
             )
-            lib.XMapWindow(display, janela_id)
-            lib.XFlush(display)
             return True
-        # Sem decorações dentro da aba.
-        try:
-            hints = (ctypes.c_ulong * 5)(2, 0, 0, 0, 0)
-            lib.XChangeProperty(
-                display, janela_id,
-                lib.XInternAtom(display, b"_MOTIF_WM_HINTS", False),
-                lib.XInternAtom(display, b"_MOTIF_WM_HINTS", False),
-                32, 0, hints, 5,
-            )
-        except Exception:
-            pass
+        # Sem decorações e sem limites de tamanho, antes de
+        # desmapear/reparentar.
+        self._sem_decoracoes_x11(lib, display, janela_id)
         lib.XUnmapWindow(display, janela_id)
         lib.XFlush(display)
         lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
-        lib.XMoveResizeWindow(
-            display, janela_id, 0, 0,
-            max(int(largura), 1), max(int(altura), 1),
+        real = self._ajustar_geometria_x11(
+            lib, display, janela_id, largura, altura
         )
-        lib.XMapWindow(display, janela_id)
-        lib.XFlush(display)
+        _log(
+            f"encaixe X11 geometria: área {int(largura)}x"
+            f"{int(altura)}, janela {janela_id} "
+            f"{real[0]}x{real[1]}"
+        )
         pai_depois = self._pai_x11(lib, display, janela_id)
         _log(
             f"reparent X11: janela {janela_id} pai depois "

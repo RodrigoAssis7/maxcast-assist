@@ -11,6 +11,7 @@ depende do encaixe.
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -37,17 +38,45 @@ def _agrupar_codigo(codigo):
 
 
 class AreaRemota(QWidget):
-    """Área que recebe a janela encaixada e acompanha o tamanho."""
+    """Área que recebe a janela encaixada e acompanha o tamanho.
+
+    Janela nativa própria (WA_NativeWindow) para ser a mãe X11 da
+    janela filha, pintura opaca preta recortada na própria área
+    para não deixar fantasma da janela reparentada fora dela.
+    """
 
     def __init__(self, ao_redimensionar=None, parent=None):
         super().__init__(parent)
         self.ao_redimensionar = ao_redimensionar
+        self.ao_clicar = None
         self.setObjectName("remoteArea")
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setAttribute(
+            Qt.WidgetAttribute.WA_OpaquePaintEvent, True
+        )
+        self.setAutoFillBackground(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def paintEvent(self, evento):
+        pintor = QPainter(self)
+        pintor.fillRect(self.rect(), QColor("#000000"))
+        pintor.end()
 
     def resizeEvent(self, evento):
         super().resizeEvent(evento)
         if self.ao_redimensionar is not None:
             self.ao_redimensionar()
+
+    def showEvent(self, evento):
+        super().showEvent(evento)
+        if self.ao_redimensionar is not None:
+            self.ao_redimensionar()
+
+    def mousePressEvent(self, evento):
+        super().mousePressEvent(evento)
+        self.setFocus()
+        if self.ao_clicar is not None:
+            self.ao_clicar()
 
 
 class PaginaSessaoRemota(QWidget):
@@ -113,6 +142,7 @@ class PaginaSessaoRemota(QWidget):
         self.area_encaixe = AreaRemota(
             ao_redimensionar=self._ao_redimensionar_area
         )
+        self.area_encaixe.ao_clicar = self._ao_clicar_area
         self._encaixe_layout = QVBoxLayout(self.area_encaixe)
         self._encaixe_layout.setContentsMargins(0, 0, 0, 0)
         self._encaixe_layout.setSpacing(0)
@@ -285,6 +315,11 @@ class PaginaSessaoRemota(QWidget):
             self.area_encaixe.setFocus()
         else:
             self.botao_tentar_encaixar.setFocus()
+
+    def _ao_clicar_area(self):
+        callback = getattr(self, "ao_clicar_area", None)
+        if callback is not None:
+            callback(self.connection_id)
 
     def _ao_redimensionar_area(self):
         callback = getattr(self, "ao_redimensionar_area", None)

@@ -836,12 +836,6 @@ class GerenciadorJanelaRemota:
             ctypes.c_int, ulong, ulong,
         ]
         lib.XAllowEvents.argtypes = [void_p, ctypes.c_int, ulong]
-        lib.XTranslateCoordinates.argtypes = [
-            void_p, ulong, ulong, ctypes.c_int, ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ulong),
-        ]
         # Erros X (ex.: janela que sumiu) não podem derrubar o app.
         if self._erro_handler is None:
             tipo = ctypes.CFUNCTYPE(
@@ -945,10 +939,7 @@ class GerenciadorJanelaRemota:
     def _propriedade_lista_x11(self, lib, display, janela, nome):
         import ctypes
 
-        try:
-            lib.XInternAtom.restype = ctypes.c_ulong
-        except AttributeError:
-            pass  # lib de teste (método Python, sem restype)
+        lib.XInternAtom.restype = ctypes.c_ulong
         atomo = lib.XInternAtom(display, nome.encode(), True)
         if not atomo:
             return []
@@ -1301,45 +1292,35 @@ class GerenciadorJanelaRemota:
             pass
 
     def _limpar_estado_oculto_x11(self, lib, display, janela_id):
-        """Estado de janela ativa: sem hidden, com focused.
-
-        Diagnóstico 25/12 (terceiro estado): reparent sem
-        desmapear após o connected conectava, mas a imagem
-        congelava e o mouse não acompanhava. Fora do
-        gerenciador, ninguém marca a filha como focada: o
-        _NET_WM_STATE dela fica sem _NET_WM_STATE_FOCUSED (e
-        pode manter _NET_WM_STATE_HIDDEN do reparent), e o
-        GTK/Flutter trata a janela como inativa/oculta —
-        frame clock parado, pintura congelada. Quem faz esse
-        papel num encaixe de verdade é o embedder, então aqui:
-        remove HIDDEN e garante FOCUSED, preservando os
-        demais estados.
-        """
+        """Remove hidden/withdrawn deixados pelo gerenciador."""
         import ctypes
 
         try:
-            oculto = int(lib.XInternAtom(
+            oculto = lib.XInternAtom(
                 display, b"_NET_WM_STATE_HIDDEN", False
-            ))
-            focado = int(lib.XInternAtom(
-                display, b"_NET_WM_STATE_FOCUSED", False
-            ))
+            )
             estados = [
-                int(estado)
+                estado
                 for estado in self._propriedade_lista_x11(
                     lib, display, janela_id, "_NET_WM_STATE"
                 )
-                if int(estado) not in (oculto, focado)
+                if int(estado) != int(oculto)
             ]
-            estados.append(focado)
             atomo_estado = lib.XInternAtom(
                 display, b"_NET_WM_STATE", False
             )
-            valores = (ctypes.c_ulong * len(estados))(*estados)
-            lib.XChangeProperty(
-                display, janela_id, atomo_estado, 4, 32, 0,
-                valores, len(estados),
-            )
+            if estados:
+                valores = (ctypes.c_ulong * len(estados))(
+                    *estados
+                )
+                lib.XChangeProperty(
+                    display, janela_id, atomo_estado, 4, 32, 0,
+                    valores, len(estados),
+                )
+            else:
+                lib.XDeleteProperty(
+                    display, janela_id, atomo_estado
+                )
         except Exception:
             pass
         try:
@@ -1352,122 +1333,6 @@ class GerenciadorJanelaRemota:
             )
         except Exception:
             pass
-
-    def _nome_atomo_x11(self, lib, display, atomo):
-        import ctypes
-
-        try:
-            ponteiro = lib.XGetAtomName(display, int(atomo))
-            if not ponteiro:
-                return str(int(atomo))
-            nome = ctypes.cast(
-                ponteiro, ctypes.c_char_p
-            ).value
-            lib.XFree(ponteiro)
-            return nome.decode("utf-8", "replace") if nome \
-                else str(int(atomo))
-        except Exception:
-            return str(atomo)
-
-    def _log_estado_janela_x11(self, lib, display, janela_id,
-                               rotulo):
-        """Estado completo da filha no log (diagnóstico real).
-
-        Geometria, map_state, pai, foco X e _NET_WM_STATE:
-        é o que separa "janela menor que a área" de "janela
-        exata mas inativa/congelada" sem adivinhar pela foto.
-        """
-        try:
-            atributos = self._atributos_x11(
-                lib, display, janela_id
-            ) or {}
-            estados = [
-                self._nome_atomo_x11(lib, display, estado)
-                for estado in self._propriedade_lista_x11(
-                    lib, display, janela_id, "_NET_WM_STATE"
-                )
-            ]
-            foco = None
-            try:
-                import ctypes
-
-                foco_atual = ctypes.c_ulong()
-                reversao = ctypes.c_int()
-                lib.XGetInputFocus(
-                    display, ctypes.byref(foco_atual),
-                    ctypes.byref(reversao),
-                )
-                foco = int(foco_atual.value)
-            except Exception:
-                pass
-            _log(
-                f"estado janela {janela_id} ({rotulo}): "
-                f"geometria {atributos.get('largura')}x"
-                f"{atributos.get('altura')}"
-                f"+{atributos.get('x')}+{atributos.get('y')} "
-                f"map_state={atributos.get('map_state')} "
-                f"override={atributos.get('override_redirect')} "
-                f"pai={self._pai_x11(lib, display, janela_id)} "
-                f"foco_x={foco} "
-                f"_NET_WM_STATE={estados}"
-            )
-        except Exception:
-            pass
-
-    def _enviar_configure_x11(self, lib, display, janela_id,
-                              largura, altura):
-        """ConfigureNotify sintético com o tamanho novo.
-
-        O XMoveResizeWindow já gera ConfigureNotify, mas numa
-        janela reparentada para fora do gerenciador o
-        GTK/Flutter pode descartar o evento (posição relativa
-        ao novo pai, sem moldura) e manter o viewport GL
-        antigo (912x713) dentro da janela redimensionada —
-        fantasma deslocado e conteúdo menor que a área. O
-        evento sintético, como um gerenciador mandaria, traz
-        coordenadas absolutas e o tamanho exato da área.
-        """
-        import ctypes
-
-        x_abs, y_abs = 0, 0
-        try:
-            raiz = int(lib.XDefaultRootWindow(display))
-            destino_x = ctypes.c_int()
-            destino_y = ctypes.c_int()
-            filho = ctypes.c_ulong()
-            if lib.XTranslateCoordinates(
-                display, int(janela_id), raiz, 0, 0,
-                ctypes.byref(destino_x),
-                ctypes.byref(destino_y),
-                ctypes.byref(filho),
-            ):
-                x_abs = int(destino_x.value)
-                y_abs = int(destino_y.value)
-        except Exception:
-            pass
-        evento = ctypes.create_string_buffer(192)
-        inteiros = ctypes.cast(
-            evento, ctypes.POINTER(ctypes.c_int)
-        )
-        longs = ctypes.cast(
-            evento, ctypes.POINTER(ctypes.c_ulong)
-        )
-        # XConfigureEvent: type, serial, send_event, display,
-        # event (32), window (40), x/y/width/height/
-        # border_width (48..67), above (72), override (80).
-        inteiros[0] = 22  # ConfigureNotify
-        longs[4] = int(janela_id)   # event
-        longs[5] = int(janela_id)   # window
-        inteiros[12] = x_abs        # x
-        inteiros[13] = y_abs        # y
-        inteiros[14] = int(largura)  # width
-        inteiros[15] = int(altura)   # height
-        inteiros[16] = 0            # border_width
-        longs[9] = 0                # above
-        inteiros[20] = 0            # override_redirect
-        lib.XSendEvent(
-            display, int(janela_id), False, 1 << 17, evento
-        )
 
     def _enviar_xembed_x11(self, lib, display, janela_id,
                            area_id=None):
@@ -1658,15 +1523,10 @@ class GerenciadorJanelaRemota:
                                largura, altura):
         """Força a janela filha a ocupar exatamente a área.
 
-        Move/redimensiona para 0,0,largura,altura, mapeia, sobe
-        e confere a geometria real; se divergir, tenta de novo.
+        Move/redimensiona para 0,0,largura,altura, mapeia, sobe,
+        limpa a área (expose) para matar fantasma/duplicação e
+        confere a geometria real; se divergir, tenta de novo.
         Devolve (largura_real, altura_real).
-
-        Sem XClearArea/expose forçado: na pintura GL do
-        Flutter isso gerava dano de tela cheia a cada ajuste
-        e contribuía para fantasma e imagem congelada
-        (relatos reais 25/12). Quem avisa o novo tamanho é o
-        ConfigureNotify sintético.
         """
         largura = max(int(largura), 1)
         altura = max(int(altura), 1)
@@ -1695,8 +1555,8 @@ class GerenciadorJanelaRemota:
             lib.XMapWindow(display, janela_id)
             lib.XRaiseWindow(display, janela_id)
             try:
-                self._enviar_configure_x11(
-                    lib, display, janela_id, largura, altura
+                lib.XClearArea(
+                    display, janela_id, 0, 0, largura, altura, True
                 )
             except Exception:
                 pass
@@ -1719,10 +1579,9 @@ class GerenciadorJanelaRemota:
                       largura, altura):
         """Reparenta a janela para dentro da área e verifica.
 
-        Tira as decorações via _MOTIF_WM_HINTS e reparenta
-        direto, sem desmapear (desmapear marcava a janela como
-        oculta/inativa para o GTK/Flutter), redimensiona para a
-        área e mapeia/levanta. Só devolve True se o
+        Desmapeia antes (o gerenciador de janelas solta a janela),
+        tira as decorações via _MOTIF_WM_HINTS, reparenta,
+        redimensiona para a área e remapeia. Só devolve True se o
         pai confirmado no X11 for a área; se o gerenciador
         recusar/devolver, restaura a janela na área de trabalho.
         """
@@ -1744,16 +1603,12 @@ class GerenciadorJanelaRemota:
                 lib, display, janela_id, area_id=pai_id
             )
             return True
-        # Sem decorações e sem limites de tamanho. Reparent
-        # DIRETO, sem desmapear antes: o XUnmapWindow fazia o
-        # gerenciador marcar a janela como withdrawn/hidden e
-        # o GTK/Flutter se considerar oculto/inativo — clique
-        # morto, imagem congelada e, encaixando cedo, conexão
-        # presa em "Conectando..." (relatos reais 25/12). A
-        # janela entra mapeada e ativa na área.
+        # Sem decorações e sem limites de tamanho, antes de
+        # desmapear/reparentar.
         self._sem_decoracoes_x11(lib, display, janela_id)
-        lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
+        lib.XUnmapWindow(display, janela_id)
         lib.XFlush(display)
+        lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
         real = self._ajustar_geometria_x11(
             lib, display, janela_id, largura, altura
         )
@@ -1772,9 +1627,6 @@ class GerenciadorJanelaRemota:
             # visível mas morta para clique e teclado.
             self._ativar_janela_x11(
                 lib, display, janela_id, area_id=pai_id
-            )
-            self._log_estado_janela_x11(
-                lib, display, janela_id, "logo após encaixar"
             )
             return True
         # Recusado: devolve a janela visível na área de trabalho,

@@ -45,6 +45,7 @@ class AbaSessao(QFrame):
         self.nome = str(nome or "").strip() or "Cliente sem nome"
         self.cores = cores
         self.selecionada = False
+        self.aguardando = False
         self.setObjectName("sessionTab")
         self.setFixedHeight(38)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -84,13 +85,28 @@ class AbaSessao(QFrame):
             return
         super().keyPressEvent(event)
 
+    def atualizar_dados(self, nome="", plataforma="",
+                        aguardando=False):
+        if str(nome or "").strip():
+            self.nome = str(nome).strip()
+            self.nome_label.setText(_truncar(self.nome))
+            self.setToolTip(
+                f"Navegar para a conexão com {self.nome}"
+            )
+        self.aguardando = bool(aguardando)
+        self.atualizar_tema(self.cores)
+
     def definir_selecionada(self, selecionada):
         self.selecionada = bool(selecionada)
         self.atualizar_tema(self.cores)
 
     def atualizar_tema(self, cores):
         self.cores = cores
-        verde = cores.get("green", "#22C55E")
+        verde = (
+            cores.get("orange", "#F28C28")
+            if getattr(self, "aguardando", False)
+            else cores.get("green", "#22C55E")
+        )
         if self.selecionada:
             fundo = cores.get("surface_alt", cores["surface"])
             borda = cores["orange"]
@@ -202,6 +218,13 @@ class BarraSessoes(QFrame):
         self.abas[connection_id] = aba
         # Antes do stretch final.
         self.abas_layout.insertWidget(self.abas_layout.count() - 1, aba)
+        return aba
+
+    def atualizar_aba(self, connection_id, nome="",
+                      plataforma="", aguardando=False):
+        aba = self.abas.get(connection_id)
+        if aba is not None:
+            aba.atualizar_dados(nome, plataforma, aguardando)
         return aba
 
     def remover_aba(self, connection_id):

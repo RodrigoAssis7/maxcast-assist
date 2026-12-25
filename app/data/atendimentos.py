@@ -111,6 +111,30 @@ class BancoAtendimentos:
 
             return cursor.lastrowid
 
+    def atualizar_atendimento(self, connection_id, peer_name="",
+                              peer_platform=""):
+        """Completa nome/plataforma quando o IPC chega depois da
+        detecção da janela, sem criar outro atendimento."""
+        campos = []
+        valores = []
+        if str(peer_name or "").strip():
+            campos.append("peer_name = ?")
+            valores.append(str(peer_name))
+        if str(peer_platform or "").strip():
+            campos.append("peer_platform = ?")
+            valores.append(str(peer_platform))
+        if not campos:
+            return False
+        valores.append(connection_id)
+        with self._conectar() as conexao:
+            cursor = conexao.execute(
+                "UPDATE atendimentos SET " + ", ".join(campos)
+                + " WHERE connection_id = ?"
+                " AND status = 'em_andamento'",
+                valores,
+            )
+            return cursor.rowcount > 0
+
     def finalizar_atendimento(self, connection_id):
         agora = self._agora().isoformat(timespec="seconds")
 

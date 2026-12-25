@@ -1,10 +1,15 @@
-"""Página Sobre do Maxcast Assist.
+"""Página Sobre do Maxcast Assist para a equipe técnica.
 
-Layout fiel à prévia aprovada: cabeçalho da marca, cards sobre a
-Maxcast e sobre o aplicativo, e os canais oficiais de suporte
-(informações do site maxcast.com.br). Os botões abrem os links de
-verdade no navegador; clicar num telefone copia o número.
+Layout fiel à prévia aprovada pelos funcionários: cabeçalho da
+marca com resumo da Maxcast, Este aplicativo, Diagnóstico rápido
+real, Boas práticas e Canais da Maxcast. Os botões abrem os links
+de verdade; clicar num telefone copia o número; o diagnóstico pode
+ser copiado para colar num chamado interno (sem código de cliente
+nem segredos).
 """
+
+import platform
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -38,11 +43,23 @@ TELEFONES_SUPORTE = (
 
 
 class PaginaSobre(QWidget):
-    def __init__(self, cores):
+    def __init__(self, cores, servico_ativo=None, pasta_dados=None,
+                 rustdesk_status=None, servico_detalhe=None):
         super().__init__()
         self._cores = cores
+        self._servico_ativo = servico_ativo or (lambda: False)
+        self._pasta_dados = (
+            Path(pasta_dados) if pasta_dados else None
+        )
+        # Callable devolvendo (ok, mensagem), como
+        # RustDesk.validar_executavel; sem ele, status desconhecido.
+        self._rustdesk_status = rustdesk_status
+        # Detalhe técnico do monitoramento (só para o texto
+        # copiado de suporte, nunca para as telas do dia a dia).
+        self._servico_detalhe = servico_detalhe
         self._icones_cards = []
         self._montar()
+        self.atualizar_diagnostico()
         self.atualizar_tema(cores)
 
     # -- construção -------------------------------------------------
@@ -65,13 +82,14 @@ class PaginaSobre(QWidget):
 
         esquerda = QVBoxLayout()
         esquerda.setSpacing(13)
-        esquerda.addWidget(self._card_maxcast())
         esquerda.addWidget(self._card_aplicativo())
+        esquerda.addWidget(self._card_boas_praticas())
         esquerda.addStretch()
 
         direita = QVBoxLayout()
         direita.setSpacing(13)
-        direita.addWidget(self._card_ajuda())
+        direita.addWidget(self._card_diagnostico())
+        direita.addWidget(self._card_canais())
         direita.addStretch()
 
         colunas.addLayout(esquerda, 1)
@@ -89,12 +107,13 @@ class PaginaSobre(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(rolagem, 1)
 
-    def _card(self, titulo=None, descricao=None, icone=None):
+    def _card(self, titulo=None, descricao=None, icone=None,
+              nome="sobreCard"):
         card = QFrame()
-        card.setObjectName("sobreCard")
+        card.setObjectName(nome)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(22, 15, 22, 15)
-        layout.setSpacing(8)
+        layout.setContentsMargins(22, 16, 22, 16)
+        layout.setSpacing(9)
         if titulo is not None:
             cabecalho = QHBoxLayout()
             cabecalho.setSpacing(14)
@@ -104,11 +123,6 @@ class PaginaSobre(QWidget):
                 cabecalho.addWidget(
                     icone_widget, 0, Qt.AlignmentFlag.AlignVCenter
                 )
-            else:
-                barra = QFrame()
-                barra.setObjectName("sobreBarra")
-                barra.setFixedWidth(4)
-                cabecalho.addWidget(barra)
             textos = QVBoxLayout()
             textos.setSpacing(2)
             rotulo = QLabel(titulo)
@@ -124,8 +138,8 @@ class PaginaSobre(QWidget):
         return card, layout
 
     def _card_marca(self):
-        card, layout = self._card()
-        layout.setSpacing(4)
+        card, layout = self._card(nome="sobreCardMarca")
+        layout.setSpacing(5)
 
         linha = QHBoxLayout()
         linha.setSpacing(10)
@@ -134,7 +148,7 @@ class PaginaSobre(QWidget):
         linha.addWidget(self.marca_label)
         linha.addStretch()
 
-        for texto in ("Protótipo", f"Versão {VERSAO} — protótipo interno"):
+        for texto in ("Protótipo", f"Versão {VERSAO}"):
             pill = QLabel(texto)
             pill.setObjectName("sobrePill")
             pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -142,94 +156,178 @@ class PaginaSobre(QWidget):
         layout.addLayout(linha)
 
         linha_baixo = QHBoxLayout()
+        linha_baixo.setSpacing(12)
         subtitulo = QLabel(
-            "Suporte remoto da Maxcast para a equipe técnica."
+            "A Maxcast é a plataforma de web rádio com transmissão "
+            "ao vivo, Auto DJ, site e aplicativo."
         )
         subtitulo.setObjectName("sobreSubtitulo")
-        linha_baixo.addWidget(subtitulo)
-        linha_baixo.addStretch()
-        site = QLabel("maxcast.com.br")
-        site.setObjectName("sobreMuted")
-        linha_baixo.addWidget(site)
+        subtitulo.setWordWrap(True)
+        linha_baixo.addWidget(subtitulo, 1)
+        uso = QLabel("Uso interno da equipe técnica")
+        uso.setObjectName("sobreMuted")
+        linha_baixo.addWidget(uso, 0, Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(linha_baixo)
         return card
 
-    def _card_maxcast(self):
-        card, layout = self._card(
-            "Sobre a Maxcast", "A plataforma por trás deste aplicativo.",
-            icone="radio",
-        )
-        texto = QLabel(
-            "A Maxcast é uma plataforma para criar sua web rádio: "
-            "transmissão ao vivo ou programada com Auto DJ, site "
-            "administrável, programetes, vinhetas e aplicativo — a "
-            "rádio fica online em poucos minutos, só com um "
-            "computador e internet."
-        )
-        texto.setWordWrap(True)
-        layout.addWidget(texto)
-        complemento = QLabel(
-            "O Maxcast Assist é a ferramenta interna que a equipe usa "
-            "para atender e configurar os computadores dos clientes."
-        )
-        complemento.setWordWrap(True)
-        layout.addWidget(complemento)
-        return card
+    def _item(self, layout, titulo, descricao, marcador="ponto"):
+        linha = QHBoxLayout()
+        linha.setSpacing(12)
+        if marcador == "check":
+            caixa = QLabel("✓")
+            caixa.setObjectName("sobreCheck")
+            caixa.setFixedSize(28, 28)
+            caixa.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            linha.addWidget(caixa, 0, Qt.AlignmentFlag.AlignTop)
+            textos = QVBoxLayout()
+            textos.setSpacing(2)
+            item_titulo = QLabel(titulo)
+            item_titulo.setObjectName("sobreItemTitulo")
+            textos.addWidget(item_titulo)
+            item_texto = QLabel(descricao)
+            item_texto.setObjectName("sobreMuted")
+            item_texto.setWordWrap(True)
+            textos.addWidget(item_texto)
+            linha.addLayout(textos, 1)
+            layout.addLayout(linha)
+            return
+        textos = QVBoxLayout()
+        textos.setSpacing(2)
+        item_titulo = QLabel()
+        item_titulo.setObjectName("sobreItemTitulo")
+        item_titulo.setProperty("titulo_item", titulo)
+        textos.addWidget(item_titulo)
+        item_texto = QLabel(descricao)
+        item_texto.setObjectName("sobreMuted")
+        item_texto.setWordWrap(True)
+        item_texto.setContentsMargins(16, 0, 0, 2)
+        textos.addWidget(item_texto)
+        linha.addLayout(textos, 1)
+        layout.addLayout(linha)
 
     def _card_aplicativo(self):
         card, layout = self._card(
             "Este aplicativo", "O que o Maxcast Assist faz pela equipe.",
-            icone="aplicativo",
+            icone="radio",
         )
-        itens = (
+        for titulo, descricao in (
             (
                 "Conectar pelo código do cliente",
-                "O cliente informa o código da tela dele e o técnico "
-                "entra com controle de mouse e teclado.",
+                "Controle de mouse e teclado após a autorização "
+                "do cliente.",
             ),
             (
                 "Várias sessões ao mesmo tempo",
-                "Abas no topo para alternar entre conexões sem "
-                "desconectar nenhuma.",
+                "Abas no topo para alternar sem desconectar as "
+                "outras conexões.",
             ),
             (
                 "Atendimentos registrados",
-                "Histórico com aparelho, sistema, horários e duração "
-                "de cada suporte.",
+                "Histórico com aparelho, sistema, horários e duração.",
             ),
-        )
-        for titulo, descricao in itens:
-            item_titulo = QLabel()
-            item_titulo.setObjectName("sobreItemTitulo")
-            item_titulo.setText(titulo)
-            # Pontinho verde desenhado via rich text no tema.
-            item_titulo.setProperty("titulo_item", titulo)
-            layout.addWidget(item_titulo)
-            item_texto = QLabel(descricao)
-            item_texto.setObjectName("sobreMuted")
-            item_texto.setWordWrap(True)
-            item_texto.setContentsMargins(16, 0, 0, 2)
-            layout.addWidget(item_texto)
-        self._itens_aplicativo = layout
-
-        linha = QHBoxLayout()
-        self.botao_site = QPushButton("Visitar maxcast.com.br")
-        self.botao_site.setObjectName("sobreBotao")
-        self.botao_site.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.botao_site.clicked.connect(
-            lambda: self._abrir_url(URL_SITE)
-        )
-        linha.addWidget(self.botao_site)
-        linha.addStretch()
-        nota = QLabel("Uso interno da equipe Maxcast")
-        nota.setObjectName("sobreMuted")
-        linha.addWidget(nota)
-        layout.addLayout(linha)
+        ):
+            self._item(layout, titulo, descricao)
         return card
 
-    def _card_ajuda(self):
+    def _card_boas_praticas(self):
         card, layout = self._card(
-            "Precisa de ajuda?", "Canais oficiais de suporte da Maxcast.",
+            "Boas práticas", "Cuidados rápidos em todo atendimento.",
+            icone="escudo",
+        )
+        for titulo, descricao in (
+            (
+                "Confirme a identidade do cliente",
+                "Confira nome, rádio e o motivo do suporte antes "
+                "de conectar.",
+            ),
+            (
+                "Peça autorização antes de entrar",
+                "Explique o que será feito e aguarde o cliente aceitar.",
+            ),
+            (
+                "Não registre senhas",
+                "Nunca anote senhas do cliente no histórico ou "
+                "em chamados.",
+            ),
+            (
+                "Encerre ao terminar",
+                "Feche a sessão e confirme com o cliente que está "
+                "tudo certo.",
+            ),
+        ):
+            self._item(layout, titulo, descricao, marcador="check")
+        return card
+
+    def _linha_diagnostico(self, layout, rotulo):
+        linha = QHBoxLayout()
+        linha.setSpacing(12)
+        nome = QLabel(rotulo)
+        nome.setObjectName("sobreMuted")
+        linha.addWidget(nome)
+        linha.addStretch()
+        valor = QLabel("—")
+        valor.setObjectName("sobreDiagnosticoValor")
+        valor.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        valor.setWordWrap(True)
+        linha.addWidget(valor, 1)
+        layout.addLayout(linha)
+        divisor = QFrame()
+        divisor.setObjectName("sobreDivisor")
+        divisor.setFixedHeight(1)
+        layout.addWidget(divisor)
+        return valor
+
+    def _card_diagnostico(self):
+        card, layout = self._card(
+            "Diagnóstico rápido",
+            "Informações úteis para abrir um chamado interno.",
+            icone="pulso",
+        )
+        self.diagnostico_servico = self._linha_diagnostico(
+            layout, "Serviço de sessões"
+        )
+        self.diagnostico_rustdesk = self._linha_diagnostico(
+            layout, "RustDesk"
+        )
+        self.diagnostico_pasta = self._linha_diagnostico(
+            layout, "Pasta de dados"
+        )
+        self.diagnostico_versao = self._linha_diagnostico(
+            layout, "Versão do aplicativo"
+        )
+
+        self.botao_copiar_diagnostico = QPushButton(
+            "Copiar informações de suporte"
+        )
+        self.botao_copiar_diagnostico.setObjectName(
+            "sobreBotaoPrimario"
+        )
+        self.botao_copiar_diagnostico.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.botao_copiar_diagnostico.clicked.connect(
+            self.copiar_informacoes_suporte
+        )
+        layout.addWidget(self.botao_copiar_diagnostico)
+
+        self.feedback_diagnostico = QLabel(
+            "Copia versão, status e pasta de dados para colar "
+            "no chamado."
+        )
+        self.feedback_diagnostico.setObjectName("sobreMuted")
+        self.feedback_diagnostico.setAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
+        self.feedback_diagnostico.setWordWrap(True)
+        layout.addWidget(self.feedback_diagnostico)
+        return card
+
+    def _card_canais(self):
+        card, layout = self._card(
+            "Canais da Maxcast",
+            "Atendimento oficial, de segunda a sexta, das 8h às 18h.",
             icone="ajuda",
         )
 
@@ -255,22 +353,6 @@ class PaginaSobre(QWidget):
         linha_botoes.addStretch()
         layout.addLayout(linha_botoes)
 
-        horario = QLabel(
-            "Suporte por telefone, chamados (ticket) ou chat, de "
-            "segunda a sexta, das 8h às 18h."
-        )
-        horario.setWordWrap(True)
-        layout.addWidget(horario)
-
-        divisor = QFrame()
-        divisor.setObjectName("sobreDivisor")
-        divisor.setFixedHeight(1)
-        layout.addWidget(divisor)
-
-        rotulo_telefones = QLabel("Telefones de suporte")
-        rotulo_telefones.setObjectName("sobreMuted")
-        layout.addWidget(rotulo_telefones)
-
         grade = QGridLayout()
         grade.setSpacing(10)
         self.botoes_telefone = []
@@ -286,34 +368,116 @@ class PaginaSobre(QWidget):
             self.botoes_telefone.append(botao)
         layout.addLayout(grade)
 
+        linha_site = QHBoxLayout()
+        linha_site.setSpacing(6)
+        rotulo_site = QLabel("Site:")
+        rotulo_site.setObjectName("sobreMuted")
+        linha_site.addWidget(rotulo_site)
+        self.botao_site = QPushButton("maxcast.com.br")
+        self.botao_site.setObjectName("sobreLinkBotao")
+        self.botao_site.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.botao_site.clicked.connect(
+            lambda: self._abrir_url(URL_SITE)
+        )
+        linha_site.addWidget(self.botao_site)
+        linha_site.addStretch()
         self.feedback_telefone = QLabel(
-            "Clique em um telefone para copiá-lo."
+            "Clique em um telefone para copiar."
         )
         self.feedback_telefone.setObjectName("sobreMuted")
-        layout.addWidget(self.feedback_telefone)
-
-        linha_links = QHBoxLayout()
-        coluna_link = QVBoxLayout()
-        coluna_link.setSpacing(2)
-        rotulo_online = QLabel("Atendimento online")
-        rotulo_online.setObjectName("sobreMuted")
-        coluna_link.addWidget(rotulo_online)
-        self.link_atendimento = QLabel("maxcast.com.br/atendimento")
-        self.link_atendimento.setObjectName("sobreLink")
-        self.link_atendimento.setCursor(
-            Qt.CursorShape.PointingHandCursor
-        )
-        self.link_atendimento.linkActivated.connect(self._abrir_url)
-        coluna_link.addWidget(self.link_atendimento)
-        linha_links.addLayout(coluna_link)
-        linha_links.addStretch()
-        site = QLabel("Site: maxcast.com.br")
-        site.setObjectName("sobreMuted")
-        linha_links.addWidget(
-            site, 0, Qt.AlignmentFlag.AlignBottom
-        )
-        layout.addLayout(linha_links)
+        linha_site.addWidget(self.feedback_telefone)
+        layout.addLayout(linha_site)
         return card
+
+    # -- diagnóstico --------------------------------------------------
+    def _status_rustdesk(self):
+        if self._rustdesk_status is None:
+            return False, "Não verificado"
+        try:
+            ok, mensagem = self._rustdesk_status()
+        except (OSError, RuntimeError, TypeError, ValueError) as erro:
+            return False, str(erro)
+        return bool(ok), str(mensagem or "")
+
+    def atualizar_diagnostico(self):
+        """Relê serviço, RustDesk e pasta; chamado ao exibir a tela."""
+        try:
+            servico_ativo = bool(self._servico_ativo())
+        except (OSError, RuntimeError, TypeError, ValueError):
+            servico_ativo = False
+        rustdesk_ok, rustdesk_msg = self._status_rustdesk()
+        self._diag_servico_ativo = servico_ativo
+        self._diag_rustdesk_ok = rustdesk_ok
+        self._diag_rustdesk_msg = rustdesk_msg
+
+        verde = self._cores["green"]
+        laranja = self._cores["orange"]
+        self.diagnostico_servico.setText(
+            f'<span style="color:{verde}">●</span> Ativo'
+            if servico_ativo else
+            f'<span style="color:{laranja}">●</span> Indisponível'
+        )
+        self.diagnostico_rustdesk.setText(
+            f'<span style="color:{verde}">●</span> '
+            "Encontrado e pronto"
+            if rustdesk_ok else
+            f'<span style="color:{laranja}">●</span> '
+            "Não encontrado ou sem permissão"
+        )
+        self.diagnostico_rustdesk.setToolTip(rustdesk_msg)
+        pasta = (
+            str(self._pasta_dados) if self._pasta_dados else "—"
+        )
+        self.diagnostico_pasta.setText(pasta)
+        self.diagnostico_pasta.setToolTip(pasta)
+        self.diagnostico_versao.setText(
+            f"{VERSAO} — protótipo interno"
+        )
+
+    def texto_informacoes_suporte(self):
+        self.atualizar_diagnostico()
+        sistema = " ".join(
+            parte for parte in (
+                platform.system(), platform.release()
+            ) if parte
+        ) or "não identificado"
+        linhas = [
+            "Maxcast Assist — informações de suporte",
+            f"Versão: {VERSAO} (protótipo interno)",
+            "Serviço de sessões: "
+            + ("ativo" if self._diag_servico_ativo else "indisponível"),
+            "RustDesk: "
+            + (
+                "encontrado e pronto"
+                if self._diag_rustdesk_ok
+                else "não encontrado ou sem permissão"
+            ),
+        ]
+        if not self._diag_servico_ativo and self._servico_detalhe:
+            try:
+                detalhe = str(self._servico_detalhe() or "").strip()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                detalhe = ""
+            if detalhe:
+                linhas.append(
+                    f"Detalhe do serviço de sessões: {detalhe}"
+                )
+        if self._diag_rustdesk_msg:
+            linhas.append(f"Detalhe do RustDesk: {self._diag_rustdesk_msg}")
+        linhas.append(
+            "Pasta de dados: "
+            + (str(self._pasta_dados) if self._pasta_dados else "—")
+        )
+        linhas.append(f"Sistema operacional: {sistema}")
+        return "\n".join(linhas)
+
+    def copiar_informacoes_suporte(self):
+        QApplication.clipboard().setText(
+            self.texto_informacoes_suporte()
+        )
+        self.feedback_diagnostico.setText(
+            "Informações copiadas. Cole no chamado interno."
+        )
 
     # -- ações --------------------------------------------------------
     def _abrir_url(self, url):
@@ -333,36 +497,42 @@ class PaginaSobre(QWidget):
             f'<span style="color:{c["muted"]}; font-size:16px;'
             f' letter-spacing:5px;">  ASSIST</span>'
         )
-        self.link_atendimento.setText(
-            f'<a href="{URL_ATENDIMENTO}" '
-            f'style="color:{c["blue"]}; text-decoration:none;">'
-            "maxcast.com.br/atendimento</a>"
-        )
         for rotulo in self.findChildren(QLabel, "sobreItemTitulo"):
-            titulo = rotulo.property("titulo_item") or rotulo.text()
-            rotulo.setText(
-                f'<span style="color:{c["green"]}">●</span>&nbsp;&nbsp;'
-                f"{titulo}"
-            )
+            titulo = rotulo.property("titulo_item")
+            if titulo:
+                rotulo.setText(
+                    f'<span style="color:{c["green"]}">●</span>'
+                    f"&nbsp;&nbsp;{titulo}"
+                )
         self.setStyleSheet(f"""
             QLabel {{ background: transparent; }}
-            #sobreCard {{
+            #sobreCard, #sobreCardMarca {{
                 background-color: {c['surface']};
                 border: 1px solid {c['border']};
                 border-radius: 10px;
             }}
-            #sobreBarra {{ background-color: {c['orange']};
-                           border-radius: 2px; }}
+            #sobreCardMarca {{
+                border-left: 4px solid {c['orange']};
+            }}
             #sobreTitulo {{ background: transparent; font-size: 16px;
                             font-weight: 700; }}
             #sobreMarca {{ background: transparent; font-size: 30px;
                            font-weight: 800; letter-spacing: 1px; }}
             #sobreSubtitulo {{ background: transparent;
-                               color: {c['muted']}; font-size: 14px; }}
+                               color: {c['muted']}; font-size: 13px; }}
             #sobreMuted {{ background: transparent;
                            color: {c['muted']}; }}
             #sobreItemTitulo {{ background: transparent;
                                 font-weight: 650; }}
+            #sobreCheck {{
+                background-color: {c['input']};
+                color: {c['green']};
+                border: 1px solid {c['border']};
+                border-radius: 7px; font-weight: 800;
+            }}
+            #sobreDiagnosticoValor {{
+                background: transparent; font-weight: 650;
+            }}
             #sobrePill {{
                 background: transparent; color: {c['orange']};
                 border: 1px solid {c['orange']}; border-radius: 11px;
@@ -391,8 +561,13 @@ class PaginaSobre(QWidget):
                 font-weight: 600; letter-spacing: 1px;
             }}
             #sobreTelefone:hover {{ border-color: {c['orange']}; }}
-            #sobreLink {{ background: transparent; }}
-            #sobreLink a {{ color: {c['blue']}; text-decoration: none; }}
+            #sobreLinkBotao {{
+                background: transparent; color: {c['blue']};
+                border: none; padding: 2px; font-weight: 650;
+            }}
+            #sobreLinkBotao:hover {{ color: {c['orange']}; }}
         """)
         for icone in getattr(self, "_icones_cards", []):
             icone.atualizar_tema(cores)
+        if hasattr(self, "diagnostico_servico"):
+            self.atualizar_diagnostico()

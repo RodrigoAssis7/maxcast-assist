@@ -90,7 +90,7 @@ class TestPacoteVisual(unittest.TestCase):
         ):
             self.assertIn(esperado, tipos_cfg)
         tipos_sobre = tipos_icones(self.window.sobre_page)
-        for esperado in ("radio", "aplicativo", "ajuda"):
+        for esperado in ("radio", "pulso", "escudo", "ajuda"):
             self.assertIn(esperado, tipos_sobre)
 
     def test_temas_carregam_e_logo_legivel_no_claro(self):

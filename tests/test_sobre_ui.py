@@ -39,14 +39,17 @@ class TestPaginaSobre(unittest.TestCase):
         self.pagina.atualizar_tema(THEMES["light"])
         self.pagina.atualizar_tema(THEMES["dark"])
         textos = " ".join(self._textos())
-        self.assertIn("Sobre a Maxcast", textos)
-        self.assertIn("Precisa de ajuda?", textos)
+        self.assertIn("plataforma de web rádio", textos)
+        self.assertIn("Canais da Maxcast", textos)
+        self.assertIn("Diagnóstico rápido", textos)
+        self.assertIn("Boas práticas", textos)
         self.assertIn("Este aplicativo", textos)
         self.assertIn("Uso interno da equipe técnica", textos)
 
     def test_versao_vem_da_constante_unica(self):
         textos = self._textos()
-        self.assertIn(f"Versão {VERSAO} — protótipo interno", textos)
+        self.assertIn(f"Versão {VERSAO}", textos)
+        self.assertIn(f"{VERSAO} — protótipo interno", textos)
         self.assertIn("Protótipo", textos)
 
     def test_telefones_oficiais_presentes(self):
@@ -66,15 +69,6 @@ class TestPaginaSobre(unittest.TestCase):
             [URL_ATENDIMENTO, URL_PERGUNTAS_FREQUENTES, URL_SITE],
         )
 
-    def test_link_atendimento_abre_url(self):
-        with patch("app.ui.sobre.QDesktopServices.openUrl") as abrir:
-            self.pagina.link_atendimento.linkActivated.emit(
-                URL_ATENDIMENTO
-            )
-        abrir.assert_called_once()
-        self.assertEqual(
-            abrir.call_args.args[0].toString(), URL_ATENDIMENTO
-        )
 
     def test_clicar_telefone_copia_com_feedback(self):
         telefone = TELEFONES_SUPORTE[2]
@@ -103,7 +97,7 @@ class TestSobreNaJanelaPrincipal(unittest.TestCase):
                 self.assertEqual(janela.page_title.text(), "Sobre")
                 self.assertEqual(
                     janela.page_description.text(),
-                    "O aplicativo, a Maxcast e onde pedir ajuda.",
+                    "Ferramenta interna da equipe técnica Maxcast.",
                 )
                 janela.toggle_theme()
                 janela.toggle_theme()

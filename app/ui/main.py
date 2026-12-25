@@ -1,7 +1,20 @@
 import os
+import re
+import subprocess
 import sys
+from datetime import datetime, timedelta
 from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import ServidorIPC
+from app.client.janela_remota import (
+    ErroEncaixe,
+    GerenciadorJanelaRemota,
+    JanelaRemota,
+    avaliar_janelas_sessao,
+    eh_janela_rustdesk,
+    selecionar_candidata,
+    titulo_generico,
+)
+from app.client.log_diagnostico import registrar as _log_encaixe
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.data.configuracoes import Configuracoes
@@ -12,11 +25,40 @@ from app.ui.configuracoes import PaginaConfiguracoes
 from app.ui.consulta_id import ConsultaIDThread  # noqa: F401  (reexportado)
 from app.ui.historico import PaginaHistorico
 from app.ui.icones_modulo import IconeModulo
+from app.ui.sessao_remota import PaginaSessaoRemota
+from app.ui.sessao_teste import (
+    CODIGO_TESTE,
+    CONNECTION_ID_TESTE,
+    NOME_TESTE,
+    TITULO_JANELA_TESTE,
+)
 from app.ui.sobre import PaginaSobre
 from app.versao import VERSAO
 
+# Quanto tempo a detecção procura a janela da sessão a cada
+# segundo antes de desistir sozinha (o botão Tentar encaixar
+# sempre força uma varredura nova e reabre esse prazo).
+TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
+
+# Log real de 25/12/2026: o RustDesk lançado com --connect abre
+# direto a janela da sessão — não existe janela principal local
+# separada nesse fluxo (a "principal" vista nas screenshots era
+# o RustDesk dentro da área de trabalho remota). A única janela
+# genérica grande que surge depois do clique, filha do processo
+# que o Maxcast lançou, É a sessão. Ela só espera um pouco pelo
+# IPC connected antes de encaixar; se uma segunda janela
+# grande surgir nesse meio-tempo, a ordem de surgimento decide
+# e a ambiguidade real não encaixa. A espera é só de
+# estabilidade (foto real 25/12: com 30s, a sessão abriu em
+# janela separada e só encaixou cerca de um minuto depois,
+# porque o connected não disparou o encaixe nesse fluxo).
+# Geometria já corrigida: encaixar cedo, ainda no
+# "Conectando...", não quebra mais a pintura. E o IPC
+# authorization_pending/connected dispensa até essa espera.
+ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=3)
+
 from pathlib import Path
-from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
+from PySide6.QtCore import QEvent, Qt, Signal, QLockFile, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +70,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QScrollArea,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -76,10 +119,25 @@ THEMES = {
 }
 
 
+def modo_teste_sessao_ativo(env=None):
+    """Modo escondido de teste: só pela variável de ambiente.
+
+    ``MAXCAST_TESTE_SESSAO=1 python -m app.ui.main`` abre uma
+    sessão fictícia com janela de verdade para validar o encaixe
+    na própria máquina, sem outro computador. Fora disso, nada
+    muda na interface nem no comportamento.
+    """
+    env = os.environ if env is None else env
+    return str(env.get("MAXCAST_TESTE_SESSAO", "")).strip().lower() in (
+        "1", "true", "sim", "yes",
+    )
+
+
 class MainWindow(QMainWindow):
     evento_ipc_recebido = Signal(object)
 
-    def __init__(self, banco_atendimentos=None, configuracoes=None):
+    def __init__(self, banco_atendimentos=None, configuracoes=None,
+                 gerenciador_janela=None, modo_teste=None):
         super().__init__()
 
         self.banco_atendimentos = (
@@ -112,9 +170,22 @@ class MainWindow(QMainWindow):
         self._avisou_bandeja = False
         self.navigation_buttons = []
         self.sessoes_ativas = {}
+        self.modo_teste = (
+            modo_teste_sessao_ativo()
+            if modo_teste is None else bool(modo_teste)
+        )
+        self._processo_teste = None
+        self._sessoes_pendentes = {}
+        # Encaixe da janela remota dentro do app (rota A); nos
+        # testes entra um dublê, sem depender de janela real.
+        self.gerenciador_janela = (
+            gerenciador_janela or GerenciadorJanelaRemota()
+        )
         self.servidor_ipc = None
         self.consulta_id_thread = None
         self.id_local_consultado = False
+        self.id_local_valor = ""
+        self.erro_ipc = ""
         self._socket_env_anterior = os.environ.get(
             'MAXCAST_ASSIST_SOCKET'
         )
@@ -138,6 +209,11 @@ class MainWindow(QMainWindow):
         )
         self.timer_duracao.start()
 
+        if self.modo_teste:
+            # Abre já com a sessão fictícia, depois que a janela
+            # principal estiver na tela.
+            QTimer.singleShot(300, self.iniciar_sessao_teste)
+
     def iniciar_servidor_ipc(self):
         try:
             servidor = ServidorIPC(
@@ -145,47 +221,669 @@ class MainWindow(QMainWindow):
             )
             servidor.iniciar()
             self.servidor_ipc = servidor
+            self.erro_ipc = ""
             os.environ["MAXCAST_ASSIST_SOCKET"] = servidor.caminho
-            self.session_status.setText("Monitoramento de sessões ativo")
         except (OSError, RuntimeError) as erro:
-            self.session_status.setText(f"Monitoramento indisponível: {erro}")
+            self.servidor_ipc = None
+            # Detalhe técnico fica só para diagnóstico/copiar
+            # informações; nada de aviso repetido na barra de abas.
+            self.erro_ipc = str(erro)
+        # A barra de abas mostra só a contagem de sessões; o estado
+        # do monitoramento aparece no card Status do serviço do
+        # Dashboard e no diagnóstico do Sobre/Configurações.
+        self.atualizar_status_sessoes()
+
+    # -- sessões: IPC + detecção ativa da janela ---------------------
+    # O evento IPC pode não chegar (ex.: RustDesk já estava rodando
+    # e o --connect encaminhou para a instância existente, que não
+    # herdou MAXCAST_ASSIST_SOCKET). Por isso a conexão iniciada
+    # pela interface cria a aba "aguardando" na hora e o Maxcast
+    # procura ativamente a janela da sessão; quando ela aparece, a
+    # sessão é confirmada e o atendimento registrado. Se o IPC
+    # chegar depois, ele só completa os dados — sem duplicar aba
+    # nem atendimento.
+    def _processo_rustdesk_esperado(self):
+        return Path(
+            str(getattr(self.config, "rustdesk_bin", "") or "")
+        ).stem
+
+    def _snapshot_janelas_rustdesk(self):
+        """Fotografa TODAS as janelas grandes antes do clique.
+
+        A janela da sessão pode pertencer a outro processo/classe
+        (filho Flutter) e não parecer RustDesk; se o snapshot só
+        guardasse janelas RustDesk, uma janela grande qualquer já
+        aberta (navegador etc.) poderia ser confundida com a
+        sessão que surge depois. Conhecida = já existia.
+        """
+        listar = getattr(self.gerenciador_janela, "listar_janelas", None)
+        if listar is None:
+            return set()
+        try:
+            return {
+                janela.window_id
+                for janela in listar()
+                if (
+                    janela.largura >= 400
+                    and janela.altura >= 300
+                ) or eh_janela_rustdesk(
+                    janela, self._processo_rustdesk_esperado()
+                )
+            }
+        except Exception:
+            return set()
+
+    def _encontrar_sessao(self, ipc_connection_id=None, peer_id=""):
+        if ipc_connection_id is not None:
+            if ipc_connection_id in self.sessoes_ativas:
+                return ipc_connection_id
+            for cid, sessao in self.sessoes_ativas.items():
+                if sessao.get("ipc_connection_id") == ipc_connection_id:
+                    return cid
+        codigo = re.sub(r"\D", "", str(peer_id or ""))
+        if codigo:
+            for cid, sessao in self.sessoes_ativas.items():
+                if sessao.get("teste"):
+                    continue
+                # Só reconcilia por código quem ainda não tem IPC:
+                # duas sessões IPC distintas são sessões distintas.
+                if sessao.get("ipc_connection_id") is not None:
+                    continue
+                if re.sub(
+                    r"\D", "", str(sessao.get("peer_id") or "")
+                ) == codigo:
+                    return cid
+        return None
+
+    def _nome_sessao_padrao(self, peer_id):
+        codigo = self._agrupar_codigo(peer_id)
+        return f"Cliente {codigo}" if codigo else "Cliente sem nome"
+
+    def _registrar_atendimento_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is None or sessao.get("teste")
+            or sessao.get("atendimento_iniciado")
+        ):
+            return
+        self.banco_atendimentos.iniciar_atendimento(
+            connection_id,
+            sessao["peer_id"],
+            sessao["nome"],
+            sessao["plataforma"],
+            tecnico=self.config.tecnico,
+        )
+        sessao["atendimento_iniciado"] = True
+
+    def _atualizar_dados_sessao(self, connection_id, nome="",
+                                plataforma="", peer_id=""):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return
+        if str(nome or "").strip():
+            sessao["nome"] = str(nome).strip()
+        if str(plataforma or "").strip():
+            sessao["plataforma"] = str(plataforma).strip()
+        if str(peer_id or "").strip():
+            sessao["peer_id"] = str(peer_id).strip()
+        aguardando = sessao.get("estado_conexao") == "aguardando"
+        self.barra_sessoes.atualizar_aba(
+            connection_id, sessao["nome"], sessao["plataforma"],
+            aguardando=aguardando,
+        )
+        pagina = sessao.get("pagina")
+        if pagina is not None:
+            pagina.atualizar_dados(
+                sessao["nome"], sessao["peer_id"],
+                sessao["plataforma"],
+            )
+        if sessao.get("atendimento_iniciado"):
+            self.banco_atendimentos.atualizar_atendimento(
+                connection_id, sessao["nome"], sessao["plataforma"]
+            )
+
+    def _outra_sessao_na_tela(self, connection_id):
+        """True se o técnico está olhando outra aba de sessão."""
+        if not hasattr(self, "pages"):
+            return False
+        atual = self.pages.currentWidget()
+        return any(
+            cid != connection_id
+            and sessao.get("pagina") is not None
+            and sessao["pagina"] is atual
+            for cid, sessao in self.sessoes_ativas.items()
+        )
+
+    def _confirmar_sessao(self, connection_id, janela=None,
+                          selecionar=True):
+        """Sessão aguardando vira conectada (janela ou IPC)."""
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return False
+        ja_conectada = sessao.get("estado_conexao") == "conectada"
+        sessao["estado_conexao"] = "conectada"
+        if not ja_conectada:
+            # Conectou: reabre o prazo para achar/encaixar a
+            # janela, mesmo que a autorização tenha demorado.
+            sessao["deteccao_deadline"] = (
+                datetime.now() + TIMEOUT_DETECCAO_JANELA
+            )
+            sessao["deteccao_encerrada"] = False
+        if janela is not None:
+            sessao["janela"] = janela
+            pagina = sessao.get("pagina")
+            if pagina is not None:
+                pagina.janela = janela
+        self._registrar_atendimento_sessao(connection_id)
+        self._atualizar_dados_sessao(connection_id)
+        if selecionar and not ja_conectada:
+            # Mostra a página da sessão ANTES de encaixar: a área
+            # precisa estar visível e com tamanho real para a
+            # janela remota entrar nela. Quem chama pela detecção
+            # passa selecionar=False se outra aba está na tela,
+            # para não roubar o foco do técnico.
+            self.selecionar_sessao(connection_id)
+        if self._conexoes_dentro_app():
+            self._criar_pagina_sessao(connection_id)
+            self.tentar_encaixar_sessao(connection_id)
+        self.atualizar_status_sessoes()
+        self.atualizar_dados_interface()
+        return True
+
+    def _varrer_sessao(self, connection_id, forcar=False):
+        """Uma varredura completa atrás da janela desta sessão.
+
+        Roda a cada segundo (tick) enquanto a sessão aguarda a
+        janela e na hora quando o técnico clica em Tentar
+        encaixar. Cada varredura vai para o log com as janelas
+        vistas e o motivo de cada descarte. Devolve a janela
+        escolhida ou None.
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or sessao.get("encaixada"):
+            return sessao.get("janela") if sessao else None
+        if sessao.get("janela") is not None:
+            return sessao["janela"]
+        agora = datetime.now()
+        deadline = sessao.get("deteccao_deadline")
+        if forcar:
+            # Botão Tentar encaixar: varredura nova completa já,
+            # mesmo depois do timeout, e prazo reaberto.
+            sessao["deteccao_deadline"] = (
+                agora + TIMEOUT_DETECCAO_JANELA
+            )
+            sessao["deteccao_encerrada"] = False
+        elif deadline is not None and agora > deadline:
+            if not sessao.get("deteccao_encerrada"):
+                sessao["deteccao_encerrada"] = True
+                _log_encaixe(
+                    f"sessão {connection_id}: detecção automática "
+                    "encerrada por timeout; Tentar encaixar "
+                    "força nova varredura"
+                )
+            return None
+        if sessao.get("teste"):
+            try:
+                return self._localizar_janela_sessao(sessao)
+            except Exception:
+                return None
+        excluir = [
+            outra["janela"].window_id
+            for outra in self.sessoes_ativas.values()
+            if outra.get("janela") is not None
+        ] + [
+            outra["janela_sessao_provavel_id"]
+            for outra in self.sessoes_ativas.values()
+            if outra is not sessao
+            and outra.get("janela_sessao_provavel_id")
+        ]
+        conhecidas = sessao.setdefault(
+            "janelas_conhecidas",
+            set(sessao.get("janelas_antes") or ()),
+        )
+        snapshot = bool(
+            sessao.get("snapshot_janelas_realizado")
+            or sessao.get("janelas_antes")
+        )
+        listar = getattr(self.gerenciador_janela, "listar_janelas", None)
+        if listar is None:
+            # Gerenciador sem listagem (dublês antigos): caminho
+            # de localização anterior, sem aprendizagem.
+            localizar = getattr(
+                self.gerenciador_janela, "localizar_sessao", None
+            )
+            if localizar is not None:
+                return localizar(
+                    peer_id=sessao["peer_id"],
+                    excluir_ids=excluir,
+                    ids_antes=sessao.get("janelas_antes") or (),
+                    processo_esperado=(
+                        self._processo_rustdesk_esperado()
+                    ),
+                )
+            return self._localizar_janela_sessao(sessao)
+        try:
+            janelas = listar()
+        except Exception as erro:
+            _log_encaixe(
+                f"sessão {connection_id}: varredura falhou ao "
+                f"listar janelas: {erro}"
+            )
+            return None
+        candidatas, avaliacoes = avaliar_janelas_sessao(
+            janelas,
+            peer_id=sessao["peer_id"],
+            excluir_ids=excluir,
+            ids_antes=sessao.get("janelas_antes") or (),
+            processo_esperado=self._processo_rustdesk_esperado(),
+            ids_conhecidas=conhecidas,
+            snapshot_realizado=snapshot,
+            conectado=(
+                sessao.get("estado_conexao") == "conectada"
+            ),
+            pid_proprio=os.getpid(),
+        )
+        escolhida = selecionar_candidata(
+            candidatas, sessao["peer_id"],
+            snapshot_realizado=snapshot,
+        )
+        # Sem spam: varredura idêntica à anterior (mesmas
+        # janelas/motivos/escolhida) não repete as linhas a cada
+        # segundo; loga mudança, força ou resumo a cada 30s.
+        assinatura = (
+            tuple(
+                (j.window_id, j.largura, j.altura, c, m)
+                for j, c, m in avaliacoes
+            ),
+            escolhida.window_id if escolhida else None,
+            sessao.get("estado_conexao"),
+            sessao.get("principal_provavel_id"),
+        )
+        agora_log = datetime.now()
+        ultimo_log = sessao.get("ultimo_log_varredura")
+        repetir_log = bool(
+            forcar
+            or sessao.get("assinatura_varredura") != assinatura
+            or ultimo_log is None
+            or (agora_log - ultimo_log).total_seconds() >= 30
+        )
+        if repetir_log:
+            sessao["assinatura_varredura"] = assinatura
+            sessao["ultimo_log_varredura"] = agora_log
+            _log_encaixe(
+                f"sessão {connection_id} varredura"
+                + (" forçada" if forcar else "")
+                + f": {len(avaliacoes)} janela(s) grande(s)/"
+                f"RustDesk, {len(candidatas)} candidata(s), "
+                f"escolhida="
+                f"{escolhida.window_id if escolhida else None}, "
+                f"estado={sessao.get('estado_conexao')}, "
+                f"snapshot_realizado={snapshot}, "
+                f"conhecidas={sorted(conhecidas)}, "
+                f"principal_provavel="
+                f"{sessao.get('principal_provavel_id')}"
+            )
+            for janela, eh_candidata, motivo in avaliacoes:
+                _log_encaixe(
+                    f"  janela {janela.window_id} "
+                    f"pid={janela.pid} "
+                    f"ppid={getattr(janela, 'ppid', None)} "
+                    f"titulo={janela.titulo!r} "
+                    f"processo={janela.processo!r} "
+                    f"classe={getattr(janela, 'classe', '')!r} "
+                    f"tipo={getattr(janela, 'tipo', '')!r} "
+                    f"{janela.largura}x{janela.altura}"
+                    f"+{getattr(janela, 'x', 0)}"
+                    f"+{getattr(janela, 'y', 0)} "
+                    f"map_state="
+                    f"{getattr(janela, 'map_state', None)} "
+                    f"override="
+                    f"{getattr(janela, 'override_redirect', False)} "
+                    f"pai={getattr(janela, 'pai_id', None)} "
+                    f"nova={janela.window_id not in conhecidas} "
+                    f"candidata={eh_candidata}: {motivo}"
+                )
+        # Registra quando cada janela grande do RustDesk foi
+        # vista pela primeira vez: a ordem de surgimento é o que
+        # separa principal de sessão quando as duas existem.
+        vistas_em = sessao.setdefault("janelas_vistas_em", {})
+        for janela, _c, _m in avaliacoes:
+            if (
+                janela.area >= 500 * 350
+                and eh_janela_rustdesk(
+                    janela, self._processo_rustdesk_esperado()
+                )
+            ):
+                vistas_em.setdefault(janela.window_id, agora_log)
+        # Principal provável só é a janela que JÁ EXISTIA antes
+        # do clique (snapshot). A primeira genérica que surge
+        # DEPOIS do clique não é principal: no fluxo --connect
+        # ela é a própria janela da sessão (log real 25/12).
+        if sessao.get("principal_provavel_id") is None:
+            for janela, _c, _m in avaliacoes:
+                if (
+                    janela.window_id
+                    in (sessao.get("janelas_antes") or ())
+                    and janela.area >= 500 * 350
+                    and eh_janela_rustdesk(
+                        janela,
+                        self._processo_rustdesk_esperado(),
+                    )
+                ):
+                    sessao["principal_provavel_id"] = (
+                        janela.window_id
+                    )
+                    break
+        if escolhida is None and len(candidatas) > 1:
+            # Duas genéricas grandes depois do clique: a que
+            # surgiu primeiro é a principal, a posterior é a
+            # sessão. Surgiram na mesma varredura = ambíguo.
+            genericas = [
+                j for j in candidatas
+                if titulo_generico(j, sessao["peer_id"])
+                and eh_janela_rustdesk(
+                    j, self._processo_rustdesk_esperado()
+                )
+            ]
+            if len(genericas) == len(candidatas):
+                ordenadas = sorted(
+                    genericas,
+                    key=lambda j: vistas_em.get(
+                        j.window_id, agora_log
+                    ),
+                )
+                if (
+                    vistas_em.get(ordenadas[0].window_id)
+                    < vistas_em.get(ordenadas[-1].window_id)
+                ):
+                    sessao["principal_provavel_id"] = (
+                        ordenadas[0].window_id
+                    )
+                    conhecidas.add(ordenadas[0].window_id)
+                    escolhida = ordenadas[-1]
+                    _log_encaixe(
+                        f"sessão {connection_id}: duas janelas "
+                        "genéricas após o clique; a primeira "
+                        f"({ordenadas[0].window_id}) é a "
+                        "principal, a posterior "
+                        f"({escolhida.window_id}) é a sessão"
+                    )
+        if escolhida is not None:
+            if (
+                titulo_generico(escolhida, sessao["peer_id"])
+                and eh_janela_rustdesk(
+                    escolhida, self._processo_rustdesk_esperado()
+                )
+                and sessao.get("estado_conexao") == "aguardando"
+                and sessao.get("principal_provavel_id") is None
+            ):
+                # Sem principal pré-existente, esta janela única
+                # pós-clique é a sessão. Espera o IPC connected
+                # por um instante (se uma segunda janela surgir,
+                # a ordem decide); passado o prazo, encaixa
+                # mesmo aguardando — mas só se for filha do
+                # processo que o Maxcast lançou. Sem essa
+                # evidência, espera o connected.
+                if (
+                    sessao.get("janela_sessao_provavel_id")
+                    != escolhida.window_id
+                ):
+                    sessao["janela_sessao_provavel_id"] = (
+                        escolhida.window_id
+                    )
+                    sessao["janela_provavel_desde"] = (
+                        vistas_em.get(
+                            escolhida.window_id, agora_log
+                        )
+                    )
+                    _log_encaixe(
+                        f"sessão {connection_id}: janela "
+                        f"{escolhida.window_id} é a única "
+                        "genérica após o clique (sem principal "
+                        "pré-existente): sessão provável, "
+                        "aguardando connected para encaixar"
+                    )
+                desde = sessao.get("janela_provavel_desde")
+                filha = (
+                    getattr(escolhida, "ppid", None) is not None
+                    and int(escolhida.ppid) == os.getpid()
+                )
+                # authorization_pending já prova que esta janela
+                # única é a sessão em andamento: encaixa já, sem
+                # esperar connected nem prazo de estabilidade.
+                pendente_ipc = bool(
+                    sessao.get("ipc_autorizacao_pendente")
+                )
+                if not pendente_ipc and (
+                    not filha
+                    or (
+                        desde is not None
+                        and agora_log - desde
+                        < ESPERA_CONNECTED_JANELA_UNICA
+                    )
+                ):
+                    return None
+                _log_encaixe(
+                    f"sessão {connection_id}: "
+                    + (
+                        "authorization_pending recebido; "
+                        if pendente_ipc else
+                        "janela única estável e filha do "
+                        "Maxcast; "
+                    )
+                    + "encaixando a sessão provável "
+                    f"{escolhida.window_id}"
+                )
+            sessao["janela_sessao_provavel_id"] = None
+            sessao["janela_provavel_desde"] = None
+            return escolhida
+        return None
+
+    def _detectar_janelas_sessoes(self, forcar=False,
+                                  connection_id_alvo=None):
+        """Procura a janela das sessões aguardando/sem encaixe.
+
+        Chamado a cada segundo pelo tick de cronômetros enquanto
+        houver sessão sem janela encaixada — a janela da sessão
+        só existe depois da autorização, então uma varredura só
+        no clique (evidência do log real) nunca a encontra.
+        """
+        for connection_id, sessao in list(self.sessoes_ativas.items()):
+            if (
+                connection_id_alvo is not None
+                and connection_id != connection_id_alvo
+            ):
+                continue
+            aguardando = sessao.get("estado_conexao") == "aguardando"
+            if sessao.get("encaixada") or sessao.get("janela"):
+                continue
+            if not self._conexoes_dentro_app():
+                continue
+            try:
+                janela = self._varrer_sessao(
+                    connection_id, forcar=forcar
+                )
+            except Exception:
+                janela = None
+            if janela is not None:
+                if aguardando:
+                    outra_na_tela = self._outra_sessao_na_tela(
+                        connection_id
+                    )
+                    if outra_na_tela:
+                        _log_encaixe(
+                            f"sessão {connection_id}: janela "
+                            "encontrada com outra aba na tela; "
+                            "encaixando sem trocar de aba"
+                        )
+                    self._confirmar_sessao(
+                        connection_id, janela,
+                        selecionar=not outra_na_tela,
+                    )
+                else:
+                    sessao["janela"] = janela
+                    self.tentar_encaixar_sessao(connection_id)
+            elif aguardando:
+                self._avisar_aguardando(connection_id)
+
+    def _avisar_aguardando(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or sessao.get("avisou_aguardando"):
+            return
+        decorridos = (
+            datetime.now() - sessao["inicio"]
+        ).total_seconds()
+        if decorridos < 20:
+            return
+        sessao["avisou_aguardando"] = True
+        pagina = sessao.get("pagina")
+        if pagina is not None:
+            pagina.mostrar_aguardando(
+                "Ainda não localizei a janela desta sessão. "
+                "Confira se o cliente autorizou e se a tela dele "
+                "abriu no RustDesk; assim que ela aparecer, entra "
+                "aqui dentro do Maxcast."
+            )
+            pagina.definir_pode_encerrar(True)
 
     def processar_evento_ipc(self, evento):
         if evento.event == "authorization_pending":
+            self._sessoes_pendentes[evento.connection_id] = evento
+            existente = self._encontrar_sessao(
+                evento.connection_id, evento.peer_id
+            )
+            if existente is None:
+                # Conexão que não nasceu nesta interface: a aba
+                # aguardando aparece mesmo assim.
+                existente = self.adicionar_sessao(
+                    evento.connection_id,
+                    evento.peer_name or self._nome_sessao_padrao(
+                        evento.peer_id
+                    ),
+                    evento.peer_platform,
+                    peer_id=evento.peer_id,
+                    window_id=evento.window_id,
+                    process_id=evento.process_id,
+                    window_title=evento.window_title,
+                    estado_conexao="aguardando",
+                    selecionar=False,
+                )
+            sessao = self.sessoes_ativas.get(existente)
+            if sessao is not None:
+                sessao["ipc_connection_id"] = evento.connection_id
+                sessao["ipc_autorizacao_pendente"] = True
+                self._atualizar_dados_sessao(
+                    existente, evento.peer_name,
+                    evento.peer_platform, evento.peer_id,
+                )
+                # Pendente já é evidência da sessão: procura e
+                # encaixa a janela agora, em vez de esperar o
+                # connected (que nesse fluxo pode demorar/não
+                # disparar) ou o prazo de estabilidade.
+                _log_encaixe(
+                    "evento IPC authorization_pending recebido "
+                    f"(conexão {evento.connection_id}); "
+                    "procurando a janela para encaixar já"
+                )
+                self._detectar_janelas_sessoes(
+                    connection_id_alvo=existente
+                )
             mensagem = "Aguardando autorização do dispositivo..."
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(mensagem)
-            if not self.sessoes_ativas:
-                self.session_status.setText(mensagem)
+            if hasattr(self, "dashboard_feedback"):
+                self.dashboard_feedback.setText(mensagem)
             return
 
         if evento.event == "connected":
-            self.banco_atendimentos.iniciar_atendimento(
-                evento.connection_id,
-                evento.peer_id,
-                evento.peer_name,
-                evento.peer_platform,
-                tecnico=self.config.tecnico,
+            pendente = self._sessoes_pendentes.pop(
+                evento.connection_id, None
+            )
+            peer_id = evento.peer_id or (
+                pendente.peer_id if pendente else ""
+            )
+            existente = self._encontrar_sessao(
+                evento.connection_id, peer_id
+            )
+            if existente is None:
+                existente = self.adicionar_sessao(
+                    evento.connection_id,
+                    evento.peer_name or (
+                        pendente.peer_name if pendente else ""
+                    ) or self._nome_sessao_padrao(peer_id),
+                    evento.peer_platform or (
+                        pendente.peer_platform if pendente else ""
+                    ),
+                    peer_id=peer_id,
+                    window_id=evento.window_id or (
+                        pendente.window_id if pendente else None
+                    ),
+                    process_id=evento.process_id or (
+                        pendente.process_id if pendente else None
+                    ),
+                    window_title=evento.window_title or (
+                        pendente.window_title if pendente else ""
+                    ),
+                    estado_conexao="aguardando",
+                    selecionar=False,
+                )
+            sessao = self.sessoes_ativas[existente]
+            sessao["ipc_connection_id"] = evento.connection_id
+            if evento.window_id and not sessao.get("janela"):
+                sessao["window_id"] = evento.window_id
+                sessao["process_id"] = evento.process_id
+                sessao["window_title"] = evento.window_title
+            self._atualizar_dados_sessao(
+                existente,
+                evento.peer_name or (
+                    pendente.peer_name if pendente else ""
+                ),
+                evento.peer_platform or (
+                    pendente.peer_platform if pendente else ""
+                ),
+                peer_id,
+            )
+            _log_encaixe(
+                "evento IPC connected recebido "
+                f"(conexão {evento.connection_id}, "
+                f"window_id={evento.window_id}, "
+                f"pid={evento.process_id})"
             )
             self._notificar_conexao(evento)
-            self.adicionar_sessao(
-                evento.connection_id,
-                evento.peer_name,
-                evento.peer_platform,
-            )
+            self._confirmar_sessao(existente)
+            if sessao.get("encaixada"):
+                # Connected chegou com a janela já encaixada:
+                # reforça geometria/redesenho para o conteúdo
+                # sair do "Conectando..." para a tela remota.
+                for atraso in (0, 600):
+                    QTimer.singleShot(
+                        atraso,
+                        lambda cid=existente:
+                            self._redimensionar_sessao(cid),
+                    )
 
             if hasattr(self, "connection_feedback"):
                 self.connection_feedback.setText(
                     "Conexão estabelecida. Atendimento em andamento."
                 )
 
-            self.atualizar_dados_interface()
-
         elif evento.event == "disconnected":
-            self.banco_atendimentos.finalizar_atendimento(
-                evento.connection_id
+            self._sessoes_pendentes.pop(evento.connection_id, None)
+            existente = self._encontrar_sessao(
+                evento.connection_id, evento.peer_id
             )
-            self.remover_sessao(evento.connection_id)
+            if existente is not None:
+                sessao = self.sessoes_ativas[existente]
+                if sessao.get("atendimento_iniciado"):
+                    self.banco_atendimentos.finalizar_atendimento(
+                        existente
+                    )
+                self.remover_sessao(existente)
+            else:
+                self.banco_atendimentos.finalizar_atendimento(
+                    evento.connection_id
+                )
+                self.remover_sessao(evento.connection_id)
 
             if hasattr(self, "connection_feedback"):
                 quantidade = len(self.sessoes_ativas)
@@ -202,28 +900,615 @@ class MainWindow(QMainWindow):
 
             self.atualizar_dados_interface()
 
-    def adicionar_sessao(self, connection_id, nome="", plataforma=""):
+    def adicionar_sessao(self, connection_id, nome="", plataforma="",
+                         peer_id="", window_id=None, process_id=None,
+                         window_title="", teste=False,
+                         estado_conexao="conectada", selecionar=True,
+                         janelas_antes=None,
+                         snapshot_janelas_realizado=False):
         if connection_id in self.sessoes_ativas:
-            return
+            # Evento repetido pode trazer a janela que faltava.
+            sessao = self.sessoes_ativas[connection_id]
+            if window_id and not sessao.get("janela"):
+                sessao["window_id"] = window_id
+                sessao["process_id"] = process_id
+                sessao["window_title"] = window_title
+                self.tentar_encaixar_sessao(connection_id)
+            return connection_id
         self.sessoes_ativas[connection_id] = {
             "nome": nome or "",
             "plataforma": plataforma or "",
+            "peer_id": peer_id or "",
+            "window_id": window_id,
+            "process_id": process_id,
+            "window_title": window_title or "",
+            "inicio": datetime.now(),
+            "pagina": None,
+            "janela": None,
+            "encaixada": False,
+            # Sessão fictícia do modo de teste: nunca grava
+            # atendimento no banco.
+            "teste": bool(teste),
+            "estado_conexao": estado_conexao,
+            "ipc_connection_id": None,
+            "atendimento_iniciado": False,
+            "janelas_antes": set(janelas_antes or ()),
+            # Snapshot vazio também é snapshot: distingue de
+            # "não sei o que havia antes do clique".
+            "snapshot_janelas_realizado": bool(
+                snapshot_janelas_realizado or janelas_antes
+            ),
+            # Janelas conhecidas de antes do clique; a principal
+            # provável só pode ser uma delas. A genérica única
+            # que surge depois do clique é sessão provável.
+            "janelas_conhecidas": set(janelas_antes or ()),
+            "principal_provavel_id": None,
+            "janela_sessao_provavel_id": None,
+            "janela_provavel_desde": None,
+            "janelas_vistas_em": {},
+            "deteccao_deadline": (
+                datetime.now() + TIMEOUT_DETECCAO_JANELA
+            ),
+            "deteccao_encerrada": False,
+            "avisou_aguardando": False,
+            "ipc_autorizacao_pendente": False,
         }
         self.barra_sessoes.adicionar_aba(
             connection_id, nome, plataforma
         )
-        self.selecionar_sessao(connection_id)
+        self.barra_sessoes.atualizar_aba(
+            connection_id, nome, plataforma,
+            aguardando=estado_conexao == "aguardando",
+        )
+        if estado_conexao == "conectada":
+            self._registrar_atendimento_sessao(connection_id)
+        if self._conexoes_dentro_app():
+            pagina = self._criar_pagina_sessao(connection_id)
+            if estado_conexao == "aguardando":
+                if pagina is not None:
+                    pagina.mostrar_aguardando()
+                    # Encerrar aqui só cancela a espera nesta aba
+                    # (ex.: cliente recusou); não finge encerrar
+                    # uma sessão que ainda nem abriu.
+                    pagina.definir_pode_encerrar(True)
+                    pagina.botao_encerrar.setToolTip(
+                        "Cancelar a espera e fechar esta aba"
+                    )
+            else:
+                self.tentar_encaixar_sessao(connection_id)
+                # A janela do RustDesk pode demorar um instante
+                # para aparecer; tenta de novo sem travar.
+                for atraso in (600, 1800, 3500):
+                    QTimer.singleShot(
+                        atraso,
+                        lambda cid=connection_id:
+                            self._tentar_encaixar_se_preciso(cid),
+                    )
+        if selecionar:
+            self.selecionar_sessao(connection_id)
         self.atualizar_status_sessoes()
+        return connection_id
+
+    # -- modo escondido de teste -------------------------------------
+    def iniciar_sessao_teste(self):
+        """Abre a janela fictícia e a sessão de teste já encaixável.
+
+        A janela é um processo filho de verdade e entra pelo mesmo
+        caminho de localização/validação/container de uma sessão
+        real; a única diferença é a validação conferir o PID e o
+        título exatos do processo que nós mesmos abrimos. Nada é
+        gravado no banco de atendimentos.
+        """
+        if CONNECTION_ID_TESTE in self.sessoes_ativas:
+            return False
+        # Mesmo caminho de uma conexão real sem IPC: fotografa as
+        # janelas de antes, cria a aba "aguardando" e deixa a
+        # detecção ativa encontrar a janela e confirmar a sessão.
+        janelas_antes = self._snapshot_janelas_rustdesk()
+        processo = None
+        try:
+            ambiente = dict(os.environ)
+            ambiente.pop("MAXCAST_TESTE_SESSAO", None)
+            processo = subprocess.Popen(
+                [sys.executable, "-m", "app.ui.sessao_teste"],
+                cwd=str(Path(__file__).resolve().parents[2]),
+                env=ambiente,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            processo = None
+        self._processo_teste = processo
+        self.adicionar_sessao(
+            CONNECTION_ID_TESTE,
+            NOME_TESTE,
+            "Teste local",
+            peer_id=CODIGO_TESTE,
+            process_id=processo.pid if processo is not None else None,
+            window_title=TITULO_JANELA_TESTE,
+            teste=True,
+            estado_conexao="aguardando",
+            selecionar=False,
+            janelas_antes=janelas_antes,
+            snapshot_janelas_realizado=True,
+        )
+        for atraso in (400, 1200, 2500):
+            QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
+        self._detectar_janelas_sessoes()
+        if processo is None:
+            pagina = self.sessoes_ativas[CONNECTION_ID_TESTE].get(
+                "pagina"
+            )
+            if pagina is not None:
+                pagina.mostrar_separada(
+                    "Não foi possível abrir a janela de teste.",
+                    pode_trazer=False,
+                )
+                pagina.definir_pode_encerrar(True)
+        return True
+
+    def _encerrar_processo_teste(self):
+        processo = self._processo_teste
+        self._processo_teste = None
+        if processo is None:
+            return
+        try:
+            if processo.poll() is None:
+                processo.terminate()
+                try:
+                    processo.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    processo.kill()
+        except OSError:
+            pass
 
     def remover_sessao(self, connection_id):
-        if self.sessoes_ativas.pop(connection_id, None) is None:
+        sessao = self.sessoes_ativas.pop(connection_id, None)
+        if sessao is None:
             return
+        pagina = sessao.get("pagina")
+        era_atual = (
+            pagina is not None
+            and hasattr(self, "pages")
+            and self.pages.currentWidget() is pagina
+        )
+        if pagina is not None and hasattr(self, "pages"):
+            self.pages.removeWidget(pagina)
+            pagina.setParent(None)
+            pagina.deleteLater()
         # A aba some; se era a selecionada, a barra seleciona outra
         # sessão restante (sem desconectar nenhuma).
         selecionada = self.barra_sessoes.remover_aba(connection_id)
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.selecionar_sessao(selecionada)
+        if era_atual:
+            if selecionada is not None and self._conexoes_dentro_app():
+                self.selecionar_sessao(selecionada)
+            else:
+                self.show_page(2)
         self.atualizar_status_sessoes()
+
+    # -- conexão dentro do app ---------------------------------------
+    def _conexoes_dentro_app(self):
+        # No modo de teste o encaixe é justamente o que se quer
+        # validar, mesmo se a configuração estiver desligada (sem
+        # alterar a configuração salva).
+        if getattr(self, "modo_teste", False):
+            return True
+        return bool(getattr(self.config, "conexoes_dentro_app", True))
+
+    def _criar_pagina_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or sessao.get("pagina") is not None:
+            return sessao.get("pagina") if sessao else None
+        pagina = PaginaSessaoRemota(
+            connection_id,
+            nome=sessao["nome"],
+            peer_id=sessao["peer_id"],
+            plataforma=sessao["plataforma"],
+            cores=THEMES[self.current_theme],
+            inicio=sessao["inicio"],
+        )
+        pagina.tentar_encaixar_solicitado.connect(
+            lambda cid: self.tentar_encaixar_sessao(
+                cid, forcar_varredura=True
+            )
+        )
+        pagina.trazer_frente_solicitado.connect(
+            self.trazer_sessao_para_frente
+        )
+        pagina.encerrar_solicitado.connect(self.encerrar_sessao)
+        pagina.ao_redimensionar_area = self._redimensionar_sessao
+        pagina.ao_clicar_area = self._focar_sessao_encaixada
+        sessao["pagina"] = pagina
+        self.pages.addWidget(pagina)
+        return pagina
+
+    def _tentar_encaixar_se_preciso(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is not None
+            and self._conexoes_dentro_app()
+            and not sessao.get("encaixada")
+        ):
+            self.tentar_encaixar_sessao(connection_id)
+
+    def _localizar_janela_sessao(self, sessao):
+        excluir = [
+            outra["janela"].window_id
+            for outra in self.sessoes_ativas.values()
+            if outra.get("janela") is not None
+        ]
+        extras = {}
+        if sessao.get("teste"):
+            # Validação estrita da janela que nós mesmos abrimos.
+            extras = {
+                "pid_esperado": sessao.get("process_id"),
+                "titulo_esperado": sessao.get("window_title", ""),
+            }
+        return self.gerenciador_janela.localizar(
+            peer_id=sessao["peer_id"],
+            peer_name=sessao["nome"],
+            excluir_ids=excluir,
+            **extras,
+        )
+
+    def _preparar_area_encaixe(self, pagina):
+        """Garante o tamanho REAL da área antes do reparent.
+
+        Log real: encaixe feito numa área de 640x480 (padrão de
+        widget nunca mostrado), com a janela do Maxcast em
+        1380x850 — margem preta, janela menor e fantasma. Se a
+        página ainda não é a atual, dimensiona ela pelo tamanho
+        da pilha de páginas e ativa o layout antes de encaixar.
+        """
+        pagina.mostrar_encaixe(None)
+        if hasattr(self, "pages") and self.pages.width() > 0:
+            if self.pages.currentWidget() is not pagina:
+                pagina.resize(self.pages.size())
+        if pagina.layout() is not None:
+            pagina.layout().activate()
+        pagina.area_encaixe.updateGeometry()
+        area = pagina.area_encaixe
+        if (
+            hasattr(self, "pages")
+            and self.pages.width() > 700
+            and area.width() <= 640
+        ):
+            # Layout ainda não assentou: estima pela pilha
+            # (barra fina + rodapé ocupam ~80px verticais).
+            area.resize(
+                self.pages.width(),
+                max(self.pages.height() - 80, 240),
+            )
+        _log_encaixe(
+            f"área de encaixe preparada: {area.width()}x"
+            f"{area.height()} (página atual: "
+            f"{hasattr(self, 'pages') and self.pages.currentWidget() is pagina})"
+        )
+
+    def tentar_encaixar_sessao(self, connection_id,
+                               forcar_varredura=False):
+        """Tenta encaixar a janela da sessão; fallback sem quebrar.
+
+        ``forcar_varredura`` é o botão Tentar encaixar: procura a
+        janela de novo, completa, na hora — antes ele só logava
+        a tentativa sem varrer (evidência do log real).
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or not self._conexoes_dentro_app():
+            return False
+        pagina = self._criar_pagina_sessao(connection_id)
+        if sessao.get("encaixada"):
+            return True
+        if (
+            pagina is not None
+            and hasattr(self, "pages")
+            and self.pages.currentWidget() is not pagina
+            and sessao.get("estado_conexao") == "conectada"
+            and not self._outra_sessao_na_tela(connection_id)
+        ):
+            # Mostra a página antes de encaixar, mas nunca rouba
+            # a tela de outra aba de sessão que o técnico está
+            # usando; nesse caso encaixa em segundo plano.
+            self.selecionar_sessao(connection_id)
+        _log_encaixe(
+            f"tentando encaixar sessão {connection_id} "
+            f"(janela conhecida: "
+            f"{getattr(sessao.get('janela'), 'window_id', None)}, "
+            f"window_id IPC: {sessao.get('window_id')})"
+        )
+        try:
+            janela = sessao.get("janela")
+            if janela is None and sessao.get("window_id"):
+                janela = self.gerenciador_janela.obter(
+                    sessao["window_id"]
+                )
+                if janela is not None and sessao.get("process_id"):
+                    janela = JanelaRemota(
+                        window_id=janela.window_id,
+                        pid=janela.pid or sessao["process_id"],
+                        titulo=janela.titulo or sessao["window_title"],
+                        processo=janela.processo,
+                    )
+            if janela is None and sessao.get("teste"):
+                janela = self._localizar_janela_sessao(sessao)
+            if janela is None and not sessao.get("teste"):
+                # Varredura completa (com log de motivos e
+                # aprendizagem da principal), igual à periódica.
+                janela = self._varrer_sessao(
+                    connection_id, forcar=forcar_varredura
+                )
+            if janela is None:
+                pagina.mostrar_separada(
+                    "A janela de teste está aberta separada. "
+                    "Ainda não a localizei com segurança para "
+                    "encaixar aqui — tente de novo em instantes."
+                    if sessao.get("teste") else
+                    "A conexão está funcionando na janela do "
+                    "RustDesk. Ainda não localizei essa janela com "
+                    "segurança para encaixar aqui.",
+                    pode_trazer=False,
+                )
+                # Na sessão de teste conhecemos o processo filho,
+                # então o Encerrar funciona mesmo sem encaixar.
+                pagina.definir_pode_encerrar(
+                    bool(sessao.get("teste"))
+                )
+                return False
+            sessao["janela"] = janela
+            pagina.janela = janela
+            # Mostra a área ANTES de encaixar: ela precisa estar
+            # visível e com o tamanho final do layout, senão a
+            # janela filha entra com tamanho velho/menor e sobra
+            # margem preta com fantasma (foto real do Rodrigo).
+            self._preparar_area_encaixe(pagina)
+            container = self.gerenciador_janela.preparar_encaixe(
+                janela, pagina.area_encaixe
+            )
+        except ErroEncaixe as erro:
+            _log_encaixe(
+                f"encaixe da sessão {connection_id} falhou: {erro}"
+            )
+            janela = sessao.get("janela")
+            pagina.mostrar_separada(
+                f"{erro} A conexão continua na janela separada "
+                "do RustDesk.",
+                pode_trazer=janela is not None,
+            )
+            pagina.definir_pode_encerrar(
+                janela is not None or bool(sessao.get("teste"))
+            )
+            return False
+        except Exception:
+            # Encaixe é experimental: qualquer erro mantém a
+            # conexão viva na janela separada.
+            janela = sessao.get("janela")
+            pagina.mostrar_separada(
+                "Não foi possível encaixar a tela aqui. A conexão "
+                "continua na janela separada do RustDesk.",
+                pode_trazer=janela is not None,
+            )
+            pagina.definir_pode_encerrar(
+                janela is not None or bool(sessao.get("teste"))
+            )
+            return False
+        sessao["encaixada"] = True
+        _log_encaixe(
+            f"sessão {connection_id} encaixada na aba "
+            f"(janela {getattr(janela, 'window_id', None)})"
+        )
+        pagina.mostrar_encaixe(container)
+        self._atualizar_subtitulo_sessao(connection_id)
+        pagina.definir_pode_encerrar(True)
+        self.gerenciador_janela.redimensionar(
+            janela, pagina.area_encaixe
+        )
+        # O layout e a janela filha (Flutter/GL) assentam em
+        # tempos diferentes: reforça geometria+redesenho alguns
+        # instantes depois, inclusive quando o conteúdo sai do
+        # "Conectando..." para a tela remota de verdade.
+        for atraso in (0, 600):
+            QTimer.singleShot(
+                atraso,
+                lambda cid=connection_id:
+                    self._redimensionar_sessao(cid),
+            )
+        if self.pages.currentWidget() is pagina:
+            pagina.focar()
+            self.gerenciador_janela.focar(janela)
+        return True
+
+    def trazer_sessao_para_frente(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return False
+        if sessao.get("janela") is None:
+            # Localiza sem encaixar, só para trazer para frente.
+            try:
+                sessao["janela"] = self._localizar_janela_sessao(
+                    sessao
+                )
+            except ErroEncaixe:
+                sessao["janela"] = None
+        janela = sessao.get("janela")
+        pagina = sessao.get("pagina")
+        if janela is None:
+            if pagina is not None:
+                pagina.mostrar_separada(
+                    "Ainda não localizei a janela desta sessão "
+                    "com segurança.",
+                    pode_trazer=False,
+                )
+            return False
+        if pagina is not None:
+            pagina.janela = janela
+            pagina.definir_pode_encerrar(True)
+        return self.gerenciador_janela.trazer_para_frente(janela)
+
+    def encerrar_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return False
+        if (
+            sessao.get("estado_conexao") == "aguardando"
+            and not sessao.get("teste")
+        ):
+            # Ainda não há janela nem atendimento: encerrar aqui
+            # só cancela a espera e fecha a aba (ex.: o cliente
+            # recusou a autorização).
+            self.remover_sessao(connection_id)
+            self.atualizar_dados_interface()
+            return True
+        if sessao.get("teste"):
+            # Fecha a janela de teste, encerra o processo filho e
+            # remove a aba. Nenhum atendimento é gravado.
+            janela_teste = sessao.get("janela")
+            if janela_teste is not None:
+                try:
+                    self.gerenciador_janela.fechar(janela_teste)
+                except Exception:
+                    pass
+            self._encerrar_processo_teste()
+            self.remover_sessao(connection_id)
+            self.atualizar_dados_interface()
+            return True
+        janela = sessao.get("janela")
+        pagina = sessao.get("pagina")
+        if janela is None:
+            # Sem janela identificada com segurança, não finge
+            # encerrar: o botão já fica desabilitado com tooltip.
+            if pagina is not None:
+                pagina.definir_pode_encerrar(False)
+            return False
+        if self.gerenciador_janela.fechar(janela):
+            if pagina is not None:
+                pagina.marcar_encerrando()
+            return True
+        if pagina is not None:
+            pagina.mostrar_separada(
+                "Não foi possível pedir o encerramento desta "
+                "sessão. Feche pela janela do RustDesk ou peça "
+                "ao cliente para encerrar.",
+                pode_trazer=True,
+            )
+            pagina.definir_pode_encerrar(True)
+        return False
+
+    def changeEvent(self, evento):
+        super().changeEvent(evento)
+        # Voltar para a janela do Maxcast (alt-tab, clique na
+        # barra de título) devolve o foco à tela remota da aba
+        # atual, senão o teclado fica preso no Maxcast e a
+        # senha não digita dentro da aba.
+        if evento.type() == QEvent.Type.WindowActivate:
+            pagina = (
+                self.pages.currentWidget()
+                if hasattr(self, "pages") else None
+            )
+            for connection_id, sessao in list(
+                getattr(self, "sessoes_ativas", {}).items()
+            ):
+                if sessao.get("pagina") is pagina:
+                    self._focar_sessao_encaixada(connection_id)
+                    break
+
+    def _focar_sessao_encaixada(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is not None
+            and sessao.get("encaixada")
+            and sessao.get("janela") is not None
+        ):
+            self.gerenciador_janela.focar(sessao["janela"])
+
+    def _redimensionar_sessao(self, connection_id):
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is not None
+            and sessao.get("encaixada")
+            and sessao.get("janela") is not None
+            and sessao.get("pagina") is not None
+            # Página fora da tela pode estar com tamanho padrão
+            # (640x480): não encolhe a janela filha; ao voltar
+            # para a aba, selecionar_sessao redimensiona.
+            and (
+                not hasattr(self, "pages")
+                or self.pages.currentWidget()
+                is sessao["pagina"]
+            )
+        ):
+            self.gerenciador_janela.redimensionar(
+                sessao["janela"], sessao["pagina"].area_encaixe
+            )
+
+    def _verificar_janelas_sessoes(self):
+        # Janela conhecida que sumiu = sessão encerrada do outro
+        # lado; remove aba/página e finaliza o atendimento.
+        for connection_id, sessao in list(
+            self.sessoes_ativas.items()
+        ):
+            if sessao.get("teste"):
+                # Janela/processo de teste sumiu (ex.: fechou a
+                # janela separada): remove a aba, sem banco.
+                processo = self._processo_teste
+                janela_teste = sessao.get("janela")
+                sumiu = (
+                    processo is not None
+                    and processo.poll() is not None
+                )
+                if not sumiu and janela_teste is not None:
+                    try:
+                        sumiu = not self.gerenciador_janela.existe(
+                            janela_teste
+                        )
+                    except Exception:
+                        sumiu = False
+                if sumiu:
+                    self._encerrar_processo_teste()
+                    self.remover_sessao(connection_id)
+                    self.atualizar_dados_interface()
+                continue
+            janela = sessao.get("janela")
+            if janela is None:
+                continue
+            try:
+                existe = self.gerenciador_janela.existe(janela)
+            except Exception:
+                continue
+            if not existe:
+                if sessao.get("atendimento_iniciado"):
+                    self.banco_atendimentos.finalizar_atendimento(
+                        connection_id
+                    )
+                self.remover_sessao(connection_id)
+                self.atualizar_dados_interface()
+
+    def _sincronizar_paginas_sessoes(self):
+        """Liga/desliga o modo dentro do app nas sessões ativas."""
+        if self._conexoes_dentro_app():
+            for connection_id in list(self.sessoes_ativas):
+                self._criar_pagina_sessao(connection_id)
+                self._tentar_encaixar_se_preciso(connection_id)
+            return
+        # Desligado: devolve janelas encaixadas e volta ao
+        # comportamento anterior (janela separada do RustDesk).
+        estava_em_sessao = False
+        for sessao in self.sessoes_ativas.values():
+            pagina = sessao.get("pagina")
+            if pagina is None:
+                continue
+            if self.pages.currentWidget() is pagina:
+                estava_em_sessao = True
+            if sessao.get("encaixada") and sessao.get("janela"):
+                self.gerenciador_janela.liberar(sessao["janela"])
+            sessao["encaixada"] = False
+            self.pages.removeWidget(pagina)
+            pagina.setParent(None)
+            pagina.deleteLater()
+            sessao["pagina"] = None
+        if estava_em_sessao:
+            self.show_page(2)
 
     def atualizar_status_sessoes(self):
         quantidade = len(self.sessoes_ativas)
@@ -252,6 +1537,19 @@ class MainWindow(QMainWindow):
                     "Continuo rodando na bandeja, com as sessões ativas.",
                 )
             return
+
+        # A janela fictícia do modo de teste morre junto: fechar o
+        # Maxcast não deixa processo de teste órfão.
+        self._encerrar_processo_teste()
+
+        # Devolve janelas encaixadas para a área de trabalho;
+        # fechar o Maxcast não derruba a sessão do cliente.
+        for sessao in self.sessoes_ativas.values():
+            if sessao.get("teste"):
+                continue
+            if sessao.get("encaixada") and sessao.get("janela"):
+                self.gerenciador_janela.liberar(sessao["janela"])
+                sessao["encaixada"] = False
 
         if self.servidor_ipc is not None:
             self.servidor_ipc.encerrar()
@@ -464,11 +1762,20 @@ class MainWindow(QMainWindow):
         acesso_linha.addStretch()
         layout.addLayout(acesso_linha)
 
+        # Acesso rápido aprovado: conectar pelo código sem sair do
+        # Dashboard, com botão laranja pequeno e atalho para a tela
+        # de conexão completa.
         quick_card = QFrame()
         quick_card.setObjectName("panel")
-        quick_layout = QHBoxLayout(quick_card)
-        quick_layout.setContentsMargins(20, 18, 20, 18)
+        quick_coluna = QVBoxLayout(quick_card)
+        quick_coluna.setContentsMargins(20, 16, 20, 14)
+        quick_coluna.setSpacing(8)
+
+        quick_layout = QHBoxLayout()
         quick_layout.setSpacing(16)
+        # Arranjo da prévia: bloco à esquerda, campo ocupando o
+        # meio e Conectar pequeno à direita, centrado na vertical
+        # com o campo. Nada de centralizar o grupo inteiro.
         self.icone_nova_conexao = IconeModulo(
             "conexao", THEMES[self.current_theme]
         )
@@ -476,25 +1783,130 @@ class MainWindow(QMainWindow):
             self.icone_nova_conexao, 0, Qt.AlignmentFlag.AlignVCenter
         )
 
-        quick_text = QVBoxLayout()
-        quick_title = QLabel("Nova conexão remota")
-        quick_title.setObjectName("cardTitle")
-
-        quick_description = QLabel(
-            "Inicie um atendimento utilizando o ID RustDesk do cliente."
+        # Largura fixa dos textos para o campo e os botões ficarem
+        # alinhados como na prévia aprovada, mesmo maximizado.
+        quick_textos_widget = QWidget()
+        quick_textos_widget.setFixedWidth(180)
+        quick_textos_widget.setStyleSheet(
+            "background: transparent;"
         )
+        quick_text = QVBoxLayout(quick_textos_widget)
+        quick_text.setContentsMargins(0, 0, 0, 0)
+        quick_text.setSpacing(3)
+        quick_title = QLabel("Conectar a um cliente")
+        quick_title.setObjectName("cardTitle")
+        quick_description = QLabel("Sem sair do Dashboard.")
         quick_description.setObjectName("mutedText")
-        quick_description.setWordWrap(True)
-
         quick_text.addWidget(quick_title)
         quick_text.addWidget(quick_description)
-        quick_layout.addLayout(quick_text)
-        quick_layout.addStretch()
+        quick_layout.addWidget(
+            quick_textos_widget, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
-        connection_button = QPushButton("Ir para conexões")
-        connection_button.setObjectName("primaryButton")
-        connection_button.clicked.connect(lambda: self.show_page(1))
-        quick_layout.addWidget(connection_button)
+        # Conjunto campo + Conectar com largura contida: em
+        # janela maximizada ele não estica até a borda direita
+        # do card. Só o "Abrir tela de conexão" vai para o canto
+        # inferior direito do card, fora deste conjunto.
+        self.dashboard_codigo_conjunto = QWidget()
+        self.dashboard_codigo_conjunto.setMaximumWidth(808)
+        self.dashboard_codigo_conjunto.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.dashboard_codigo_conjunto.setObjectName(
+            "dashboardCodigoConjunto"
+        )
+        self.dashboard_codigo_conjunto.setStyleSheet(
+            "#dashboardCodigoConjunto { background: transparent; }"
+        )
+        conjunto_coluna = QVBoxLayout(
+            self.dashboard_codigo_conjunto
+        )
+        conjunto_coluna.setContentsMargins(0, 0, 0, 0)
+        conjunto_coluna.setSpacing(8)
+
+        conjunto_linha = QHBoxLayout()
+        conjunto_linha.setSpacing(16)
+
+        self.dashboard_codigo_input = QLineEdit()
+        self.dashboard_codigo_input.setPlaceholderText(
+            "Digite o código do cliente"
+        )
+        self.dashboard_codigo_input.setMaxLength(17)
+        self.dashboard_codigo_input.setClearButtonEnabled(True)
+        self.dashboard_codigo_input.setFixedHeight(42)
+        self.dashboard_codigo_input.setMinimumWidth(240)
+        self.dashboard_codigo_input.setMaximumWidth(700)
+        self.dashboard_codigo_input.returnPressed.connect(
+            self.conectar_pelo_dashboard
+        )
+        self.dashboard_codigo_input.textChanged.connect(
+            lambda _texto: self._validar_campo_codigo(
+                self.dashboard_codigo_input,
+                self.dashboard_feedback,
+                padrao="Enter também inicia. O cliente ainda "
+                       "precisa autorizar.",
+            )
+        )
+        conjunto_linha.addWidget(self.dashboard_codigo_input, 1)
+
+        self.dashboard_conectar_button = QPushButton("Conectar")
+        self.dashboard_conectar_button.setObjectName(
+            "primaryButtonSmall"
+        )
+        self.dashboard_conectar_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.dashboard_conectar_button.setFixedHeight(42)
+        self.dashboard_conectar_button.clicked.connect(
+            self.conectar_pelo_dashboard
+        )
+        conjunto_linha.addWidget(
+            self.dashboard_conectar_button, 0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        conjunto_coluna.addLayout(conjunto_linha)
+
+        # Feedback continua embaixo do campo.
+        self.dashboard_feedback = QLabel(
+            "Enter também inicia. O cliente ainda precisa autorizar."
+        )
+        self.dashboard_feedback.setObjectName("mutedText")
+        self.dashboard_feedback.setWordWrap(True)
+        conjunto_coluna.addWidget(self.dashboard_feedback)
+        quick_layout.addWidget(
+            self.dashboard_codigo_conjunto, 10,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        quick_layout.addStretch(1)
+        quick_coluna.addLayout(quick_layout)
+
+        # "Abrir tela de conexão" no canto inferior direito do
+        # card, encostado na margem direita mesmo maximizado —
+        # não embaixo do Conectar/conjunto.
+        quick_rodape = QHBoxLayout()
+        quick_rodape.setContentsMargins(0, 0, 0, 0)
+        quick_rodape.setSpacing(0)
+        quick_rodape.addStretch(1)
+        self.dashboard_abrir_conexao_button = QPushButton(
+            "Abrir tela de conexão"
+        )
+        self.dashboard_abrir_conexao_button.setObjectName(
+            "primaryButtonSmall"
+        )
+        self.dashboard_abrir_conexao_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.dashboard_abrir_conexao_button.setFixedHeight(36)
+        self.dashboard_abrir_conexao_button.clicked.connect(
+            lambda: self.show_page(1)
+        )
+        quick_rodape.addWidget(
+            self.dashboard_abrir_conexao_button, 0,
+            Qt.AlignmentFlag.AlignRight
+            | Qt.AlignmentFlag.AlignVCenter,
+        )
+        quick_coluna.addLayout(quick_rodape)
 
         layout.addWidget(quick_card)
 
@@ -596,19 +2008,68 @@ class MainWindow(QMainWindow):
         )
         return self.atendimentos_page
 
+    def _atualizar_subtitulo_sessao(self, connection_id):
+        """Subtítulo da página reflete o estado real da sessão.
+
+        Foto real: tela já encaixada, rodapé "tela dentro do
+        app", mas subtítulo ainda "janela separada" — ele só
+        era atualizado ao selecionar a aba.
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or not hasattr(self, "page_description"):
+            return
+        pagina = sessao.get("pagina")
+        if (
+            hasattr(self, "pages")
+            and pagina is not None
+            and self.pages.currentWidget() is not pagina
+        ):
+            return
+        self.page_description.setText(
+            "Aguardando a janela da sessão…"
+            if sessao.get("estado_conexao") == "aguardando"
+            and not sessao.get("encaixada")
+            else "Sessão remota dentro do Maxcast Assist"
+            if sessao.get("encaixada")
+            else "Sessão de teste em janela separada"
+            if sessao.get("teste")
+            else "Sessão remota em janela separada do RustDesk"
+        )
+
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.
 
-        Sincroniza a aba na barra de sessões e o card em
-        Atendimentos. PONTO DE EXTENSÃO: trazer a janela remota do
-        RustDesk daquela sessão para frente ainda não é possível —
-        não há comando IPC no RustDesk modificado nem controle de
-        janela do SO no código. Quando existir, ligue-o aqui.
+        Sincroniza aba e card e, com o modo dentro do app ligado,
+        mostra a página daquela sessão (tela encaixada ou estado
+        de janela separada), com foco na tela remota.
         """
         if hasattr(self, "barra_sessoes"):
             self.barra_sessoes.selecionar(connection_id)
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.selecionar_sessao(connection_id)
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or not self._conexoes_dentro_app():
+            return
+        pagina = self._criar_pagina_sessao(connection_id)
+        if pagina is None:
+            return
+        self.pages.setCurrentWidget(pagina)
+        nome = sessao["nome"] or "Cliente sem nome"
+        self.page_title.setText(nome)
+        self._atualizar_subtitulo_sessao(connection_id)
+        for indice, button in enumerate(self.navigation_buttons):
+            button.setChecked(indice == 2)
+        pagina.focar()
+        if sessao.get("janela") is not None:
+            self.gerenciador_janela.focar(sessao["janela"])
+        if sessao.get("encaixada"):
+            # Voltar para a aba: geometria e redesenho de novo,
+            # depois que o layout assentar.
+            QTimer.singleShot(
+                0,
+                lambda cid=connection_id:
+                    self._redimensionar_sessao(cid),
+            )
 
     def build_historico_page(self):
         self.historico_page = PaginaHistorico(
@@ -674,25 +2135,38 @@ class MainWindow(QMainWindow):
         self.atualizar_boas_vindas()
         if hasattr(self, "configuracoes_page"):
             self.configuracoes_page.atualizar_status_servico()
+        if hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_diagnostico()
 
         self.atualizar_duracoes_ativas()
 
     def atualizar_duracoes_ativas(self):
-        # Tick de 1s: cronômetros dos cards de Atendimentos.
+        # Tick de 1s: cronômetros dos cards e das páginas de
+        # sessão, e detecção de janela remota que sumiu.
         if hasattr(self, "atendimentos_page"):
             self.atendimentos_page.atualizar_cronometros()
+        for sessao in self.sessoes_ativas.values():
+            pagina = sessao.get("pagina")
+            if pagina is not None:
+                pagina.atualizar_cronometro()
+        self._detectar_janelas_sessoes()
+        self._verificar_janelas_sessoes()
 
     def build_connections_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(18)
+        layout.setContentsMargins(0, 4, 4, 0)
+        layout.setSpacing(16)
 
+        colunas = QHBoxLayout()
+        colunas.setSpacing(16)
+
+        # -- Este dispositivo -------------------------------------
         local_panel = QFrame()
         local_panel.setObjectName("panel")
         local_layout = QVBoxLayout(local_panel)
-        local_layout.setContentsMargins(24, 22, 24, 22)
-        local_layout.setSpacing(12)
+        local_layout.setContentsMargins(22, 18, 22, 18)
+        local_layout.setSpacing(10)
 
         local_cabecalho = QHBoxLayout()
         local_cabecalho.setSpacing(14)
@@ -700,42 +2174,65 @@ class MainWindow(QMainWindow):
             "dispositivo", THEMES[self.current_theme]
         )
         local_cabecalho.addWidget(self.icone_este_dispositivo)
-        local_title = QLabel("ESTE DISPOSITIVO")
-        local_title.setObjectName("sectionEyebrow")
-        local_cabecalho.addWidget(local_title)
-        local_cabecalho.addStretch()
+        local_textos = QVBoxLayout()
+        local_textos.setSpacing(2)
+        local_title = QLabel("Este dispositivo")
+        local_title.setObjectName("cardTitle")
+        local_sub = QLabel(
+            "Código deste computador para receber suporte."
+        )
+        local_sub.setObjectName("mutedText")
+        local_sub.setWordWrap(True)
+        local_textos.addWidget(local_title)
+        local_textos.addWidget(local_sub)
+        local_cabecalho.addLayout(local_textos, 1)
+        local_layout.addLayout(local_cabecalho)
 
         self.local_id_label = QLabel("Aguardando consulta...")
         self.local_id_label.setObjectName("cardTitle")
-        self.local_id_label.setStyleSheet("font-size: 28px; font-weight: 800;")
+        self.local_id_label.setStyleSheet(
+            "font-size: 34px; font-weight: 800; letter-spacing: 2px;"
+        )
+        local_layout.addWidget(self.local_id_label)
 
         self.local_status_label = QLabel("ID ainda não consultado")
         self.local_status_label.setObjectName("mutedText")
+        self.local_status_label.setWordWrap(True)
+        local_layout.addWidget(self.local_status_label)
 
         local_buttons = QHBoxLayout()
-
-        self.refresh_id_button = QPushButton("Atualizar ID")
+        local_buttons.setSpacing(10)
+        self.refresh_id_button = QPushButton("Consultar novamente")
         self.refresh_id_button.setObjectName("secondaryButton")
+        self.refresh_id_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.refresh_id_button.setToolTip(
+            "Relê o ID atual no RustDesk, sem trocar o código."
+        )
         self.refresh_id_button.clicked.connect(self.consultar_id_local)
 
         self.copy_id_button = QPushButton("Copiar ID")
         self.copy_id_button.setObjectName("primaryButton")
+        self.copy_id_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
         self.copy_id_button.clicked.connect(self.copiar_id_local)
 
         local_buttons.addWidget(self.refresh_id_button)
         local_buttons.addWidget(self.copy_id_button)
         local_buttons.addStretch()
-
-        local_layout.addLayout(local_cabecalho)
-        local_layout.addWidget(self.local_id_label)
-        local_layout.addWidget(self.local_status_label)
         local_layout.addLayout(local_buttons)
 
+        local_layout.addStretch()
+        colunas.addWidget(local_panel, 1)
+
+        # -- Conectar a um dispositivo ----------------------------
         remote_panel = QFrame()
         remote_panel.setObjectName("panel")
         remote_layout = QVBoxLayout(remote_panel)
-        remote_layout.setContentsMargins(24, 22, 24, 22)
-        remote_layout.setSpacing(14)
+        remote_layout.setContentsMargins(22, 18, 22, 18)
+        remote_layout.setSpacing(10)
 
         remote_cabecalho = QHBoxLayout()
         remote_cabecalho.setSpacing(14)
@@ -743,48 +2240,139 @@ class MainWindow(QMainWindow):
             "conexao", THEMES[self.current_theme]
         )
         remote_cabecalho.addWidget(self.icone_conectar)
-        remote_title = QLabel("CONECTAR A UM DISPOSITIVO")
-        remote_title.setObjectName("sectionEyebrow")
-        remote_cabecalho.addWidget(remote_title)
-        remote_cabecalho.addStretch()
+        remote_textos = QVBoxLayout()
+        remote_textos.setSpacing(2)
+        remote_title = QLabel("Conectar a um dispositivo")
+        remote_title.setObjectName("cardTitle")
+        remote_sub = QLabel("Digite o código informado pelo cliente.")
+        remote_sub.setObjectName("mutedText")
+        remote_sub.setWordWrap(True)
+        remote_textos.addWidget(remote_title)
+        remote_textos.addWidget(remote_sub)
+        remote_cabecalho.addLayout(remote_textos, 1)
+        remote_layout.addLayout(remote_cabecalho)
 
-        remote_description = QLabel(
-            "Digite o ID RustDesk do computador que receberá o suporte."
-        )
-        remote_description.setObjectName("mutedText")
+        rotulo_codigo = QLabel("Código do cliente")
+        rotulo_codigo.setObjectName("campoRotulo")
+        remote_layout.addWidget(rotulo_codigo)
 
+        linha_codigo = QHBoxLayout()
+        linha_codigo.setSpacing(10)
         self.remote_id_input = QLineEdit()
-        self.remote_id_input.setPlaceholderText("Digite o ID RustDesk")
-        self.remote_id_input.setMaxLength(12)
+        self.remote_id_input.setPlaceholderText(
+            "Digite o código do cliente"
+        )
+        self.remote_id_input.setMaxLength(17)
         self.remote_id_input.setClearButtonEnabled(True)
+        self.remote_id_input.setMinimumHeight(46)
+        self.remote_id_input.returnPressed.connect(
+            self.solicitar_conexao
+        )
+        self.remote_id_input.textChanged.connect(
+            lambda _texto: self._validar_campo_codigo(
+                self.remote_id_input, self.connection_feedback,
+                padrao="Aguardando solicitação.",
+            )
+        )
+        linha_codigo.addWidget(self.remote_id_input, 1)
 
-        self.connect_button = QPushButton("Iniciar conexão")
-        self.connect_button.setObjectName("primaryButton")
-        self.connect_button.clicked.connect(self.solicitar_conexao)
+        self.paste_button = QPushButton("Colar")
+        self.paste_button.setObjectName("secondaryButton")
+        self.paste_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.paste_button.setMinimumHeight(46)
+        self.paste_button.clicked.connect(self.colar_codigo_cliente)
+        linha_codigo.addWidget(self.paste_button)
+        remote_layout.addLayout(linha_codigo)
 
         self.connection_feedback = QLabel("Aguardando solicitação.")
         self.connection_feedback.setObjectName("mutedText")
         self.connection_feedback.setWordWrap(True)
-
-        remote_layout.addLayout(remote_cabecalho)
-        remote_layout.addWidget(remote_description)
-        remote_layout.addWidget(self.remote_id_input)
-        remote_layout.addWidget(self.connect_button)
         remote_layout.addWidget(self.connection_feedback)
 
-        note = QLabel(
-            "A sessão remota será aberta na janela do RustDesk. "
-            "A visualização integrada por abas ainda está em desenvolvimento."
-        )
-        note.setObjectName("mutedText")
-        note.setWordWrap(True)
+        self.connect_button = QPushButton("Iniciar conexão")
+        self.connect_button.setObjectName("primaryButton")
+        self.connect_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.connect_button.setMinimumHeight(46)
+        self.connect_button.clicked.connect(self.solicitar_conexao)
+        remote_layout.addWidget(self.connect_button)
 
-        layout.addWidget(local_panel)
-        layout.addWidget(remote_panel)
-        layout.addWidget(note)
+        remote_nota = QLabel(
+            "Depois de iniciar, aguarde o cliente autorizar. "
+            "A tela remota abre na janela do RustDesk."
+        )
+        remote_nota.setObjectName("mutedText")
+        remote_nota.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        remote_nota.setWordWrap(True)
+        remote_layout.addWidget(remote_nota)
+        remote_layout.addStretch()
+        colunas.addWidget(remote_panel, 1)
+        layout.addLayout(colunas)
+
+        # -- Como conectar ----------------------------------------
+        como_panel = QFrame()
+        como_panel.setObjectName("panel")
+        como_layout = QVBoxLayout(como_panel)
+        como_layout.setContentsMargins(22, 18, 22, 20)
+        como_layout.setSpacing(16)
+        como_cabecalho = QHBoxLayout()
+        como_cabecalho.setSpacing(14)
+        self.icone_como_conectar = IconeModulo(
+            "lista", THEMES[self.current_theme]
+        )
+        como_cabecalho.addWidget(self.icone_como_conectar)
+        como_textos = QVBoxLayout()
+        como_textos.setSpacing(2)
+        como_titulo = QLabel("Como conectar")
+        como_titulo.setObjectName("cardTitle")
+        como_sub = QLabel("Fluxo rápido para atender o cliente.")
+        como_sub.setObjectName("mutedText")
+        como_textos.addWidget(como_titulo)
+        como_textos.addWidget(como_sub)
+        como_cabecalho.addLayout(como_textos, 1)
+        como_layout.addLayout(como_cabecalho)
+
+        passos = QHBoxLayout()
+        passos.setSpacing(18)
+        for numero, titulo, descricao in (
+            ("1", "Peça o código",
+             "O cliente lê o código grande na tela dele."),
+            ("2", "Digite ou cole aqui",
+             "Confira se o código ficou válido antes de iniciar."),
+            ("3", "Aguarde a autorização",
+             "O cliente aceita e a tela remota abre na janela "
+             "do RustDesk."),
+            ("4", "Alterne pelas abas",
+             "Cada conexão ativa ganha uma aba no topo, "
+             "sem desconectar."),
+        ):
+            passo = QVBoxLayout()
+            passo.setSpacing(7)
+            circulo = QLabel(numero)
+            circulo.setObjectName("passoNumero")
+            circulo.setFixedSize(30, 30)
+            circulo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            passo.addWidget(circulo)
+            passo_titulo = QLabel(titulo)
+            passo_titulo.setObjectName("cardTitle")
+            passo.addWidget(passo_titulo)
+            passo_texto = QLabel(descricao)
+            passo_texto.setObjectName("mutedText")
+            passo_texto.setWordWrap(True)
+            passo.addWidget(passo_texto)
+            passo.addStretch()
+            passos.addLayout(passo, 1)
+        como_layout.addLayout(passos)
+        layout.addWidget(como_panel)
         layout.addStretch()
 
-        return page
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        scroll.setWidget(page)
+        return scroll
 
     def build_configuracoes_page(self):
         self.configuracoes_page = PaginaConfiguracoes(
@@ -815,6 +2403,9 @@ class MainWindow(QMainWindow):
         RustDesk.definir_executavel(self.config.rustdesk_bin)
         self._configurar_bandeja()
         self.atualizar_boas_vindas()
+        self._sincronizar_paginas_sessoes()
+        if hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_diagnostico()
 
     def _aplicar_iniciar_sistema(self, ativo):
         try:
@@ -891,7 +2482,17 @@ class MainWindow(QMainWindow):
         # conexão / status de sessões, já atualizado no evento.
 
     def build_sobre_page(self):
-        self.sobre_page = PaginaSobre(THEMES[self.current_theme])
+        self.sobre_page = PaginaSobre(
+            THEMES[self.current_theme],
+            servico_ativo=lambda: bool(
+                self.servidor_ipc is not None and self.servidor_ipc.ativo
+            ),
+            pasta_dados=Path(self.banco_atendimentos.caminho).parent,
+            rustdesk_status=lambda: RustDesk.validar_executavel(
+                self.config.rustdesk_bin
+            ),
+            servico_detalhe=lambda: self.erro_ipc,
+        )
         return self.sobre_page
 
     def consultar_id_local(self):
@@ -911,52 +2512,210 @@ class MainWindow(QMainWindow):
 
         self.id_local_consultado = True
 
+    @staticmethod
+    def _normalizar_codigo(texto):
+        """Aceita código colado com espaços ou hífens de agrupamento."""
+        return re.sub(r"[\s\-]", "", str(texto or ""))
+
+    @staticmethod
+    def _agrupar_codigo(codigo):
+        return " ".join(
+            codigo[i:i + 3] for i in range(0, len(codigo), 3)
+        )
+
+    def _validar_campo_codigo(self, campo, feedback, padrao):
+        """Feedback visual ao digitar: verde válido, neutro digitando."""
+        codigo = self._normalizar_codigo(campo.text())
+        c = THEMES[self.current_theme]
+        if not codigo:
+            campo.setStyleSheet("")
+            feedback.setText(padrao)
+            feedback.setStyleSheet("")
+        elif RustDesk.validar_id(codigo):
+            campo.setStyleSheet(
+                f"border: 1px solid {c['green']};"
+            )
+            feedback.setText("●  Código válido — pronto para conectar.")
+            feedback.setStyleSheet(
+                f"color: {c['green']}; background: transparent;"
+            )
+        else:
+            campo.setStyleSheet("")
+            feedback.setText(
+                "Digite o código do cliente (9 a 12 dígitos)."
+            )
+            feedback.setStyleSheet("")
+
     def atualizar_id_local(self, identificador):
-        self.local_id_label.setText(identificador)
-        self.local_status_label.setText("RustDesk disponível")
+        self.id_local_valor = self._normalizar_codigo(identificador)
+        self.local_id_label.setText(
+            self._agrupar_codigo(self.id_local_valor)
+        )
+        verde = THEMES[self.current_theme]["green"]
+        self.local_status_label.setText(
+            f'<span style="color:{verde}">●</span>  RustDesk disponível'
+        )
 
     def falha_id_local(self, mensagem):
+        self.id_local_valor = ""
         self.local_id_label.setText("Indisponível")
         self.local_status_label.setText(mensagem)
 
     def copiar_id_local(self):
-        identificador = self.local_id_label.text()
-
+        identificador = self.id_local_valor or self._normalizar_codigo(
+            self.local_id_label.text()
+        )
         if RustDesk.validar_id(identificador):
             QApplication.clipboard().setText(identificador)
-            self.local_status_label.setText("ID copiado para a área de transferência")
+            self.local_status_label.setText(
+                "ID copiado para a área de transferência"
+            )
 
-    def solicitar_conexao(self):
-        identificador = self.remote_id_input.text().strip()
+    def colar_codigo_cliente(self):
+        texto = QApplication.clipboard().text()
+        codigo = self._normalizar_codigo(texto)
+        if not codigo:
+            self.connection_feedback.setText(
+                "A área de transferência está vazia. "
+                "Copie o código do cliente e tente de novo."
+            )
+            return
+        # Mostra agrupado como na prévia; a validação usa os dígitos.
+        self.remote_id_input.setText(self._agrupar_codigo(codigo))
+        if not RustDesk.validar_id(codigo):
+            self.connection_feedback.setText(
+                "O texto colado não é um código válido "
+                "(9 a 12 dígitos). Confira e tente de novo."
+            )
+            self.connection_feedback.setStyleSheet(
+                f"color: {THEMES[self.current_theme]['orange']};"
+                " background: transparent;"
+            )
+
+    def _id_local_conhecido(self):
+        if RustDesk.validar_id(self.id_local_valor):
+            return self.id_local_valor
+        rotulo = self._normalizar_codigo(self.local_id_label.text())
+        return rotulo if RustDesk.validar_id(rotulo) else ""
+
+    def _conectar_com_codigo(self, texto, feedback):
+        """Fluxo único de conexão: Dashboard e tela Conexão.
+
+        Devolve True quando a solicitação foi enviada. O feedback
+        vai para a tela de onde o técnico conectou e é espelhado na
+        tela de conexão.
+        """
+        identificador = self._normalizar_codigo(texto)
+        laranja = THEMES[self.current_theme]["orange"]
+
+        def avisar(mensagem, erro=False):
+            feedback.setText(mensagem)
+            feedback.setStyleSheet(
+                f"color: {laranja}; background: transparent;"
+                if erro else ""
+            )
+            if feedback is not self.connection_feedback:
+                self.connection_feedback.setText(mensagem)
+                self.connection_feedback.setStyleSheet(
+                    feedback.styleSheet()
+                )
 
         if not RustDesk.validar_id(identificador):
-            self.connection_feedback.setText(
-                "Informe um ID RustDesk válido (9 a 12 dígitos)."
+            avisar(
+                "Informe um código válido do cliente "
+                "(9 a 12 dígitos).",
+                erro=True,
             )
-            return
+            return False
 
-        id_local = self.local_id_label.text().strip()
-        if RustDesk.validar_id(id_local) and identificador == id_local:
-            self.connection_feedback.setText(
-                "Você não pode iniciar uma conexão com seu próprio dispositivo."
+        if identificador == self._id_local_conhecido():
+            avisar(
+                "Você não pode iniciar uma conexão com seu "
+                "próprio dispositivo.",
+                erro=True,
             )
-            return
+            return False
 
+        # Fotografa as janelas do RustDesk que já existem: a
+        # janela nova que aparecer depois é a desta sessão, mesmo
+        # se o evento IPC nunca chegar (RustDesk já rodando sem o
+        # ambiente do socket, por exemplo).
+        janelas_antes = self._snapshot_janelas_rustdesk()
+        _log_encaixe(
+            "conectando; janelas do RustDesk já existentes: "
+            f"{sorted(janelas_antes)}"
+        )
         try:
             RustDesk.conectar(identificador)
-            self.connection_feedback.setText(
-                f"Solicitação enviada para {identificador}. "
-                "Aguardando autorização do cliente..."
-            )
         except (ValueError, RuntimeError) as erro:
-            self.connection_feedback.setText(str(erro))
+            avisar(str(erro), erro=True)
+            return False
+
+        existente = self._encontrar_sessao(peer_id=identificador)
+        if existente is None:
+            # Aba "aguardando" na hora: nunca fica "Nenhuma sessão
+            # ativa" com uma conexão aberta. O atendimento só é
+            # registrado quando a janela ou o IPC confirmarem.
+            self.adicionar_sessao(
+                int(datetime.now().timestamp() * 1000),
+                self._nome_sessao_padrao(identificador),
+                "",
+                peer_id=identificador,
+                estado_conexao="aguardando",
+                selecionar=False,
+                janelas_antes=janelas_antes,
+                snapshot_janelas_realizado=True,
+            )
+        else:
+            sessao = self.sessoes_ativas[existente]
+            if sessao.get("estado_conexao") == "aguardando":
+                sessao["janelas_antes"] = janelas_antes
+                sessao["snapshot_janelas_realizado"] = True
+                sessao["janelas_conhecidas"] = set(janelas_antes)
+                sessao["principal_provavel_id"] = None
+                sessao["deteccao_deadline"] = (
+                    datetime.now() + TIMEOUT_DETECCAO_JANELA
+                )
+                sessao["deteccao_encerrada"] = False
+                sessao["inicio"] = datetime.now()
+                sessao["avisou_aguardando"] = False
+        # Procura a janela já nos primeiros instantes, sem esperar
+        # o próximo tick de 1 segundo.
+        for atraso in (400, 1200, 2500):
+            QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
+
+        self.remote_id_input.setText(
+            self._agrupar_codigo(identificador)
+        )
+        avisar(
+            f"Solicitação enviada para {identificador}. "
+            "Aguardando autorização do cliente..."
+        )
+        return True
+
+    def solicitar_conexao(self):
+        return self._conectar_com_codigo(
+            self.remote_id_input.text(), self.connection_feedback
+        )
+
+    def conectar_pelo_dashboard(self):
+        return self._conectar_com_codigo(
+            self.dashboard_codigo_input.text(),
+            self.dashboard_feedback,
+        )
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        if hasattr(self, "barra_sessoes"):
+            # Tela principal: nenhuma aba de sessão destacada.
+            # As sessões continuam ativas nas abas.
+            self.barra_sessoes.selecionar(None)
         if index == 1 and not self.id_local_consultado:
             self.consultar_id_local()
         if index == 4 and hasattr(self, "configuracoes_page"):
             self.configuracoes_page.ao_exibir()
+        if index == 5 and hasattr(self, "sobre_page"):
+            self.sobre_page.atualizar_diagnostico()
         self.page_title.setText(
             ("Dashboard", "Conexão Remota", "Atendimentos",
              "Histórico", "Configurações", "Sobre")[index]
@@ -964,7 +2723,7 @@ class MainWindow(QMainWindow):
         self.page_description.setText(
             {
                 4: "Preferências do Maxcast Assist neste computador.",
-                5: "O aplicativo, a Maxcast e onde pedir ajuda.",
+                5: "Ferramenta interna da equipe técnica Maxcast.",
             }.get(index, "Central de operações e suporte remoto")
         )
 
@@ -1012,6 +2771,7 @@ class MainWindow(QMainWindow):
             "icone_boas_vindas", "icone_acesso_rapido",
             "icone_nova_conexao", "icone_este_dispositivo",
             "icone_conectar",
+            "icone_como_conectar",
         ):
             icone = getattr(self, atributo, None)
             if icone is not None:
@@ -1154,6 +2914,32 @@ class MainWindow(QMainWindow):
                 background-color: #D97720;
             }}
 
+            #primaryButtonSmall {{
+                background-color: {c['orange']};
+                color: #FFFFFF;
+                border: none;
+                border-radius: 7px;
+                padding: 7px 16px;
+                font-weight: 700;
+            }}
+
+            #primaryButtonSmall:hover {{
+                background-color: #D97720;
+            }}
+
+            #campoRotulo {{
+                background: transparent;
+                font-weight: 650;
+            }}
+
+            #passoNumero {{
+                background: transparent;
+                color: {c['orange']};
+                border: 1px solid {c['orange']};
+                border-radius: 15px;
+                font-weight: 800;
+            }}
+
             #secondaryButton {{
                 background-color: {c['input']};
                 color: {c['text']};
@@ -1229,6 +3015,11 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "sobre_page"):
             self.sobre_page.atualizar_tema(c)
+
+        for sessao in getattr(self, "sessoes_ativas", {}).values():
+            pagina = sessao.get("pagina")
+            if pagina is not None:
+                pagina.atualizar_tema(c)
 
 
 def main():

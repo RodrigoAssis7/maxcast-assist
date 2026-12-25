@@ -54,15 +54,15 @@ class TestSessoesUI(unittest.TestCase):
 
     @patch("app.ui.main.RustDesk.conectar")
     def test_bloqueia_conexao_com_proprio_id(self, conectar):
-        self.window.local_id_label.setText("132522024")
-        self.window.remote_id_input.setText("132522024")
+        self.window.local_id_label.setText("123456789")
+        self.window.remote_id_input.setText("123456789")
         self.window.solicitar_conexao()
         conectar.assert_not_called()
         self.assertIn("próprio dispositivo", self.window.connection_feedback.text())
 
     @patch("app.ui.main.RustDesk.conectar")
     def test_permite_conexao_com_id_externo(self, conectar):
-        self.window.local_id_label.setText("132522024")
+        self.window.local_id_label.setText("123456789")
         self.window.remote_id_input.setText("987654321")
         self.window.solicitar_conexao()
         conectar.assert_called_once_with("987654321")

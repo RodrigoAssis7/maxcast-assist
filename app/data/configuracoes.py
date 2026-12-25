@@ -67,6 +67,10 @@ PADROES = {
     "tecnico": "",
     "retencao_historico": RETENCAO_HISTORICO_PADRAO,
     "avisar_conexao": True,
+    # Conexão dentro do app (experimental, com fallback seguro
+    # para a janela separada do RustDesk quando o encaixe não é
+    # possível). Desligar volta ao comportamento anterior.
+    "conexoes_dentro_app": True,
     "iniciar_com_sistema": False,
     "minimizar_para_bandeja": True,
     # Preferências do aplicativo do cliente (telas limitadas). O tema

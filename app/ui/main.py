@@ -1497,6 +1497,14 @@ class MainWindow(QMainWindow):
                     )
                 self.remover_sessao(connection_id)
                 self.atualizar_dados_interface()
+                continue
+            if sessao.get("encaixada"):
+                # Sincroniza a geometria da filha com a área
+                # (no-op quando já está exata): se o Maxcast
+                # foi redimensionado/maximizado e o resize da
+                # área se perdeu, a filha não fica menor que
+                # a área com margem e fantasma.
+                self._redimensionar_sessao(connection_id)
 
     def _sincronizar_paginas_sessoes(self):
         """Liga/desliga o modo dentro do app nas sessões ativas."""

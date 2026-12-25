@@ -157,6 +157,27 @@ class LibX11Fake:
         reversao._obj.value = 2
         return 1
 
+    def XTranslateCoordinates(self, display, origem, destino,
+                              x, y, destino_x, destino_y, filho):
+        destino_x._obj.value = 100
+        destino_y._obj.value = 50
+        filho._obj.value = 0
+        return 1
+
+    def XGetAtomName(self, display, atomo):
+        import ctypes
+
+        self._buffer_atomo = ctypes.create_string_buffer(
+            b"_NET_WM_STATE_FOCUSED"
+        )
+        return ctypes.cast(
+            self._buffer_atomo, ctypes.c_void_p
+        ).value
+
+    def XGetWindowProperty(self, *args):
+        # Sem propriedade: _propriedade_lista_x11 devolve [].
+        return 1
+
 
 class TestReparentVerificado(unittest.TestCase):
     def test_reparent_confirma_pai(self):
@@ -219,8 +240,15 @@ class TestGeometriaEncaixe(unittest.TestCase):
         # Janela filha exatamente no tamanho da área, em 0,0.
         self.assertIn(("moveresize", 0, 0, 1620, 590),
                       lib.chamadas)
-        # Redesenho forçado após encaixar.
-        self.assertIn(("clear", 1620, 590), lib.chamadas)
+        # Sem expose forçado (XClearArea) na pintura GL:
+        # gerava fantasma e imagem congelada. O aviso de
+        # tamanho novo é o ConfigureNotify sintético
+        # (XSendEvent), não dano de tela cheia.
+        self.assertFalse(
+            any(isinstance(c, tuple) and c[0] == "clear"
+                for c in lib.chamadas)
+        )
+        self.assertIn("take_focus", lib.chamadas)
         self.assertIn("raise", lib.chamadas)
 
     def test_ajustar_geometria_confere_tamanho_real(self):
@@ -325,3 +353,49 @@ class TestCliqueTecladoEncaixe(unittest.TestCase):
         pagina.deleteLater()
         area.deleteLater()
         app.processEvents()
+
+
+class TestEstadoAtivoEncaixe(unittest.TestCase):
+    """Terceiro estado real: conecta e encaixa, mas congela.
+
+    Fora do gerenciador ninguém marca a filha como focada;
+    sem _NET_WM_STATE_FOCUSED o GTK/Flutter se trata como
+    inativo e o frame clock para (mouse/janelas congelados).
+    """
+
+    def test_limpar_oculto_garante_focado(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        gerenciador._limpar_estado_oculto_x11(lib, 1, 555)
+        # _NET_WM_STATE regravado (com FOCUSED) e WM_STATE
+        # normal: duas escritas de propriedade.
+        self.assertGreaterEqual(lib.chamadas.count("hints"), 2)
+
+    def test_configure_sintetico_tamanho_exato(self):
+        import ctypes
+
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        eventos = []
+        lib.XSendEvent = lambda d, j, p, m, e: eventos.append(
+            bytes(e)
+        ) or 1
+        gerenciador._enviar_configure_x11(lib, 1, 555, 1620, 590)
+        self.assertEqual(len(eventos), 1)
+        inteiros = (ctypes.c_int * 24).from_buffer_copy(
+            eventos[0]
+        )
+        self.assertEqual(inteiros[0], 22)  # ConfigureNotify
+        self.assertEqual(inteiros[12], 100)  # x absoluto
+        self.assertEqual(inteiros[13], 50)   # y absoluto
+        self.assertEqual(inteiros[14], 1620)  # width
+        self.assertEqual(inteiros[15], 590)   # height
+
+    def test_log_estado_nao_quebra(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        lib.tamanho = (1620, 590)
+        # Não levanta mesmo com X11 de mentira parcial.
+        gerenciador._log_estado_janela_x11(
+            lib, 1, 555, "teste"
+        )

@@ -68,11 +68,16 @@ class AreaRemota(QWidget):
 
     def resizeEvent(self, evento):
         super().resizeEvent(evento)
+        # Repinta o fundo preto na área nova: sem isso sobra
+        # fantasma do que estava atrás (terminal/VS Code)
+        # nas margens quando a filha é menor que a área.
+        self.update()
         if self.ao_redimensionar is not None:
             self.ao_redimensionar()
 
     def showEvent(self, evento):
         super().showEvent(evento)
+        self.update()
         if self.ao_redimensionar is not None:
             self.ao_redimensionar()
 
@@ -383,7 +388,16 @@ class PaginaSessaoRemota(QWidget):
             #sessionPageClose:disabled {{
                 color: {c['muted']}; border-color: {c['border']};
             }}
-            #remoteArea, #sessionFallback {{
+            #remoteArea {{
+                /* Janela nativa que hospeda a filha X11: sem
+                   canto arredondado nem borda de stylesheet —
+                   o Qt não recorta janela nativa em curva e
+                   sobrava fantasma nos cantos/margens. */
+                background-color: #000000;
+                border: none;
+                border-radius: 0px;
+            }}
+            #sessionFallback {{
                 background-color: {c['surface']};
                 border: 1px solid {c['border']};
                 border-radius: 10px;

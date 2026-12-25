@@ -277,13 +277,16 @@ def avaliar_janelas_sessao(janelas, peer_id="", excluir_ids=(),
             ))
             continue
         if snapshot and not nova:
-            # Conhecida desde antes do clique/primeiras varreduras.
-            # Reutilização da mesma janela pela sessão só é aceita
-            # com evidência forte (código no título + connected) e
-            # sendo a única grande do RustDesk: sem isso, a
-            # conhecida é a principal e encaixar seria roubar a
-            # janela errada (a screenshot real mostra principal e
-            # sessão separadas ao mesmo tempo).
+            # Conhecida de antes do clique (snapshot) ou marcada
+            # principal quando uma segunda genérica posterior
+            # confirmou. Reutilização da mesma janela pela sessão
+            # só é aceita com evidência forte (código no título +
+            # connected): sem isso, a conhecida é a principal e
+            # encaixar seria roubar a janela errada. A genérica
+            # única que surge DEPOIS do clique não entra aqui:
+            # no fluxo --connect ela é a própria sessão (a
+            # "principal" das screenshots era o RustDesk dentro
+            # da área de trabalho remota, não uma janela local).
             if tem_codigo and conectado:
                 pontuadas.append((12, janela))
                 avaliacoes.append((

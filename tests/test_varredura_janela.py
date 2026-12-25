@@ -1,10 +1,13 @@
-"""Varredura repetida da janela da sessão (log real 25/12/2026).
+"""Varredura repetida da janela da sessão (logs reais 25/12/2026).
 
-Sequência real: snapshot vazio no clique, janela principal
-genérica 'rustdesk' 912x713 aparece primeiro, janela da sessão
-(só depois da autorização) também genérica, mesmo pid/classe.
-A detecção precisa varrer de novo, aprender a principal e
-encaixar a posterior — nunca a principal.
+Fluxo real decisivo: snapshot sem RustDesk no clique e UMA
+única janela genérica 'rustdesk' 912x713 surge depois, filha do
+Maxcast — é a janela da sessão do --connect, não uma principal
+local (a "principal" das screenshots era o RustDesk dentro da
+área de trabalho remota). Ela encaixa após o IPC connected ou
+após espera curta. Principal de verdade só é a que já existia
+antes do clique; duas genéricas posteriores se separam pela
+ordem de surgimento.
 """
 
 import os
@@ -35,6 +38,7 @@ def janela_generica(window_id, largura=912, altura=713):
         largura, altura,
         classe="Rustdesk rustdesk",
         tipo="_NET_WM_WINDOW_TYPE_NORMAL",
+        ppid=os.getpid(),
     )
 
 
@@ -148,15 +152,16 @@ class TestVarreduraRepetida(unittest.TestCase):
             if sessao["peer_id"] == codigo
         ][0]
 
-    def test_sequencia_real_principal_depois_sessao(self):
-        # Snapshot vazio: RustDesk ainda não tinha aberto.
+    def test_fluxo_real_janela_unica_encaixa_apos_connected(self):
+        # Snapshot sem RustDesk: --connect abre direto a sessão.
         connection_id = self.conectar_ui()
         sessao = self.window.sessoes_ativas[connection_id]
         self.assertEqual(sessao["janelas_antes"], set())
         self.assertTrue(sessao["snapshot_janelas_realizado"])
 
-        # Primeira varredura: só a principal + auxiliar 10x10,
-        # como no log real. Não encaixa a principal.
+        # Única janela genérica grande + auxiliar 10x10, como no
+        # log real. Não é principal: é sessão provável aguardando
+        # o connected por um instante.
         self.gerenciador.janelas = [
             janela_generica(10),
             JanelaRemota(11, 19783, "rustdesk", "rustdesk", 10, 10,
@@ -165,18 +170,63 @@ class TestVarreduraRepetida(unittest.TestCase):
         self.window._detectar_janelas_sessoes()
         self.assertEqual(sessao["estado_conexao"], "aguardando")
         self.assertFalse(sessao["encaixada"])
-        self.assertEqual(sessao["principal_provavel_id"], 10)
+        self.assertIsNone(sessao["principal_provavel_id"])
+        self.assertEqual(sessao["janela_sessao_provavel_id"], 10)
 
-        # Cliente autoriza: janela da sessão surge depois, também
-        # genérica. A varredura seguinte encaixa ela, não a 10.
-        self.gerenciador.janelas.append(
-            janela_generica(20, 1400, 900)
-        )
-        self.window._detectar_janelas_sessoes()
+        # IPC connected confirma: encaixa a mesma janela única.
+        self.window._confirmar_sessao(connection_id)
         self.assertEqual(sessao["estado_conexao"], "conectada")
         self.assertTrue(sessao["encaixada"])
-        self.assertEqual(sessao["janela"].window_id, 20)
+        self.assertEqual(sessao["janela"].window_id, 10)
         self.assertEqual(len(self.banco.listar_em_andamento()), 1)
+
+    def test_janela_unica_encaixa_apos_espera_sem_connected(self):
+        connection_id = self.conectar_ui()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.gerenciador.janelas = [janela_generica(10)]
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+        # Passou a espera curta pelo connected e continua sendo
+        # a única janela, filha do Maxcast: encaixa.
+        sessao["janela_provavel_desde"] = (
+            datetime.now() - timedelta(seconds=30)
+        )
+        sessao["janelas_vistas_em"][10] = (
+            sessao["janela_provavel_desde"]
+        )
+        self.window._detectar_janelas_sessoes()
+        self.assertTrue(sessao["encaixada"])
+        self.assertEqual(sessao["janela"].window_id, 10)
+
+    def test_duas_genericas_mesma_varredura_nao_encaixa(self):
+        connection_id = self.conectar_ui()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.gerenciador.janelas = [
+            janela_generica(10),
+            janela_generica(20, 1400, 900),
+        ]
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+
+    def test_segunda_sessao_nao_rouba_janela_da_primeira(self):
+        primeira = self.conectar_ui("987654321")
+        self.gerenciador.janelas = [janela_generica(10)]
+        self.window._detectar_janelas_sessoes()
+        self.window._confirmar_sessao(primeira)
+        sessao_primeira = self.window.sessoes_ativas[primeira]
+        self.assertEqual(sessao_primeira["janela"].window_id, 10)
+
+        segunda = self.conectar_ui("123456789")
+        self.gerenciador.janelas.append(
+            janela_generica(30, 1300, 850)
+        )
+        self.window._detectar_janelas_sessoes()
+        sessao_segunda = self.window.sessoes_ativas[segunda]
+        self.assertTrue(sessao_segunda["encaixada"])
+        self.assertEqual(sessao_segunda["janela"].window_id, 30)
+        self.assertEqual(sessao_primeira["janela"].window_id, 10)
 
     def test_principal_ja_aberta_antes_do_clique(self):
         self.gerenciador.janelas = [janela_generica(10)]
@@ -189,13 +239,15 @@ class TestVarreduraRepetida(unittest.TestCase):
         self.window._detectar_janelas_sessoes()
         self.assertTrue(sessao["encaixada"])
         self.assertEqual(sessao["janela"].window_id, 20)
+        self.assertEqual(sessao["principal_provavel_id"], 10)
 
     def test_tentar_encaixar_forca_varredura_apos_timeout(self):
         connection_id = self.conectar_ui()
         sessao = self.window.sessoes_ativas[connection_id]
         self.gerenciador.janelas = [janela_generica(10)]
         self.window._detectar_janelas_sessoes()
-        self.assertEqual(sessao["principal_provavel_id"], 10)
+        self.assertEqual(sessao["janela_sessao_provavel_id"], 10)
+        self.assertIsNone(sessao["principal_provavel_id"])
 
         # Timeout da detecção automática: varredura periódica para.
         sessao["deteccao_deadline"] = (

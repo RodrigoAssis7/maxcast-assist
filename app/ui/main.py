@@ -40,6 +40,17 @@ from app.versao import VERSAO
 # sempre força uma varredura nova e reabre esse prazo).
 TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 
+# Log real de 25/12/2026: o RustDesk lançado com --connect abre
+# direto a janela da sessão — não existe janela principal local
+# separada nesse fluxo (a "principal" vista nas screenshots era
+# o RustDesk dentro da área de trabalho remota). A única janela
+# genérica grande que surge depois do clique, filha do processo
+# que o Maxcast lançou, É a sessão. Ela só espera um pouco pelo
+# IPC connected (que chega rápido) antes de encaixar; se uma
+# segunda janela grande surgir nesse meio-tempo, a ordem de
+# surgimento decide e a ambiguidade real não encaixa.
+ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=5)
+
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
@@ -414,6 +425,11 @@ class MainWindow(QMainWindow):
             outra["janela"].window_id
             for outra in self.sessoes_ativas.values()
             if outra.get("janela") is not None
+        ] + [
+            outra["janela_sessao_provavel_id"]
+            for outra in self.sessoes_ativas.values()
+            if outra is not sessao
+            and outra.get("janela_sessao_provavel_id")
         ]
         conhecidas = sessao.setdefault(
             "janelas_conhecidas",
@@ -521,84 +537,126 @@ class MainWindow(QMainWindow):
                     f"nova={janela.window_id not in conhecidas} "
                     f"candidata={eh_candidata}: {motivo}"
                 )
+        # Registra quando cada janela grande do RustDesk foi
+        # vista pela primeira vez: a ordem de surgimento é o que
+        # separa principal de sessão quando as duas existem.
+        vistas_em = sessao.setdefault("janelas_vistas_em", {})
+        for janela, _c, _m in avaliacoes:
+            if (
+                janela.area >= 500 * 350
+                and eh_janela_rustdesk(
+                    janela, self._processo_rustdesk_esperado()
+                )
+            ):
+                vistas_em.setdefault(janela.window_id, agora_log)
+        # Principal provável só é a janela que JÁ EXISTIA antes
+        # do clique (snapshot). A primeira genérica que surge
+        # DEPOIS do clique não é principal: no fluxo --connect
+        # ela é a própria janela da sessão (log real 25/12).
+        if sessao.get("principal_provavel_id") is None:
+            for janela, _c, _m in avaliacoes:
+                if (
+                    janela.window_id
+                    in (sessao.get("janelas_antes") or ())
+                    and janela.area >= 500 * 350
+                    and eh_janela_rustdesk(
+                        janela,
+                        self._processo_rustdesk_esperado(),
+                    )
+                ):
+                    sessao["principal_provavel_id"] = (
+                        janela.window_id
+                    )
+                    break
+        if escolhida is None and len(candidatas) > 1:
+            # Duas genéricas grandes depois do clique: a que
+            # surgiu primeiro é a principal, a posterior é a
+            # sessão. Surgiram na mesma varredura = ambíguo.
+            genericas = [
+                j for j in candidatas
+                if titulo_generico(j, sessao["peer_id"])
+                and eh_janela_rustdesk(
+                    j, self._processo_rustdesk_esperado()
+                )
+            ]
+            if len(genericas) == len(candidatas):
+                ordenadas = sorted(
+                    genericas,
+                    key=lambda j: vistas_em.get(
+                        j.window_id, agora_log
+                    ),
+                )
+                if (
+                    vistas_em.get(ordenadas[0].window_id)
+                    < vistas_em.get(ordenadas[-1].window_id)
+                ):
+                    sessao["principal_provavel_id"] = (
+                        ordenadas[0].window_id
+                    )
+                    conhecidas.add(ordenadas[0].window_id)
+                    escolhida = ordenadas[-1]
+                    _log_encaixe(
+                        f"sessão {connection_id}: duas janelas "
+                        "genéricas após o clique; a primeira "
+                        f"({ordenadas[0].window_id}) é a "
+                        "principal, a posterior "
+                        f"({escolhida.window_id}) é a sessão"
+                    )
         if escolhida is not None:
             if (
                 titulo_generico(escolhida, sessao["peer_id"])
                 and eh_janela_rustdesk(
                     escolhida, self._processo_rustdesk_esperado()
                 )
-                and sessao.get("principal_provavel_id") is None
                 and sessao.get("estado_conexao") == "aguardando"
-                and not any(
-                    j.window_id in conhecidas
-                    and j.area >= 500 * 350
-                    and eh_janela_rustdesk(
-                        j, self._processo_rustdesk_esperado()
-                    )
-                    for j, _c, _m in avaliacoes
-                )
+                and sessao.get("principal_provavel_id") is None
             ):
-                # Snapshot vazio e esta é a primeira janela
-                # genérica grande vista: é a principal que abriu
-                # junto com o clique, não a sessão (que só existe
-                # depois da autorização). Registra e continua
-                # aguardando a janela posterior — nunca encaixa
-                # a principal. (Evidência do log real: snapshot
-                # [], principal 912x713 título 'rustdesk'.)
-                sessao["principal_provavel_id"] = (
-                    escolhida.window_id
-                )
-                conhecidas.add(escolhida.window_id)
-                sessao["snapshot_janelas_realizado"] = True
-                _log_encaixe(
-                    f"sessão {connection_id}: janela "
-                    f"{escolhida.window_id} é a primeira genérica "
-                    "vista após o clique: principal provável, "
-                    "não encaixar; aguardando a da sessão"
-                )
-                return None
-            return escolhida
-        # Nenhuma candidata segura: aprende a janela principal.
-        # Principal e sessão têm o mesmo título genérico/classe/
-        # pid; a principal é a grande genérica vista primeiro
-        # (no snapshot ou nas primeiras varreduras, antes da
-        # autorização). Registrando ela como conhecida, a janela
-        # que surgir depois é a da sessão. Se principal e sessão
-        # surgirem juntas na mesma varredura (ambíguas), registra
-        # só a primeira vista e a próxima varredura decide.
-        if sessao.get("principal_provavel_id") is None:
-            for janela, eh_candidata, motivo in avaliacoes:
-                if janela.window_id in conhecidas:
-                    continue
-                if janela.window_id in excluir:
-                    continue
-                if janela.area < 500 * 350:
-                    continue
-                if not eh_janela_rustdesk(
-                    janela, self._processo_rustdesk_esperado()
+                # Sem principal pré-existente, esta janela única
+                # pós-clique é a sessão. Espera o IPC connected
+                # por um instante (se uma segunda janela surgir,
+                # a ordem decide); passado o prazo, encaixa
+                # mesmo aguardando — mas só se for filha do
+                # processo que o Maxcast lançou. Sem essa
+                # evidência, espera o connected.
+                if (
+                    sessao.get("janela_sessao_provavel_id")
+                    != escolhida.window_id
                 ):
-                    continue
-                if "diálogo" in motivo or "utilitário" in motivo:
-                    continue
-                # Só aprende como principal janela genérica ou
-                # candidata ambígua; janela com código/nome do
-                # cliente nunca vira "principal".
-                generica = not eh_candidata or (
-                    len(candidatas) > 1
-                    and janela in candidatas
+                    sessao["janela_sessao_provavel_id"] = (
+                        escolhida.window_id
+                    )
+                    sessao["janela_provavel_desde"] = (
+                        vistas_em.get(
+                            escolhida.window_id, agora_log
+                        )
+                    )
+                    _log_encaixe(
+                        f"sessão {connection_id}: janela "
+                        f"{escolhida.window_id} é a única "
+                        "genérica após o clique (sem principal "
+                        "pré-existente): sessão provável, "
+                        "aguardando connected para encaixar"
+                    )
+                desde = sessao.get("janela_provavel_desde")
+                filha = (
+                    getattr(escolhida, "ppid", None) is not None
+                    and int(escolhida.ppid) == os.getpid()
                 )
-                if not generica:
-                    continue
-                sessao["principal_provavel_id"] = janela.window_id
-                conhecidas.add(janela.window_id)
-                sessao["snapshot_janelas_realizado"] = True
+                if not filha or (
+                    desde is not None
+                    and agora_log - desde
+                    < ESPERA_CONNECTED_JANELA_UNICA
+                ):
+                    return None
                 _log_encaixe(
-                    f"sessão {connection_id}: janela "
-                    f"{janela.window_id} registrada como "
-                    "principal provável (vista primeiro); "
-                    "aguardando janela posterior da sessão"
+                    f"sessão {connection_id}: connected não "
+                    "chegou no prazo e a janela única é filha "
+                    "do Maxcast: encaixando a sessão provável "
+                    f"{escolhida.window_id}"
                 )
-                break
+            sessao["janela_sessao_provavel_id"] = None
+            sessao["janela_provavel_desde"] = None
+            return escolhida
         return None
 
     def _detectar_janelas_sessoes(self, forcar=False,
@@ -837,10 +895,14 @@ class MainWindow(QMainWindow):
             "snapshot_janelas_realizado": bool(
                 snapshot_janelas_realizado or janelas_antes
             ),
-            # Janelas já vistas nas varreduras (principal
-            # provável incluída); a da sessão é a posterior.
+            # Janelas conhecidas de antes do clique; a principal
+            # provável só pode ser uma delas. A genérica única
+            # que surge depois do clique é sessão provável.
             "janelas_conhecidas": set(janelas_antes or ()),
             "principal_provavel_id": None,
+            "janela_sessao_provavel_id": None,
+            "janela_provavel_desde": None,
+            "janelas_vistas_em": {},
             "deteccao_deadline": (
                 datetime.now() + TIMEOUT_DETECCAO_JANELA
             ),

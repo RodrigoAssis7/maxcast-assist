@@ -165,7 +165,9 @@ class TestReparentVerificado(unittest.TestCase):
         ok = gerenciador._reparent_x11(lib, 1, 555, 777, 800, 600)
         self.assertTrue(ok)
         self.assertEqual(lib.pai, 777)
-        self.assertIn("unmap", lib.chamadas)
+        # Sem desmapear: unmap marcava a janela como oculta/
+        # inativa e travava clique/pintura/conexão.
+        self.assertNotIn("unmap", lib.chamadas)
         self.assertIn(("reparent", 777), lib.chamadas)
 
     def test_reparent_recusado_restaura_na_area_de_trabalho(self):

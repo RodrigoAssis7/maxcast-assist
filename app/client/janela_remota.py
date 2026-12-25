@@ -1579,9 +1579,10 @@ class GerenciadorJanelaRemota:
                       largura, altura):
         """Reparenta a janela para dentro da área e verifica.
 
-        Desmapeia antes (o gerenciador de janelas solta a janela),
-        tira as decorações via _MOTIF_WM_HINTS, reparenta,
-        redimensiona para a área e remapeia. Só devolve True se o
+        Tira as decorações via _MOTIF_WM_HINTS e reparenta
+        direto, sem desmapear (desmapear marcava a janela como
+        oculta/inativa para o GTK/Flutter), redimensiona para a
+        área e mapeia/levanta. Só devolve True se o
         pai confirmado no X11 for a área; se o gerenciador
         recusar/devolver, restaura a janela na área de trabalho.
         """
@@ -1603,12 +1604,16 @@ class GerenciadorJanelaRemota:
                 lib, display, janela_id, area_id=pai_id
             )
             return True
-        # Sem decorações e sem limites de tamanho, antes de
-        # desmapear/reparentar.
+        # Sem decorações e sem limites de tamanho. Reparent
+        # DIRETO, sem desmapear antes: o XUnmapWindow fazia o
+        # gerenciador marcar a janela como withdrawn/hidden e
+        # o GTK/Flutter se considerar oculto/inativo — clique
+        # morto, imagem congelada e, encaixando cedo, conexão
+        # presa em "Conectando..." (relatos reais 25/12). A
+        # janela entra mapeada e ativa na área.
         self._sem_decoracoes_x11(lib, display, janela_id)
-        lib.XUnmapWindow(display, janela_id)
-        lib.XFlush(display)
         lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
+        lib.XFlush(display)
         real = self._ajustar_geometria_x11(
             lib, display, janela_id, largura, altura
         )

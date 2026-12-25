@@ -115,7 +115,8 @@ class TestDeteccaoSemIPC(unittest.TestCase):
 
     def abrir_janela_sessao(self, titulo="NOTEBOOK-01"):
         janela = JanelaRemota(
-            20, 50, titulo, "rustdesk", 1400, 900
+            20, 50, titulo, "rustdesk", 1400, 900,
+            ppid=os.getpid(),
         )
         self.gerenciador.janelas.append(janela)
         self.gerenciador.existentes.add(20)
@@ -140,11 +141,22 @@ class TestDeteccaoSemIPC(unittest.TestCase):
         # Continua no Dashboard até a tela abrir.
         self.assertEqual(self.window.pages.currentIndex(), 0)
 
+    def vencer_reserva_sem_ipc(self, connection_id):
+        # Sem IPC connected, encaixa só na reserva de 30s
+        # (encaixar durante a autorização travava a conexão).
+        self.window._detectar_janelas_sessoes()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.assertFalse(sessao["encaixada"])
+        sessao["janela_provavel_desde"] = (
+            datetime.now() - timedelta(seconds=31)
+        )
+        self.window._detectar_janelas_sessoes()
+
     def test_deteccao_sem_ipc_encaixa_e_registra_atendimento(self):
         connection_id = self.conectar_ui()
         # Título real pode ser o nome do computador, sem o código.
         self.abrir_janela_sessao()
-        self.window._detectar_janelas_sessoes()
+        self.vencer_reserva_sem_ipc(connection_id)
 
         sessao = self.window.sessoes_ativas[connection_id]
         self.assertEqual(sessao["estado_conexao"], "conectada")
@@ -191,7 +203,7 @@ class TestDeteccaoSemIPC(unittest.TestCase):
     def test_fechar_janela_finaliza_sem_ipc(self):
         connection_id = self.conectar_ui()
         self.abrir_janela_sessao()
-        self.window._detectar_janelas_sessoes()
+        self.vencer_reserva_sem_ipc(connection_id)
         # Cliente/usuário fecha a janela da sessão.
         self.gerenciador.janelas = [
             j for j in self.gerenciador.janelas
@@ -215,7 +227,7 @@ class TestDeteccaoSemIPC(unittest.TestCase):
         )
         connection_id = self.conectar_ui()
         self.abrir_janela_sessao()
-        self.window._detectar_janelas_sessoes()
+        self.vencer_reserva_sem_ipc(connection_id)
 
         sessao = self.window.sessoes_ativas[connection_id]
         self.assertEqual(sessao["estado_conexao"], "conectada")

@@ -199,10 +199,11 @@ class TestVarreduraRepetida(unittest.TestCase):
         self.assertTrue(sessao["encaixada"])
         self.assertEqual(sessao["janela"].window_id, 10)
 
-    def test_authorization_pending_encaixa_na_hora(self):
-        # Foto/log reais: com espera de 30s pelo connected, a
-        # sessão abria separada e só encaixava ~1 minuto depois.
-        # authorization_pending já prova a sessão: encaixa já.
+    def test_authorization_pending_nao_encaixa_connected_encaixa(self):
+        # Relato real: encaixar durante a autorização/senha
+        # travou a conexão em "Conectando..." por 1m35 mesmo
+        # aceitando no outro PC. Pending não encaixa; a janela
+        # fica separada para a senha e encaixa no connected.
         connection_id = self.conectar_ui()
         sessao = self.window.sessoes_ativas[connection_id]
         self.gerenciador.janelas = [janela_generica(10)]
@@ -213,28 +214,64 @@ class TestVarreduraRepetida(unittest.TestCase):
             connection_id=4242,
             peer_id="987654321",
         ))
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(sessao["estado_conexao"], "aguardando")
+        # Varreduras durante a autorização também não encaixam.
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+        # Connected confirma a autenticação: encaixa na hora.
+        self.window.processar_evento_ipc(EventoIPC(
+            event="connected",
+            connection_id=4242,
+            peer_id="987654321",
+        ))
         self.assertTrue(sessao["encaixada"])
         self.assertEqual(sessao["janela"].window_id, 10)
-        # Subtítulo acompanha o estado real sem trocar de aba.
         self.assertIn(
             "dentro do Maxcast Assist",
             self.window.page_description.text(),
         )
 
-    def test_espera_sem_connected_e_curta(self):
+    def test_reserva_sem_connected_e_30s(self):
+        # Reserva só se o connected não chegar: 30s foi o
+        # encaixe tardio que completou a conexão no teste real;
+        # 3s travou em "Conectando...".
         from app.ui.main import ESPERA_CONNECTED_JANELA_UNICA
-        self.assertLessEqual(
-            ESPERA_CONNECTED_JANELA_UNICA.total_seconds(), 3
+        self.assertEqual(
+            ESPERA_CONNECTED_JANELA_UNICA.total_seconds(), 30
         )
         connection_id = self.conectar_ui()
         sessao = self.window.sessoes_ativas[connection_id]
         self.gerenciador.janelas = [janela_generica(10)]
         self.window._detectar_janelas_sessoes()
         sessao["janela_provavel_desde"] = (
-            datetime.now() - timedelta(seconds=4)
+            datetime.now() - timedelta(seconds=10)
+        )
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+        sessao["janela_provavel_desde"] = (
+            datetime.now() - timedelta(seconds=31)
         )
         self.window._detectar_janelas_sessoes()
         self.assertTrue(sessao["encaixada"])
+
+    def test_janela_provavel_sumiu_encerra_sessao(self):
+        # Desconectou pelo outro PC ainda em "Conectando...":
+        # sem IPC disconnected (só vem autenticado), a janela
+        # provável que some encerra aba e para o cronômetro.
+        connection_id = self.conectar_ui()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.gerenciador.janelas = [janela_generica(10)]
+        self.window._detectar_janelas_sessoes()
+        self.assertEqual(sessao["janela_sessao_provavel_id"], 10)
+        self.gerenciador.janelas = []
+        self.window._verificar_janelas_sessoes()
+        self.assertNotIn(
+            connection_id, self.window.sessoes_ativas
+        )
+        self.assertEqual(
+            self.window.barra_sessoes.quantidade(), 0
+        )
 
     def test_duas_genericas_mesma_varredura_nao_encaixa(self):
         connection_id = self.conectar_ui()
@@ -260,7 +297,7 @@ class TestVarreduraRepetida(unittest.TestCase):
         self.gerenciador.janelas.append(
             janela_generica(30, 1300, 850)
         )
-        self.window._detectar_janelas_sessoes()
+        self.window._confirmar_sessao(segunda)
         sessao_segunda = self.window.sessoes_ativas[segunda]
         self.assertTrue(sessao_segunda["encaixada"])
         self.assertEqual(sessao_segunda["janela"].window_id, 30)
@@ -275,6 +312,9 @@ class TestVarreduraRepetida(unittest.TestCase):
             janela_generica(20, 1400, 900)
         )
         self.window._detectar_janelas_sessoes()
+        # Autorizando: não encaixa ainda.
+        self.assertFalse(sessao["encaixada"])
+        self.window._confirmar_sessao(connection_id)
         self.assertTrue(sessao["encaixada"])
         self.assertEqual(sessao["janela"].window_id, 20)
         self.assertEqual(sessao["principal_provavel_id"], 10)
@@ -321,6 +361,11 @@ class TestVarreduraRepetida(unittest.TestCase):
             janela_generica(20, 1400, 900)
         )
         self.window._detectar_janelas_sessoes()
+        sessao_primeira = self.window.sessoes_ativas[primeira]
+        sessao_primeira["janela_provavel_desde"] = (
+            datetime.now() - timedelta(seconds=31)
+        )
+        self.window._detectar_janelas_sessoes()
         pagina_primeira = (
             self.window.sessoes_ativas[primeira]["pagina"]
         )
@@ -334,6 +379,12 @@ class TestVarreduraRepetida(unittest.TestCase):
         )
         self.window._detectar_janelas_sessoes()
         sessao_segunda = self.window.sessoes_ativas[segunda]
+        sessao_segunda["janela_provavel_desde"] = (
+            datetime.now() - timedelta(seconds=31)
+        )
+        # Técnico voltou para a aba da primeira sessão.
+        self.window.selecionar_sessao(primeira)
+        self.window._detectar_janelas_sessoes()
         self.assertTrue(sessao_segunda["encaixada"])
         self.assertEqual(sessao_segunda["janela"].window_id, 30)
         # Técnico continua na aba que estava usando.

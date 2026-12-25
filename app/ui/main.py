@@ -45,17 +45,20 @@ TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 # separada nesse fluxo (a "principal" vista nas screenshots era
 # o RustDesk dentro da área de trabalho remota). A única janela
 # genérica grande que surge depois do clique, filha do processo
-# que o Maxcast lançou, É a sessão. Ela só espera um pouco pelo
-# IPC connected antes de encaixar; se uma segunda janela
-# grande surgir nesse meio-tempo, a ordem de surgimento decide
-# e a ambiguidade real não encaixa. A espera é só de
-# estabilidade (foto real 25/12: com 30s, a sessão abriu em
-# janela separada e só encaixou cerca de um minuto depois,
-# porque o connected não disparou o encaixe nesse fluxo).
-# Geometria já corrigida: encaixar cedo, ainda no
-# "Conectando...", não quebra mais a pintura. E o IPC
-# authorization_pending/connected dispensa até essa espera.
-ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=3)
+# que o Maxcast lançou, É a sessão.
+#
+# Mas encaixar DURANTE a autorização/senha trava a conexão:
+# com encaixe aos 3s (ou no authorization_pending), o Rodrigo
+# passou da senha e ficou preso em "Conectando..." por mais de
+# 1m35, mesmo aceitando no outro PC, e desconectar lá não
+# atualizou nada aqui. Com encaixe tardio (30s), a conexão
+# completava e a área de trabalho remota aparecia. Então:
+# durante a autorização a janela fica separada (senha/aceite
+# acontecem nela, como sempre funcionou) e encaixa NA HORA que
+# o IPC connected confirma a autenticação. Esta espera é só a
+# reserva para o caso de o connected não chegar: passado o
+# prazo, encaixa mesmo assim, como no teste que funcionou.
+ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=30)
 
 from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, Signal, QLockFile, QTimer
@@ -610,20 +613,18 @@ class MainWindow(QMainWindow):
                     )
         if escolhida is not None:
             if (
-                titulo_generico(escolhida, sessao["peer_id"])
-                and eh_janela_rustdesk(
-                    escolhida, self._processo_rustdesk_esperado()
-                )
-                and sessao.get("estado_conexao") == "aguardando"
-                and sessao.get("principal_provavel_id") is None
+                sessao.get("estado_conexao") == "aguardando"
+                and not forcar
+                and not sessao.get("teste")
             ):
-                # Sem principal pré-existente, esta janela única
-                # pós-clique é a sessão. Espera o IPC connected
-                # por um instante (se uma segunda janela surgir,
-                # a ordem decide); passado o prazo, encaixa
-                # mesmo aguardando — mas só se for filha do
-                # processo que o Maxcast lançou. Sem essa
-                # evidência, espera o connected.
+                # Ainda autorizando/digitando senha: NÃO encaixa.
+                # Encaixar nessa fase (desmapear/reparentar/focar)
+                # travou a conexão em "Conectando..." no teste
+                # real, mesmo aceitando no outro PC. A janela
+                # fica separada e utilizável; encaixa na hora do
+                # IPC connected. Só a reserva abaixo encaixa sem
+                # connected, e só com evidência forte (filha do
+                # processo que o Maxcast lançou).
                 if (
                     sessao.get("janela_sessao_provavel_id")
                     != escolhida.window_id
@@ -638,41 +639,27 @@ class MainWindow(QMainWindow):
                     )
                     _log_encaixe(
                         f"sessão {connection_id}: janela "
-                        f"{escolhida.window_id} é a única "
-                        "genérica após o clique (sem principal "
-                        "pré-existente): sessão provável, "
-                        "aguardando connected para encaixar"
+                        f"{escolhida.window_id} é a sessão "
+                        "provável; aguardando o IPC connected "
+                        "para encaixar (não encaixa durante a "
+                        "autorização/senha)"
                     )
                 desde = sessao.get("janela_provavel_desde")
                 filha = (
                     getattr(escolhida, "ppid", None) is not None
                     and int(escolhida.ppid) == os.getpid()
                 )
-                # authorization_pending já prova que esta janela
-                # única é a sessão em andamento: encaixa já, sem
-                # esperar connected nem prazo de estabilidade.
-                pendente_ipc = bool(
-                    sessao.get("ipc_autorizacao_pendente")
-                )
-                if not pendente_ipc and (
-                    not filha
-                    or (
-                        desde is not None
-                        and agora_log - desde
-                        < ESPERA_CONNECTED_JANELA_UNICA
-                    )
+                if not filha or (
+                    desde is not None
+                    and agora_log - desde
+                    < ESPERA_CONNECTED_JANELA_UNICA
                 ):
                     return None
                 _log_encaixe(
-                    f"sessão {connection_id}: "
-                    + (
-                        "authorization_pending recebido; "
-                        if pendente_ipc else
-                        "janela única estável e filha do "
-                        "Maxcast; "
-                    )
-                    + "encaixando a sessão provável "
-                    f"{escolhida.window_id}"
+                    f"sessão {connection_id}: connected não "
+                    "chegou no prazo de reserva e a janela é "
+                    "filha do Maxcast; encaixando a sessão "
+                    f"provável {escolhida.window_id}"
                 )
             sessao["janela_sessao_provavel_id"] = None
             sessao["janela_provavel_desde"] = None
@@ -747,6 +734,16 @@ class MainWindow(QMainWindow):
             pagina.definir_pode_encerrar(True)
 
     def processar_evento_ipc(self, evento):
+        # Todo evento IPC no log com horário (o registrar já
+        # carimba): o próximo teste real prova o que chega e
+        # quando — pending, connected e disconnected.
+        _log_encaixe(
+            f"evento IPC recebido: {evento.event} "
+            f"(conexão {evento.connection_id}, "
+            f"peer={evento.peer_id}, "
+            f"window_id={evento.window_id}, "
+            f"pid={evento.process_id})"
+        )
         if evento.event == "authorization_pending":
             self._sessoes_pendentes[evento.connection_id] = evento
             existente = self._encontrar_sessao(
@@ -776,17 +773,15 @@ class MainWindow(QMainWindow):
                     existente, evento.peer_name,
                     evento.peer_platform, evento.peer_id,
                 )
-                # Pendente já é evidência da sessão: procura e
-                # encaixa a janela agora, em vez de esperar o
-                # connected (que nesse fluxo pode demorar/não
-                # disparar) ou o prazo de estabilidade.
+                # Pendente NÃO encaixa: encaixar durante a
+                # autorização/senha travou a conexão em
+                # "Conectando..." no teste real. A janela fica
+                # separada para aceitar/digitar a senha; o
+                # encaixe acontece na hora do connected.
                 _log_encaixe(
-                    "evento IPC authorization_pending recebido "
-                    f"(conexão {evento.connection_id}); "
-                    "procurando a janela para encaixar já"
-                )
-                self._detectar_janelas_sessoes(
-                    connection_id_alvo=existente
+                    "authorization_pending: sessão aguardando "
+                    "autorização; janela segue separada até o "
+                    "connected"
                 )
             mensagem = "Aguardando autorização do dispositivo..."
             if hasattr(self, "connection_feedback"):
@@ -1470,6 +1465,20 @@ class MainWindow(QMainWindow):
                     self.atualizar_dados_interface()
                 continue
             janela = sessao.get("janela")
+            provavel_id = sessao.get(
+                "janela_sessao_provavel_id"
+            )
+            if janela is None and provavel_id:
+                # Sessão ainda em "Conectando..."/autorização,
+                # com a janela separada conhecida: se ela sumiu
+                # (desconectou/recusou do outro lado, fechou o
+                # RustDesk), a sessão acabou mesmo sem IPC
+                # disconnected — ele só vem para sessão já
+                # autenticada. Sem isto a aba ficava congelada
+                # e o cronômetro contando (relato real 25/12).
+                janela = JanelaRemota(
+                    int(provavel_id), 0, "", ""
+                )
             if janela is None:
                 continue
             try:
@@ -1477,6 +1486,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 continue
             if not existe:
+                _log_encaixe(
+                    f"sessão {connection_id}: janela "
+                    f"{janela.window_id} sumiu; encerrando aba "
+                    "e atendimento (desconexão externa)"
+                )
                 if sessao.get("atendimento_iniciado"):
                     self.banco_atendimentos.finalizar_atendimento(
                         connection_id

@@ -36,6 +36,14 @@ class JanelaRemota:
     altura: int = 0
     classe: str = ""
     tipo: str = ""
+    x: int = 0
+    y: int = 0
+    # X11: 0=unmapped, 1=unviewable, 2=viewable. None = não sei
+    # (Windows/dublês antigos), não bloqueia sozinho.
+    map_state: int | None = None
+    override_redirect: bool = False
+    pai_id: int | None = None
+    ppid: int | None = None
 
     @property
     def area(self):
@@ -159,25 +167,36 @@ def titulo_generico(janela, peer_id=""):
         and not tem_codigo
 
 
+def _relacionada_rustdesk(janela, pids_rustdesk, processo_esperado=""):
+    """Pid igual/filho de um processo RustDesk conhecido."""
+    if eh_janela_rustdesk(janela, processo_esperado):
+        return True
+    if janela.pid and int(janela.pid) in pids_rustdesk:
+        return True
+    ppid = getattr(janela, "ppid", None)
+    return bool(ppid and int(ppid) in pids_rustdesk)
+
+
 def avaliar_janelas_sessao(janelas, peer_id="", excluir_ids=(),
                            ids_antes=(), processo_esperado="",
                            ids_conhecidas=(),
-                           snapshot_realizado=False):
-    """Avalia as janelas do RustDesk e explica cada descarte.
+                           snapshot_realizado=False,
+                           conectado=False, pid_proprio=None):
+    """Avalia janelas top-level e explica cada descarte relevante.
 
-    Devolve ``(candidatas, avaliacoes)``: candidatas da mais
-    provável para a menos e, para cada janela do RustDesk vista,
-    ``(janela, eh_candidata, motivo)`` — é o que vai para o log
-    de diagnóstico de cada varredura.
-
-    ``snapshot_realizado`` distingue "fotografei antes do clique
-    e não havia janela nenhuma" (snapshot vazio, caso real do
-    Rodrigo: o RustDesk só abriu depois do clique) de "não sei o
-    que havia antes". Sem isso, snapshot vazio fazia nenhuma
-    janela genérica ser considerada nova e a sessão nunca era
-    candidata. ``ids_conhecidas`` são as janelas já vistas nas
-    varreduras anteriores desta sessão (a principal provável):
-    candidata genérica é a que aparece DEPOIS delas.
+    Devolve ``(candidatas, avaliacoes)``. A avaliação NÃO filtra
+    só por processo/classe "rustdesk": no log real de 25/12/2026
+    só apareciam a principal 912x713 e uma auxiliar 10x10, mas a
+    screenshot mostrava também a janela da sessão — ela pertence
+    a outro processo/classe (filho Flutter) ou tem título só com
+    o código, e era descartada antes de ser vista. Por isso toda
+    janela grande entra na avaliação/log, e uma janela normal
+    grande que surge depois do clique pode ser a sessão, com
+    salvaguardas: nunca a do próprio Maxcast, nunca diálogo,
+    nunca janela já conhecida de antes do clique, e janela sem
+    nenhuma relação com o RustDesk só vira candidata depois que
+    o IPC confirmou ``connected`` (e, se houver duas assim,
+    ``selecionar_candidata`` trata como ambíguo e não encaixa).
     """
     excluir = {int(i) for i in excluir_ids if i}
     conhecidas = {int(i) for i in ids_antes if i} | {
@@ -185,22 +204,43 @@ def avaliar_janelas_sessao(janelas, peer_id="", excluir_ids=(),
     }
     snapshot = bool(snapshot_realizado or ids_antes)
     codigo = re.sub(r"\D", "", str(peer_id or ""))
+    pids_rustdesk = {
+        int(j.pid) for j in janelas
+        if j.pid and eh_janela_rustdesk(j, processo_esperado)
+    }
     pontuadas = []
     avaliacoes = []
+    grandes_rustdesk = []
     for janela in janelas:
-        if not eh_janela_rustdesk(janela, processo_esperado):
+        rustdesk = eh_janela_rustdesk(janela, processo_esperado)
+        grande = janela.largura >= 400 and janela.altura >= 300
+        if not rustdesk and not grande:
             continue
         digitos_titulo = re.sub(r"\D", "", janela.titulo or "")
         tem_codigo = bool(codigo) and codigo in digitos_titulo
         nova = snapshot and janela.window_id not in conhecidas
         tipo = _normalizar(getattr(janela, "tipo", ""))
+        relacionada = _relacionada_rustdesk(
+            janela, pids_rustdesk, processo_esperado
+        )
+        if rustdesk and grande:
+            grandes_rustdesk.append(janela)
         if janela.window_id in excluir:
             avaliacoes.append((
                 janela, False, "já é a janela de outra sessão",
             ))
             continue
-        # Diálogos/utilitários do RustDesk (autenticação, avisos)
-        # nunca são a tela da sessão.
+        if (
+            pid_proprio and janela.pid
+            and int(janela.pid) == int(pid_proprio)
+        ) or (
+            not rustdesk
+            and _normalizar(janela.titulo) == "maxcast assist"
+        ):
+            avaliacoes.append((
+                janela, False, "janela do próprio Maxcast",
+            ))
+            continue
         if any(
             marca in tipo
             for marca in ("dialog", "utility", "splash", "dock")
@@ -210,50 +250,97 @@ def avaliar_janelas_sessao(janelas, peer_id="", excluir_ids=(),
                 f"diálogo/utilitário (tipo {janela.tipo!r})",
             ))
             continue
-        # Título genérico ("rustdesk" seco ou vazio) é o caso real
-        # da janela de sessão E da janela principal: mesmo título,
-        # mesma classe, mesmo pid. O que distingue é a ordem: a
-        # principal já existia no snapshot ou foi a primeira
-        # vista nas varreduras; a da sessão aparece depois,
-        # normalmente após a autorização do cliente.
-        if titulo_generico(janela, peer_id):
-            if janela.area < 500 * 350:
+        map_state = getattr(janela, "map_state", None)
+        if map_state is not None and int(map_state) != 2:
+            avaliacoes.append((
+                janela, False,
+                f"não mapeada/visível (map_state={map_state})",
+            ))
+            continue
+        if (
+            getattr(janela, "override_redirect", False)
+            and not rustdesk and not tem_codigo
+        ):
+            avaliacoes.append((
+                janela, False,
+                "override-redirect sem relação com o RustDesk",
+            ))
+            continue
+        if not grande or (
+            rustdesk and titulo_generico(janela, peer_id)
+            and janela.area < 500 * 350
+        ):
+            avaliacoes.append((
+                janela, False,
+                "pequena demais para ser a tela remota "
+                "(auxiliar/diálogo)",
+            ))
+            continue
+        if snapshot and not nova:
+            # Conhecida desde antes do clique/primeiras varreduras.
+            # Reutilização da mesma janela pela sessão só é aceita
+            # com evidência forte (código no título + connected) e
+            # sendo a única grande do RustDesk: sem isso, a
+            # conhecida é a principal e encaixar seria roubar a
+            # janela errada (a screenshot real mostra principal e
+            # sessão separadas ao mesmo tempo).
+            if tem_codigo and conectado:
+                pontuadas.append((12, janela))
                 avaliacoes.append((
-                    janela, False,
-                    "título genérico e pequena demais para ser "
-                    "a tela remota (auxiliar/diálogo)",
+                    janela, True,
+                    "candidata conhecida com código no título "
+                    "após connected (reutilização da janela)",
                 ))
-                continue
-            if not snapshot:
-                avaliacoes.append((
-                    janela, False,
-                    "título genérico sem snapshot de antes do "
-                    "clique: pode ser a janela principal",
-                ))
-                continue
-            if not nova:
+            elif rustdesk and titulo_generico(janela, peer_id):
                 avaliacoes.append((
                     janela, False,
                     "título genérico já conhecida desde o clique/"
                     "primeiras varreduras: principal provável, "
                     "não encaixar",
                 ))
-                continue
+            else:
+                avaliacoes.append((
+                    janela, False,
+                    "já existia antes do clique (conhecida)",
+                ))
+            continue
+        if not snapshot and not tem_codigo and (
+            titulo_generico(janela, peer_id) or not relacionada
+        ):
+            avaliacoes.append((
+                janela, False,
+                "sem snapshot de antes do clique: não dá para "
+                "saber se surgiu com a sessão",
+            ))
+            continue
+        if not relacionada and not tem_codigo and not conectado:
+            avaliacoes.append((
+                janela, False,
+                "janela grande nova sem relação com o RustDesk; "
+                "aguardando IPC connected para considerar",
+            ))
+            continue
         pontos = 2
         if tem_codigo:
+            pontos += 8
+        if rustdesk:
+            pontos += 6
+        elif relacionada:
             pontos += 5
-        if nova:
-            pontos += 4
         if janela.area >= 800 * 500:
             pontos += 3
-        elif janela.area >= 400 * 300:
+        elif grande:
+            pontos += 1
+        if "normal" in tipo:
             pontos += 1
         pontuadas.append((pontos, janela))
         avaliacoes.append((
             janela, True,
-            "candidata"
+            "candidata nova desde o clique"
             + (" com código no título" if tem_codigo else "")
-            + (" nova desde o clique" if nova else "")
+            + (" do RustDesk" if rustdesk else
+               " de processo filho/relacionado" if relacionada
+               else " de outro processo após connected")
             + f" ({pontos} pontos)",
         ))
     pontuadas.sort(key=lambda item: item[0], reverse=True)
@@ -262,11 +349,13 @@ def avaliar_janelas_sessao(janelas, peer_id="", excluir_ids=(),
 
 def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
                       ids_antes=(), processo_esperado="",
-                      ids_conhecidas=(), snapshot_realizado=False):
+                      ids_conhecidas=(), snapshot_realizado=False,
+                      conectado=False, pid_proprio=None):
     """Janelas que podem ser a sessão, da mais provável para a menos."""
     candidatas, _avaliacoes = avaliar_janelas_sessao(
         janelas, peer_id, excluir_ids, ids_antes,
         processo_esperado, ids_conhecidas, snapshot_realizado,
+        conectado=conectado, pid_proprio=pid_proprio,
     )
     return candidatas
 
@@ -275,25 +364,40 @@ def selecionar_candidata(candidatas, peer_id="",
                          snapshot_realizado=False):
     """Escolhe entre candidatas já avaliadas, ou None se ambíguo.
 
-    Duas janelas genéricas grandes novas na mesma varredura são
-    ambíguas (principal + sessão surgiram juntas): não encaixa
-    nenhuma; quem chama registra a primeira vista como principal
-    provável e a próxima varredura enxerga só a outra como nova.
+    Ambiguidade real não encaixa: duas genéricas do RustDesk
+    juntas (principal + sessão) ou duas grandes novas sem
+    relação com o RustDesk. Uma candidata forte (código no
+    título ou processo/classe RustDesk) vence uma fraca.
     """
     if not candidatas:
         return None
     codigo = re.sub(r"\D", "", str(peer_id or ""))
-    if codigo and codigo in re.sub(
-        r"\D", "", candidatas[0].titulo or ""
+
+    def tem_codigo(janela):
+        return bool(codigo) and codigo in re.sub(
+            r"\D", "", janela.titulo or ""
+        )
+
+    if tem_codigo(candidatas[0]) and (
+        len(candidatas) == 1 or not tem_codigo(candidatas[1])
     ):
         return candidatas[0]
-    if len(candidatas) > 1 and all(
-        titulo_generico(j, peer_id) for j in candidatas[:2]
-    ):
-        return None
-    if snapshot_realizado:
-        return candidatas[0]
-    if len(candidatas) == 1:
+    if len(candidatas) > 1:
+        primeira, segunda = candidatas[:2]
+        if titulo_generico(primeira, peer_id) and titulo_generico(
+            segunda, peer_id
+        ):
+            return None
+        forte1 = eh_janela_rustdesk(primeira) or tem_codigo(primeira)
+        forte2 = eh_janela_rustdesk(segunda) or tem_codigo(segunda)
+        if forte1 and not forte2:
+            return primeira
+        if not forte1 and not forte2:
+            # Duas grandes novas de outro processo: ambíguo.
+            return None
+        if forte1 and forte2 and not snapshot_realizado:
+            return None
+    if snapshot_realizado or len(candidatas) == 1:
         return candidatas[0]
     return None
 
@@ -301,11 +405,13 @@ def selecionar_candidata(candidatas, peer_id="",
 def escolher_candidata_sessao(janelas, peer_id="", excluir_ids=(),
                               ids_antes=(), processo_esperado="",
                               ids_conhecidas=(),
-                              snapshot_realizado=False):
+                              snapshot_realizado=False,
+                              conectado=False, pid_proprio=None):
     """Melhor candidata, ou None se nada seguro."""
     candidatas = candidatas_sessao(
         janelas, peer_id, excluir_ids, ids_antes,
         processo_esperado, ids_conhecidas, snapshot_realizado,
+        conectado=conectado, pid_proprio=pid_proprio,
     )
     return selecionar_candidata(
         candidatas, peer_id,
@@ -367,7 +473,8 @@ class GerenciadorJanelaRemota:
                          ids_antes=(), processo_esperado="",
                          ids_conhecidas=(),
                          snapshot_realizado=False,
-                         forcar_log=False):
+                         forcar_log=False, conectado=False,
+                         pid_proprio=None):
         """Uma varredura da detecção ativa da janela da sessão.
 
         Loga TODA varredura (janelas vistas + motivo de cada
@@ -380,6 +487,9 @@ class GerenciadorJanelaRemota:
         candidatas, avaliacoes = avaliar_janelas_sessao(
             janelas, peer_id, excluir_ids, ids_antes,
             processo_esperado, ids_conhecidas, snapshot_realizado,
+            conectado=conectado,
+            pid_proprio=pid_proprio if pid_proprio is not None
+            else os.getpid(),
         )
         escolhida = selecionar_candidata(
             candidatas, peer_id,
@@ -390,10 +500,31 @@ class GerenciadorJanelaRemota:
         conhecidas = {int(i) for i in ids_antes if i} | {
             int(i) for i in ids_conhecidas if i
         }
+        # Sem spam: varredura idêntica à anterior não repete as
+        # linhas; só mudança, força ou resumo a cada 30s.
+        import time as _time
+
+        assinatura = (
+            tuple(
+                (j.window_id, j.largura, j.altura, c, m)
+                for j, c, m in avaliacoes
+            ),
+            escolhida.window_id if escolhida else None,
+            bool(conectado),
+        )
+        agora = _time.monotonic()
+        ultima = getattr(self, "_ultima_varredura_log", None)
+        if (
+            not forcar_log and ultima is not None
+            and ultima[0] == assinatura
+            and agora - ultima[1] < 30
+        ):
+            return escolhida
+        self._ultima_varredura_log = (assinatura, agora)
         _log(
             "varredura"
             + (" (forçada)" if forcar_log else "")
-            + f": {len(avaliacoes)} janela(s) do RustDesk, "
+            + f": {len(avaliacoes)} janela(s) grande(s)/RustDesk, "
             f"{len(candidatas)} candidata(s), escolhida="
             f"{escolhida.window_id if escolhida else None}, "
             f"snapshot_realizado={bool(snapshot_realizado)}, "
@@ -402,11 +533,16 @@ class GerenciadorJanelaRemota:
         for janela, eh_candidata, motivo in avaliacoes:
             _log(
                 f"  janela {janela.window_id} pid={janela.pid} "
+                f"ppid={getattr(janela, 'ppid', None)} "
                 f"titulo={janela.titulo!r} "
                 f"processo={janela.processo!r} "
                 f"classe={getattr(janela, 'classe', '')!r} "
                 f"tipo={getattr(janela, 'tipo', '')!r} "
-                f"{janela.largura}x{janela.altura} "
+                f"{janela.largura}x{janela.altura}"
+                f"+{getattr(janela, 'x', 0)}+{getattr(janela, 'y', 0)} "
+                f"map_state={getattr(janela, 'map_state', None)} "
+                f"override={getattr(janela, 'override_redirect', False)} "
+                f"pai={getattr(janela, 'pai_id', None)} "
                 f"nova={janela.window_id not in conhecidas} "
                 f"candidata={eh_candidata}: {motivo}"
             )
@@ -705,44 +841,144 @@ class GerenciadorJanelaRemota:
             raise
 
     def _janelas_x11_ctypes(self):
+        """Todas as janelas top-level do X11, sem filtrar processo.
+
+        Une ``_NET_CLIENT_LIST`` (janelas gerenciadas pelo WM),
+        filhos diretos da raiz e filhos desses (a janela cliente
+        dentro da moldura do WM), deduplicando. A enumeração
+        anterior só enxergava, na prática, a principal e uma
+        auxiliar do RustDesk; a janela da sessão (outro processo/
+        classe) sumia do diagnóstico.
+        """
         import ctypes
 
         lib, display = self._abrir_display()
         try:
             lib.XDefaultRootWindow.restype = ctypes.c_ulong
-            raiz = lib.XDefaultRootWindow(display)
-            janelas = []
-            pilha = [raiz]
+            raiz = int(lib.XDefaultRootWindow(display))
+            ids = []
             vistos = set()
-            while pilha:
-                atual = pilha.pop()
-                if atual in vistos:
-                    continue
-                vistos.add(atual)
-                filhos = self._filhos_x11(lib, display, atual)
-                pilha.extend(filhos)
-                if atual == raiz:
+
+            def adicionar(window_id):
+                window_id = int(window_id or 0)
+                if window_id and window_id != raiz \
+                        and window_id not in vistos:
+                    vistos.add(window_id)
+                    ids.append(window_id)
+
+            for window_id in self._propriedade_lista_x11(
+                lib, display, raiz, "_NET_CLIENT_LIST"
+            ):
+                adicionar(window_id)
+            filhos_raiz = self._filhos_x11(lib, display, raiz)
+            for window_id in filhos_raiz:
+                adicionar(window_id)
+            # Cliente dentro da moldura: filhos dos filhos da raiz
+            # e dos itens do _NET_CLIENT_LIST.
+            for window_id in list(ids):
+                for filho in self._filhos_x11(
+                    lib, display, window_id
+                ):
+                    adicionar(filho)
+            janelas = []
+            for atual in ids:
+                atributos = self._atributos_x11(
+                    lib, display, atual
+                )
+                if atributos is None:
                     continue
                 titulo = self._titulo_x11(lib, display, atual)
                 classe = self._classe_x11(lib, display, atual)
                 pid = self._pid_x11(lib, display, atual)
-                if titulo or classe or pid:
-                    largura, altura = self._tamanho_x11(
-                        lib, display, atual
-                    )
-                    janelas.append(JanelaRemota(
-                        window_id=int(atual),
-                        pid=pid,
-                        titulo=titulo,
-                        processo=self._processo_linux(pid),
-                        largura=largura,
-                        altura=altura,
-                        classe=classe,
-                        tipo=self._tipo_x11(lib, display, atual),
-                    ))
+                janelas.append(JanelaRemota(
+                    window_id=int(atual),
+                    pid=pid,
+                    titulo=titulo,
+                    processo=self._processo_linux(pid),
+                    largura=atributos["largura"],
+                    altura=atributos["altura"],
+                    classe=classe,
+                    tipo=self._tipo_x11(lib, display, atual),
+                    x=atributos["x"],
+                    y=atributos["y"],
+                    map_state=atributos["map_state"],
+                    override_redirect=atributos["override_redirect"],
+                    pai_id=self._pai_x11(lib, display, atual),
+                    ppid=self._ppid_linux(pid),
+                ))
             return janelas
         finally:
             lib.XCloseDisplay(display)
+
+    def _propriedade_lista_x11(self, lib, display, janela, nome):
+        import ctypes
+
+        lib.XInternAtom.restype = ctypes.c_ulong
+        atomo = lib.XInternAtom(display, nome.encode(), True)
+        if not atomo:
+            return []
+        tipo = ctypes.c_ulong()
+        formato = ctypes.c_int()
+        itens = ctypes.c_ulong()
+        restantes = ctypes.c_ulong()
+        dados = ctypes.c_void_p()
+        ok = lib.XGetWindowProperty(
+            display, int(janela), atomo, 0, 4096, False, 0,
+            ctypes.byref(tipo), ctypes.byref(formato),
+            ctypes.byref(itens), ctypes.byref(restantes),
+            ctypes.byref(dados),
+        )
+        if ok != 0 or not dados.value or formato.value != 32:
+            if dados.value:
+                lib.XFree(dados)
+            return []
+        try:
+            valores = ctypes.cast(
+                dados, ctypes.POINTER(ctypes.c_ulong)
+            )
+            return [int(valores[i]) for i in range(itens.value)]
+        finally:
+            lib.XFree(dados)
+
+    def _atributos_x11(self, lib, display, janela):
+        import ctypes
+
+        buffer = ctypes.create_string_buffer(256)
+        if not lib.XGetWindowAttributes(
+            display, int(janela), buffer
+        ):
+            return None
+        inteiros = ctypes.cast(
+            buffer, ctypes.POINTER(ctypes.c_int)
+        )
+        # XWindowAttributes (64 bits): x,y,width,height,
+        # border_width,depth, visual*, root, class, gravities,
+        # backing_store, backing_planes/pixel (ulong), save_under,
+        # map_installed, map_state, máscaras (long), override.
+        return {
+            "x": int(inteiros[0]),
+            "y": int(inteiros[1]),
+            "largura": max(int(inteiros[2]), 0),
+            "altura": max(int(inteiros[3]), 0),
+            "map_state": int(inteiros[23]),
+            "override_redirect": bool(inteiros[30]),
+        }
+
+    @staticmethod
+    def _ppid_linux(pid):
+        if not pid:
+            return None
+        try:
+            with open(
+                f"/proc/{int(pid)}/stat", encoding="utf-8"
+            ) as arq:
+                conteudo = arq.read()
+            # comm pode ter espaços/parênteses: ppid é o 2º campo
+            # depois do último ')'.
+            resto = conteudo.rsplit(")", 1)[1].split()
+            return int(resto[1])
+        except (OSError, IndexError, ValueError):
+            return None
 
     def _filhos_x11(self, lib, display, janela):
         import ctypes
@@ -870,16 +1106,25 @@ class GerenciadorJanelaRemota:
 
     def _janelas_xdotool(self):
         try:
-            saida = subprocess.run(
-                ["xdotool", "search", "--onlyvisible", "--name", "."],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
+            ids = []
+            for busca in (
+                ["search", "--onlyvisible", "--name", "."],
+                ["search", "--onlyvisible", "--class", ".*"],
+            ):
+                saida = subprocess.run(
+                    ["xdotool", *busca],
+                    capture_output=True, text=True, timeout=5,
+                    check=False,
+                )
+                for linha in saida.stdout.splitlines():
+                    if linha.strip() not in ids:
+                        ids.append(linha.strip())
         except (OSError, subprocess.TimeoutExpired) as erro:
             raise ErroEncaixe(
                 "Não foi possível listar as janelas do sistema."
             ) from erro
         janelas = []
-        for linha in saida.stdout.splitlines():
+        for linha in ids:
             try:
                 window_id = int(linha.strip())
             except ValueError:
@@ -887,9 +1132,27 @@ class GerenciadorJanelaRemota:
             titulo = self._xdotool(["getwindowname", str(window_id)])
             pid_texto = self._xdotool(["getwindowpid", str(window_id)])
             pid = int(pid_texto) if pid_texto.isdigit() else None
+            geometria = self._xdotool(
+                ["getwindowgeometry", str(window_id)]
+            )
+            largura = altura = x = y = 0
+            casamento = re.search(
+                r"Position: (-?\d+),(-?\d+).*?Geometry: (\d+)x(\d+)",
+                geometria, re.S,
+            )
+            if casamento:
+                x, y, largura, altura = (
+                    int(v) for v in casamento.groups()
+                )
             janelas.append(JanelaRemota(
                 window_id=window_id, pid=pid, titulo=titulo,
                 processo=self._processo_linux(pid),
+                largura=largura, altura=altura,
+                classe=self._xdotool(
+                    ["getwindowclassname", str(window_id)]
+                ),
+                x=x, y=y, map_state=2,
+                ppid=self._ppid_linux(pid),
             ))
         return janelas
 
@@ -905,18 +1168,10 @@ class GerenciadorJanelaRemota:
             return ""
 
     def _tamanho_x11(self, lib, display, janela):
-        import ctypes
-
-        atributos = ctypes.create_string_buffer(256)
-        if not lib.XGetWindowAttributes(
-            display, int(janela), atributos
-        ):
+        atributos = self._atributos_x11(lib, display, janela)
+        if atributos is None:
             return 0, 0
-        # XWindowAttributes começa com x, y, width, height (int).
-        valores = ctypes.cast(
-            atributos, ctypes.POINTER(ctypes.c_int * 4)
-        ).contents
-        return max(int(valores[2]), 0), max(int(valores[3]), 0)
+        return atributos["largura"], atributos["altura"]
 
     def _existe_x11(self, janela):
         import ctypes
@@ -1117,6 +1372,8 @@ class GerenciadorJanelaRemota:
                 processo=self._processo_windows(int(pid.value)),
                 largura=max(retangulo.right - retangulo.left, 0),
                 altura=max(retangulo.bottom - retangulo.top, 0),
+                x=int(retangulo.left), y=int(retangulo.top),
+                map_state=2,
             ))
             return True
 

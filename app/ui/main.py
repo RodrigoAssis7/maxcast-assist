@@ -231,6 +231,14 @@ class MainWindow(QMainWindow):
         ).stem
 
     def _snapshot_janelas_rustdesk(self):
+        """Fotografa TODAS as janelas grandes antes do clique.
+
+        A janela da sessão pode pertencer a outro processo/classe
+        (filho Flutter) e não parecer RustDesk; se o snapshot só
+        guardasse janelas RustDesk, uma janela grande qualquer já
+        aberta (navegador etc.) poderia ser confundida com a
+        sessão que surge depois. Conhecida = já existia.
+        """
         listar = getattr(self.gerenciador_janela, "listar_janelas", None)
         if listar is None:
             return set()
@@ -238,7 +246,10 @@ class MainWindow(QMainWindow):
             return {
                 janela.window_id
                 for janela in listar()
-                if eh_janela_rustdesk(
+                if (
+                    janela.largura >= 400
+                    and janela.altura >= 300
+                ) or eh_janela_rustdesk(
                     janela, self._processo_rustdesk_esperado()
                 )
             }
@@ -445,39 +456,87 @@ class MainWindow(QMainWindow):
             processo_esperado=self._processo_rustdesk_esperado(),
             ids_conhecidas=conhecidas,
             snapshot_realizado=snapshot,
+            conectado=(
+                sessao.get("estado_conexao") == "conectada"
+            ),
+            pid_proprio=os.getpid(),
         )
         escolhida = selecionar_candidata(
             candidatas, sessao["peer_id"],
             snapshot_realizado=snapshot,
         )
-        _log_encaixe(
-            f"sessão {connection_id} varredura"
-            + (" forçada" if forcar else "")
-            + f": {len(avaliacoes)} janela(s) do RustDesk, "
-            f"{len(candidatas)} candidata(s), escolhida="
-            f"{escolhida.window_id if escolhida else None}, "
-            f"estado={sessao.get('estado_conexao')}, "
-            f"snapshot_realizado={snapshot}, "
-            f"conhecidas={sorted(conhecidas)}, "
-            f"principal_provavel="
-            f"{sessao.get('principal_provavel_id')}"
+        # Sem spam: varredura idêntica à anterior (mesmas
+        # janelas/motivos/escolhida) não repete as linhas a cada
+        # segundo; loga mudança, força ou resumo a cada 30s.
+        assinatura = (
+            tuple(
+                (j.window_id, j.largura, j.altura, c, m)
+                for j, c, m in avaliacoes
+            ),
+            escolhida.window_id if escolhida else None,
+            sessao.get("estado_conexao"),
+            sessao.get("principal_provavel_id"),
         )
-        for janela, eh_candidata, motivo in avaliacoes:
+        agora_log = datetime.now()
+        ultimo_log = sessao.get("ultimo_log_varredura")
+        repetir_log = bool(
+            forcar
+            or sessao.get("assinatura_varredura") != assinatura
+            or ultimo_log is None
+            or (agora_log - ultimo_log).total_seconds() >= 30
+        )
+        if repetir_log:
+            sessao["assinatura_varredura"] = assinatura
+            sessao["ultimo_log_varredura"] = agora_log
             _log_encaixe(
-                f"  janela {janela.window_id} pid={janela.pid} "
-                f"titulo={janela.titulo!r} "
-                f"processo={janela.processo!r} "
-                f"classe={getattr(janela, 'classe', '')!r} "
-                f"tipo={getattr(janela, 'tipo', '')!r} "
-                f"{janela.largura}x{janela.altura} "
-                f"nova={janela.window_id not in conhecidas} "
-                f"candidata={eh_candidata}: {motivo}"
+                f"sessão {connection_id} varredura"
+                + (" forçada" if forcar else "")
+                + f": {len(avaliacoes)} janela(s) grande(s)/"
+                f"RustDesk, {len(candidatas)} candidata(s), "
+                f"escolhida="
+                f"{escolhida.window_id if escolhida else None}, "
+                f"estado={sessao.get('estado_conexao')}, "
+                f"snapshot_realizado={snapshot}, "
+                f"conhecidas={sorted(conhecidas)}, "
+                f"principal_provavel="
+                f"{sessao.get('principal_provavel_id')}"
             )
+            for janela, eh_candidata, motivo in avaliacoes:
+                _log_encaixe(
+                    f"  janela {janela.window_id} "
+                    f"pid={janela.pid} "
+                    f"ppid={getattr(janela, 'ppid', None)} "
+                    f"titulo={janela.titulo!r} "
+                    f"processo={janela.processo!r} "
+                    f"classe={getattr(janela, 'classe', '')!r} "
+                    f"tipo={getattr(janela, 'tipo', '')!r} "
+                    f"{janela.largura}x{janela.altura}"
+                    f"+{getattr(janela, 'x', 0)}"
+                    f"+{getattr(janela, 'y', 0)} "
+                    f"map_state="
+                    f"{getattr(janela, 'map_state', None)} "
+                    f"override="
+                    f"{getattr(janela, 'override_redirect', False)} "
+                    f"pai={getattr(janela, 'pai_id', None)} "
+                    f"nova={janela.window_id not in conhecidas} "
+                    f"candidata={eh_candidata}: {motivo}"
+                )
         if escolhida is not None:
             if (
                 titulo_generico(escolhida, sessao["peer_id"])
+                and eh_janela_rustdesk(
+                    escolhida, self._processo_rustdesk_esperado()
+                )
                 and sessao.get("principal_provavel_id") is None
-                and not conhecidas
+                and sessao.get("estado_conexao") == "aguardando"
+                and not any(
+                    j.window_id in conhecidas
+                    and j.area >= 500 * 350
+                    and eh_janela_rustdesk(
+                        j, self._processo_rustdesk_esperado()
+                    )
+                    for j, _c, _m in avaliacoes
+                )
             ):
                 # Snapshot vazio e esta é a primeira janela
                 # genérica grande vista: é a principal que abriu
@@ -514,6 +573,10 @@ class MainWindow(QMainWindow):
                 if janela.window_id in excluir:
                     continue
                 if janela.area < 500 * 350:
+                    continue
+                if not eh_janela_rustdesk(
+                    janela, self._processo_rustdesk_esperado()
+                ):
                     continue
                 if "diálogo" in motivo or "utilitário" in motivo:
                     continue

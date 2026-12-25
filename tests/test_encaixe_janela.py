@@ -152,6 +152,11 @@ class LibX11Fake:
         self.chamadas.append("take_focus")
         return 1
 
+    def XGetInputFocus(self, display, foco, reversao):
+        foco._obj.value = 555
+        reversao._obj.value = 2
+        return 1
+
 
 class TestReparentVerificado(unittest.TestCase):
     def test_reparent_confirma_pai(self):
@@ -257,3 +262,64 @@ class TestFluidezEncaixe(unittest.TestCase):
             any(isinstance(c, tuple) and c[0] == "clear"
                 for c in lib.chamadas)
         )
+
+
+class TestCliqueTecladoEncaixe(unittest.TestCase):
+    """Relato real: clique não respondia na janela encaixada."""
+
+    def test_focar_levanta_e_da_foco_real(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        lib.tamanho = (1200, 700)
+        gerenciador._abrir_display = lambda: (lib, 1)
+        lib.XCloseDisplay = lambda display: None
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador._focar_x11(janela)
+        # Filha no topo da área e com foco X real.
+        self.assertIn("raise", lib.chamadas)
+        self.assertIn("focus", lib.chamadas)
+        # WM_TAKE_FOCUS + avisos XEmbed de ativa/com foco.
+        self.assertGreaterEqual(lib.chamadas.count("take_focus"), 3)
+        # Estado hidden/withdrawn limpo (WM_STATE normal).
+        self.assertIn("hints", lib.chamadas)
+        # Sem expose forçado: não congela a imagem.
+        self.assertFalse(
+            any(isinstance(c, tuple) and c[0] == "clear"
+                for c in lib.chamadas)
+        )
+
+    def test_reparent_ativa_janela_filha(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        ok = gerenciador._reparent_x11(lib, 1, 555, 777, 800, 600)
+        self.assertTrue(ok)
+        # Logo após encaixar: raise + foco, sem esperar clique.
+        self.assertIn("raise", lib.chamadas)
+        self.assertIn("focus", lib.chamadas)
+
+    def test_area_nao_rouba_foco_nem_intercepta(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        from app.ui.sessao_remota import AreaRemota, PaginaSessaoRemota
+
+        app = QApplication.instance() or QApplication([])
+        area = AreaRemota()
+        # Área-mãe sem foco próprio e sem overlay transparente
+        # capturando mouse sobre a janela filha.
+        self.assertEqual(
+            area.focusPolicy(), Qt.FocusPolicy.NoFocus
+        )
+        self.assertFalse(area.testAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        ))
+        pagina = PaginaSessaoRemota("teste", nome="Cliente")
+        pagina.mostrar_encaixe(None)
+        pagina.focar()
+        # Focar a página encaixada não dá foco Qt à área:
+        # o teclado é da janela filha do RustDesk.
+        self.assertFalse(pagina.area_encaixe.hasFocus())
+        pagina.deleteLater()
+        area.deleteLater()
+        app.processEvents()

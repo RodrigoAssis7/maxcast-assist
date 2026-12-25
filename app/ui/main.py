@@ -58,7 +58,7 @@ TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=3)
 
 from pathlib import Path
-from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
+from PySide6.QtCore import QEvent, Qt, Signal, QLockFile, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -1394,6 +1394,24 @@ class MainWindow(QMainWindow):
             )
             pagina.definir_pode_encerrar(True)
         return False
+
+    def changeEvent(self, evento):
+        super().changeEvent(evento)
+        # Voltar para a janela do Maxcast (alt-tab, clique na
+        # barra de título) devolve o foco à tela remota da aba
+        # atual, senão o teclado fica preso no Maxcast e a
+        # senha não digita dentro da aba.
+        if evento.type() == QEvent.Type.WindowActivate:
+            pagina = (
+                self.pages.currentWidget()
+                if hasattr(self, "pages") else None
+            )
+            for connection_id, sessao in list(
+                getattr(self, "sessoes_ativas", {}).items()
+            ):
+                if sessao.get("pagina") is pagina:
+                    self._focar_sessao_encaixada(connection_id)
+                    break
 
     def _focar_sessao_encaixada(self, connection_id):
         sessao = self.sessoes_ativas.get(connection_id)

@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 
 from app.client.log_diagnostico import registrar as _log
@@ -429,6 +430,8 @@ class GerenciadorJanelaRemota:
         self._env = env
         self._sistema = sistema
         self._erro_handler = None
+        self._vigias_clique = set()
+        self._vigias_parar = set()
 
     def ambiente(self):
         return ambiente_grafico(self._env, self._sistema)
@@ -637,6 +640,7 @@ class GerenciadorJanelaRemota:
                 f"encaixe X11 ok: janela {janela.window_id} "
                 f"dentro da área {area_id} ({largura}x{altura})"
             )
+            self._vigiar_cliques_x11(int(janela.window_id))
             return None
         if ambiente == "windows":
             self._encaixar_windows(janela, area)
@@ -647,6 +651,8 @@ class GerenciadorJanelaRemota:
 
     def liberar(self, janela):
         """Devolve a janela para a área de trabalho (desencaixa)."""
+        if janela is not None:
+            self._vigias_parar.add(int(janela.window_id))
         try:
             if self.ambiente() == "x11":
                 self._liberar_x11(janela)
@@ -818,6 +824,18 @@ class GerenciadorJanelaRemota:
             ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
         ]
         lib.XSync.argtypes = [void_p, ctypes.c_int]
+        lib.XSelectInput.argtypes = [void_p, ulong, ctypes.c_long]
+        lib.XNextEvent.argtypes = [void_p, void_p]
+        lib.XGetInputFocus.argtypes = [
+            void_p, ctypes.POINTER(ulong),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.XGrabButton.argtypes = [
+            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
+            ctypes.c_int, ctypes.c_uint, ctypes.c_int,
+            ctypes.c_int, ulong, ulong,
+        ]
+        lib.XAllowEvents.argtypes = [void_p, ctypes.c_int, ulong]
         # Erros X (ex.: janela que sumiu) não podem derrubar o app.
         if self._erro_handler is None:
             tipo = ctypes.CFUNCTYPE(
@@ -1196,31 +1214,235 @@ class GerenciadorJanelaRemota:
     def _focar_x11(self, janela, mapear=False):
         lib, display = self._abrir_display()
         try:
-            if mapear:
-                lib.XMapWindow(display, int(janela.window_id))
-            lib.XRaiseWindow(display, int(janela.window_id))
-            # RevertToParent = 2, CurrentTime = 0.
-            lib.XSetInputFocus(
-                display, int(janela.window_id), 2, 0
+            self._ativar_janela_x11(
+                lib, display, int(janela.window_id),
+                mapear=mapear,
             )
-            # Protocolo ICCCM de foco: sem WM_TAKE_FOCUS o GTK/
-            # Flutter pode se considerar janela inativa (o
-            # Maxcast continua sendo a janela ativa do
-            # gerenciador) e pausar a renderização — imagem
-            # congelada dentro da aba, relato real 25/12.
-            try:
-                self._enviar_take_focus_x11(
-                    lib, display, int(janela.window_id)
-                )
-            except Exception:
-                pass
-            # Sem XClearArea aqui: focar não pode forçar expose
-            # de tela cheia na pintura GL do RustDesk — isso
-            # interfere na visualização em tempo real (relato
-            # real: mouse/janelas do remoto não acompanhavam).
-            lib.XFlush(display)
         finally:
             lib.XCloseDisplay(display)
+
+    def _ativar_janela_x11(self, lib, display, janela_id,
+                           area_id=None, mapear=False):
+        """Levanta, ativa e foca a janela filha de verdade.
+
+        Relato real 25/12: encaixou rápido, mas clique nenhum
+        respondia dentro da aba (nem OK nem Cancelar do diálogo
+        do RustDesk) e a imagem congelava. Ao desmapear para
+        reparentar, o gerenciador marca a janela como
+        withdrawn/hidden; depois do reparent ela não é mais
+        gerenciada e ninguém limpa esse estado — o GTK/Flutter
+        pode se considerar oculto/inativo e não processar
+        entrada nem pintura. E o foco de teclado ficava na
+        janela-mãe do Qt, não na filha.
+
+        Aqui: mapeia (se pedido), sobe na pilha da área, limpa
+        o estado hidden/withdrawn, dá foco X real, manda
+        WM_TAKE_FOCUS e os avisos XEmbed de janela ativa/com
+        foco (o que um GtkSocket faria). Sem XClearArea: focar
+        não pode forçar expose de tela cheia na pintura GL —
+        isso congelava a visualização em tempo real.
+        """
+        janela_id = int(janela_id)
+        try:
+            if mapear:
+                lib.XMapWindow(display, janela_id)
+        except Exception:
+            pass
+        try:
+            lib.XRaiseWindow(display, janela_id)
+        except Exception:
+            pass
+        self._limpar_estado_oculto_x11(lib, display, janela_id)
+        try:
+            # RevertToParent = 2, CurrentTime = 0.
+            lib.XSetInputFocus(display, janela_id, 2, 0)
+        except Exception:
+            pass
+        try:
+            self._enviar_take_focus_x11(lib, display, janela_id)
+        except Exception:
+            pass
+        try:
+            self._enviar_xembed_x11(
+                lib, display, janela_id, area_id
+            )
+        except Exception:
+            pass
+        try:
+            lib.XFlush(display)
+        except Exception:
+            pass
+        # Confere o foco real: se outra janela ficou com ele,
+        # o log mostra (diagnóstico do clique/teclado morto).
+        try:
+            import ctypes
+
+            foco = ctypes.c_ulong()
+            reversao = ctypes.c_int()
+            lib.XGetInputFocus(
+                display, ctypes.byref(foco),
+                ctypes.byref(reversao),
+            )
+            if int(foco.value) != janela_id:
+                _log(
+                    f"foco X11: janela {janela_id} pediu foco, "
+                    f"mas o foco ficou em {int(foco.value)}"
+                )
+        except Exception:
+            pass
+
+    def _limpar_estado_oculto_x11(self, lib, display, janela_id):
+        """Remove hidden/withdrawn deixados pelo gerenciador."""
+        import ctypes
+
+        try:
+            oculto = lib.XInternAtom(
+                display, b"_NET_WM_STATE_HIDDEN", False
+            )
+            estados = [
+                estado
+                for estado in self._propriedade_lista_x11(
+                    lib, display, janela_id, "_NET_WM_STATE"
+                )
+                if int(estado) != int(oculto)
+            ]
+            atomo_estado = lib.XInternAtom(
+                display, b"_NET_WM_STATE", False
+            )
+            if estados:
+                valores = (ctypes.c_ulong * len(estados))(
+                    *estados
+                )
+                lib.XChangeProperty(
+                    display, janela_id, atomo_estado, 4, 32, 0,
+                    valores, len(estados),
+                )
+            else:
+                lib.XDeleteProperty(
+                    display, janela_id, atomo_estado
+                )
+        except Exception:
+            pass
+        try:
+            # WM_STATE = NormalState (1), sem janela de ícone.
+            atomo = lib.XInternAtom(display, b"WM_STATE", False)
+            valores = (ctypes.c_ulong * 2)(1, 0)
+            lib.XChangeProperty(
+                display, janela_id, atomo, atomo, 32, 0,
+                valores, 2,
+            )
+        except Exception:
+            pass
+
+    def _enviar_xembed_x11(self, lib, display, janela_id,
+                           area_id=None):
+        """Avisos XEmbed: embutida, ativa e com foco."""
+        import ctypes
+
+        atomo = lib.XInternAtom(display, b"_XEMBED", False)
+        # _XEMBED_EMBEDDED_NOTIFY=0, WINDOW_ACTIVATE=1,
+        # FOCUS_IN=4 (detalhe 0 = foco normal).
+        mensagens = [1, 4]
+        if area_id:
+            mensagens.insert(0, 0)
+        for mensagem in mensagens:
+            evento = ctypes.create_string_buffer(192)
+            inteiros = ctypes.cast(
+                evento, ctypes.POINTER(ctypes.c_int)
+            )
+            longs = ctypes.cast(
+                evento, ctypes.POINTER(ctypes.c_ulong)
+            )
+            inteiros[0] = 33  # ClientMessage
+            longs[4] = int(janela_id)   # window
+            longs[5] = int(atomo)       # message_type
+            inteiros[12] = 32           # format
+            longs[7] = 0                # data.l[0] timestamp
+            longs[8] = int(mensagem)    # data.l[1] mensagem
+            longs[9] = 0                # data.l[2] detalhe
+            longs[10] = int(area_id or 0)  # data.l[3] embedder
+            longs[11] = 0               # data.l[4] versão
+            lib.XSendEvent(
+                display, int(janela_id), False, 0, evento
+            )
+
+    def _vigiar_cliques_x11(self, janela_id):
+        """Devolve o foco à filha a cada clique nela.
+
+        Clique na janela filha não passa pelo Qt (é janela de
+        outro programa), então o Maxcast não fica sabendo para
+        focar — e o gerenciador só foca a janela principal do
+        Maxcast. ButtonPressMask é exclusivo no X11 (o
+        RustDesk já selecionou na janela dele; selecionar de
+        novo dá BadAccess), então, como um GtkSocket, usamos
+        um grab passivo de botão na filha: o clique chega
+        aqui, damos foco real e devolvemos o clique para ela
+        com ReplayPointer, como se o grab não existisse.
+        Sem isso, digitar a senha dentro da aba não funciona.
+        """
+        janela_id = int(janela_id)
+        if janela_id in self._vigias_clique:
+            return
+        self._vigias_clique.add(janela_id)
+        self._vigias_parar.discard(janela_id)
+
+        def vigiar():
+            import ctypes
+
+            try:
+                lib, display = self._abrir_display()
+            except Exception:
+                self._vigias_clique.discard(janela_id)
+                return
+            try:
+                # StructureNotifyMask (só para saber se a
+                # janela morreu) + grab passivo de qualquer
+                # botão/modificador, síncrono para dar tempo
+                # de focar antes de devolver o clique.
+                lib.XSelectInput(display, janela_id, 1 << 17)
+                lib.XGrabButton(
+                    display, 0, 1 << 15, janela_id, False,
+                    1 << 2, 0, 1, 0, 0,
+                )
+                lib.XFlush(display)
+                evento = ctypes.create_string_buffer(192)
+                while janela_id not in self._vigias_parar:
+                    lib.XNextEvent(display, evento)
+                    tipo = ctypes.cast(
+                        evento, ctypes.POINTER(ctypes.c_int)
+                    )[0]
+                    if tipo == 17:  # DestroyNotify
+                        break
+                    if tipo == 4:  # ButtonPress
+                        try:
+                            if janela_id not in self._vigias_parar:
+                                self._ativar_janela_x11(
+                                    lib, display, janela_id
+                                )
+                        except Exception:
+                            pass
+                        finally:
+                            # Devolve o clique para a janela
+                            # filha (ReplayPointer = 2): o
+                            # OK/Cancelar precisa receber.
+                            try:
+                                lib.XAllowEvents(display, 2, 0)
+                                lib.XFlush(display)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            finally:
+                self._vigias_clique.discard(janela_id)
+                try:
+                    lib.XCloseDisplay(display)
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=vigiar, daemon=True,
+            name=f"maxcast-vigia-clique-{janela_id}",
+        ).start()
 
     def _enviar_take_focus_x11(self, lib, display, janela_id):
         """Envia WM_PROTOCOLS/WM_TAKE_FOCUS para a janela filha."""
@@ -1377,6 +1599,9 @@ class GerenciadorJanelaRemota:
             self._ajustar_geometria_x11(
                 lib, display, janela_id, largura, altura
             )
+            self._ativar_janela_x11(
+                lib, display, janela_id, area_id=pai_id
+            )
             return True
         # Sem decorações e sem limites de tamanho, antes de
         # desmapear/reparentar.
@@ -1398,6 +1623,11 @@ class GerenciadorJanelaRemota:
             f"{pai_depois} (esperado {pai_id})"
         )
         if pai_depois == pai_id:
+            # Ativa/foca já no encaixe: sem isso a filha fica
+            # visível mas morta para clique e teclado.
+            self._ativar_janela_x11(
+                lib, display, janela_id, area_id=pai_id
+            )
             return True
         # Recusado: devolve a janela visível na área de trabalho,
         # nunca deixa a sessão escondida/quebrada.

@@ -55,7 +55,11 @@ class AreaRemota(QWidget):
             Qt.WidgetAttribute.WA_OpaquePaintEvent, True
         )
         self.setAutoFillBackground(True)
-        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        # Sem foco próprio: quem recebe clique e teclado é a
+        # janela filha do RustDesk. Se a área (janela-mãe do Qt)
+        # ficar com o foco, digitar a senha dentro da aba não
+        # chega ao RustDesk (relato real 25/12).
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def paintEvent(self, evento):
         pintor = QPainter(self)
@@ -73,8 +77,9 @@ class AreaRemota(QWidget):
             self.ao_redimensionar()
 
     def mousePressEvent(self, evento):
+        # Clique na margem da área (fora da janela filha):
+        # pede foco para a filha, nunca para a área do Qt.
         super().mousePressEvent(evento)
-        self.setFocus()
         if self.ao_clicar is not None:
             self.ao_clicar()
 
@@ -309,10 +314,14 @@ class PaginaSessaoRemota(QWidget):
         self.definir_pode_encerrar(False)
 
     def focar(self):
-        if self.estado == "encaixada" and self.container is not None:
-            self.container.setFocus()
-        elif self.estado == "encaixada":
-            self.area_encaixe.setFocus()
+        if self.estado == "encaixada":
+            # O foco real é da janela filha do RustDesk (dado
+            # pelo gerenciador de janelas logo em seguida).
+            # Dar foco Qt à área/container roubava o teclado
+            # da tela remota.
+            self.area_encaixe.clearFocus()
+            if self.container is not None:
+                self.container.clearFocus()
         else:
             self.botao_tentar_encaixar.setFocus()
 

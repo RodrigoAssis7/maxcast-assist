@@ -48,10 +48,14 @@ TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 # que o Maxcast lançou, É a sessão. Ela só espera um pouco pelo
 # IPC connected antes de encaixar; se uma segunda janela
 # grande surgir nesse meio-tempo, a ordem de surgimento decide
-# e a ambiguidade real não encaixa. O prazo é generoso porque
-# a autorização do cliente pode demorar (log real: connected
-# não chegou em 5s e encaixou ainda no "Conectando...").
-ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=30)
+# e a ambiguidade real não encaixa. A espera é só de
+# estabilidade (foto real 25/12: com 30s, a sessão abriu em
+# janela separada e só encaixou cerca de um minuto depois,
+# porque o connected não disparou o encaixe nesse fluxo).
+# Geometria já corrigida: encaixar cedo, ainda no
+# "Conectando...", não quebra mais a pintura. E o IPC
+# authorization_pending/connected dispensa até essa espera.
+ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=3)
 
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
@@ -644,16 +648,30 @@ class MainWindow(QMainWindow):
                     getattr(escolhida, "ppid", None) is not None
                     and int(escolhida.ppid) == os.getpid()
                 )
-                if not filha or (
-                    desde is not None
-                    and agora_log - desde
-                    < ESPERA_CONNECTED_JANELA_UNICA
+                # authorization_pending já prova que esta janela
+                # única é a sessão em andamento: encaixa já, sem
+                # esperar connected nem prazo de estabilidade.
+                pendente_ipc = bool(
+                    sessao.get("ipc_autorizacao_pendente")
+                )
+                if not pendente_ipc and (
+                    not filha
+                    or (
+                        desde is not None
+                        and agora_log - desde
+                        < ESPERA_CONNECTED_JANELA_UNICA
+                    )
                 ):
                     return None
                 _log_encaixe(
-                    f"sessão {connection_id}: connected não "
-                    "chegou no prazo e a janela única é filha "
-                    "do Maxcast: encaixando a sessão provável "
+                    f"sessão {connection_id}: "
+                    + (
+                        "authorization_pending recebido; "
+                        if pendente_ipc else
+                        "janela única estável e filha do "
+                        "Maxcast; "
+                    )
+                    + "encaixando a sessão provável "
                     f"{escolhida.window_id}"
                 )
             sessao["janela_sessao_provavel_id"] = None
@@ -753,9 +771,22 @@ class MainWindow(QMainWindow):
             sessao = self.sessoes_ativas.get(existente)
             if sessao is not None:
                 sessao["ipc_connection_id"] = evento.connection_id
+                sessao["ipc_autorizacao_pendente"] = True
                 self._atualizar_dados_sessao(
                     existente, evento.peer_name,
                     evento.peer_platform, evento.peer_id,
+                )
+                # Pendente já é evidência da sessão: procura e
+                # encaixa a janela agora, em vez de esperar o
+                # connected (que nesse fluxo pode demorar/não
+                # disparar) ou o prazo de estabilidade.
+                _log_encaixe(
+                    "evento IPC authorization_pending recebido "
+                    f"(conexão {evento.connection_id}); "
+                    "procurando a janela para encaixar já"
+                )
+                self._detectar_janelas_sessoes(
+                    connection_id_alvo=existente
                 )
             mensagem = "Aguardando autorização do dispositivo..."
             if hasattr(self, "connection_feedback"):
@@ -824,7 +855,7 @@ class MainWindow(QMainWindow):
                 # Connected chegou com a janela já encaixada:
                 # reforça geometria/redesenho para o conteúdo
                 # sair do "Conectando..." para a tela remota.
-                for atraso in (0, 300, 1000):
+                for atraso in (0, 600):
                     QTimer.singleShot(
                         atraso,
                         lambda cid=existente:
@@ -920,6 +951,7 @@ class MainWindow(QMainWindow):
             ),
             "deteccao_encerrada": False,
             "avisou_aguardando": False,
+            "ipc_autorizacao_pendente": False,
         }
         self.barra_sessoes.adicionar_aba(
             connection_id, nome, plataforma
@@ -1267,6 +1299,7 @@ class MainWindow(QMainWindow):
             f"(janela {getattr(janela, 'window_id', None)})"
         )
         pagina.mostrar_encaixe(container)
+        self._atualizar_subtitulo_sessao(connection_id)
         pagina.definir_pode_encerrar(True)
         self.gerenciador_janela.redimensionar(
             janela, pagina.area_encaixe
@@ -1275,7 +1308,7 @@ class MainWindow(QMainWindow):
         # tempos diferentes: reforça geometria+redesenho alguns
         # instantes depois, inclusive quando o conteúdo sai do
         # "Conectando..." para a tela remota de verdade.
-        for atraso in (0, 150, 600, 1500):
+        for atraso in (0, 600):
             QTimer.singleShot(
                 atraso,
                 lambda cid=connection_id:
@@ -1957,6 +1990,34 @@ class MainWindow(QMainWindow):
         )
         return self.atendimentos_page
 
+    def _atualizar_subtitulo_sessao(self, connection_id):
+        """Subtítulo da página reflete o estado real da sessão.
+
+        Foto real: tela já encaixada, rodapé "tela dentro do
+        app", mas subtítulo ainda "janela separada" — ele só
+        era atualizado ao selecionar a aba.
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or not hasattr(self, "page_description"):
+            return
+        pagina = sessao.get("pagina")
+        if (
+            hasattr(self, "pages")
+            and pagina is not None
+            and self.pages.currentWidget() is not pagina
+        ):
+            return
+        self.page_description.setText(
+            "Aguardando a janela da sessão…"
+            if sessao.get("estado_conexao") == "aguardando"
+            and not sessao.get("encaixada")
+            else "Sessão remota dentro do Maxcast Assist"
+            if sessao.get("encaixada")
+            else "Sessão de teste em janela separada"
+            if sessao.get("teste")
+            else "Sessão remota em janela separada do RustDesk"
+        )
+
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.
 
@@ -1977,15 +2038,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentWidget(pagina)
         nome = sessao["nome"] or "Cliente sem nome"
         self.page_title.setText(nome)
-        self.page_description.setText(
-            "Aguardando a janela da sessão…"
-            if sessao.get("estado_conexao") == "aguardando"
-            else "Sessão remota dentro do Maxcast Assist"
-            if sessao.get("encaixada")
-            else "Sessão de teste em janela separada"
-            if sessao.get("teste")
-            else "Sessão remota em janela separada do RustDesk"
-        )
+        self._atualizar_subtitulo_sessao(connection_id)
         for indice, button in enumerate(self.navigation_buttons):
             button.setChecked(indice == 2)
         pagina.focar()
@@ -1994,12 +2047,11 @@ class MainWindow(QMainWindow):
         if sessao.get("encaixada"):
             # Voltar para a aba: geometria e redesenho de novo,
             # depois que o layout assentar.
-            for atraso in (0, 150):
-                QTimer.singleShot(
-                    atraso,
-                    lambda cid=connection_id:
-                        self._redimensionar_sessao(cid),
-                )
+            QTimer.singleShot(
+                0,
+                lambda cid=connection_id:
+                    self._redimensionar_sessao(cid),
+            )
 
     def build_historico_page(self):
         self.historico_page = PaginaHistorico(

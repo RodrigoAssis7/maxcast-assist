@@ -1203,20 +1203,51 @@ class GerenciadorJanelaRemota:
             lib.XSetInputFocus(
                 display, int(janela.window_id), 2, 0
             )
+            # Protocolo ICCCM de foco: sem WM_TAKE_FOCUS o GTK/
+            # Flutter pode se considerar janela inativa (o
+            # Maxcast continua sendo a janela ativa do
+            # gerenciador) e pausar a renderização — imagem
+            # congelada dentro da aba, relato real 25/12.
             try:
-                largura, altura = self._tamanho_x11(
+                self._enviar_take_focus_x11(
                     lib, display, int(janela.window_id)
                 )
-                if largura and altura:
-                    lib.XClearArea(
-                        display, int(janela.window_id), 0, 0,
-                        largura, altura, True,
-                    )
             except Exception:
                 pass
+            # Sem XClearArea aqui: focar não pode forçar expose
+            # de tela cheia na pintura GL do RustDesk — isso
+            # interfere na visualização em tempo real (relato
+            # real: mouse/janelas do remoto não acompanhavam).
             lib.XFlush(display)
         finally:
             lib.XCloseDisplay(display)
+
+    def _enviar_take_focus_x11(self, lib, display, janela_id):
+        """Envia WM_PROTOCOLS/WM_TAKE_FOCUS para a janela filha."""
+        import ctypes
+
+        protocolos = lib.XInternAtom(
+            display, b"WM_PROTOCOLS", False
+        )
+        take_focus = lib.XInternAtom(
+            display, b"WM_TAKE_FOCUS", False
+        )
+        evento = ctypes.create_string_buffer(192)
+        inteiros = ctypes.cast(
+            evento, ctypes.POINTER(ctypes.c_int)
+        )
+        longs = ctypes.cast(
+            evento, ctypes.POINTER(ctypes.c_ulong)
+        )
+        inteiros[0] = 33  # ClientMessage
+        longs[4] = int(janela_id)       # window
+        longs[5] = int(protocolos)      # message_type
+        inteiros[12] = 32               # format
+        longs[7] = int(take_focus)      # data.l[0]
+        longs[8] = 0                    # data.l[1] = CurrentTime
+        lib.XSendEvent(
+            display, int(janela_id), False, 0, evento
+        )
 
     def _pai_x11(self, lib, display, janela_id):
         import ctypes
@@ -1277,6 +1308,22 @@ class GerenciadorJanelaRemota:
         """
         largura = max(int(largura), 1)
         altura = max(int(altura), 1)
+        # No-op quando já está exato: reaplicar geometria,
+        # apagar hints e forçar expose (XClearArea) a cada
+        # resize/show/timer fazia o Flutter relayoutar e
+        # repintar sem necessidade, travando a visualização
+        # em tempo real do mouse/janelas remotas. Só mexe em
+        # mudança real de geometria.
+        atributos = self._atributos_x11(lib, display, janela_id)
+        if (
+            atributos is not None
+            and atributos["x"] == 0
+            and atributos["y"] == 0
+            and atributos["largura"] == largura
+            and atributos["altura"] == altura
+            and atributos["map_state"] == 2
+        ):
+            return (largura, altura)
         self._sem_decoracoes_x11(lib, display, janela_id)
         real = (0, 0)
         for _tentativa in range(3):

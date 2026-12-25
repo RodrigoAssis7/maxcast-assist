@@ -27,6 +27,7 @@ from app.client.janela_remota import (
     avaliar_janelas_sessao,
     escolher_candidata_sessao,
 )
+from app.client.ipc import EventoIPC
 from app.data.atendimentos import BancoAtendimentos
 from app.data.configuracoes import Configuracoes
 from app.ui.main import MainWindow
@@ -197,6 +198,43 @@ class TestVarreduraRepetida(unittest.TestCase):
         self.window._detectar_janelas_sessoes()
         self.assertTrue(sessao["encaixada"])
         self.assertEqual(sessao["janela"].window_id, 10)
+
+    def test_authorization_pending_encaixa_na_hora(self):
+        # Foto/log reais: com espera de 30s pelo connected, a
+        # sessão abria separada e só encaixava ~1 minuto depois.
+        # authorization_pending já prova a sessão: encaixa já.
+        connection_id = self.conectar_ui()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.gerenciador.janelas = [janela_generica(10)]
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+        self.window.processar_evento_ipc(EventoIPC(
+            event="authorization_pending",
+            connection_id=4242,
+            peer_id="987654321",
+        ))
+        self.assertTrue(sessao["encaixada"])
+        self.assertEqual(sessao["janela"].window_id, 10)
+        # Subtítulo acompanha o estado real sem trocar de aba.
+        self.assertIn(
+            "dentro do Maxcast Assist",
+            self.window.page_description.text(),
+        )
+
+    def test_espera_sem_connected_e_curta(self):
+        from app.ui.main import ESPERA_CONNECTED_JANELA_UNICA
+        self.assertLessEqual(
+            ESPERA_CONNECTED_JANELA_UNICA.total_seconds(), 3
+        )
+        connection_id = self.conectar_ui()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.gerenciador.janelas = [janela_generica(10)]
+        self.window._detectar_janelas_sessoes()
+        sessao["janela_provavel_desde"] = (
+            datetime.now() - timedelta(seconds=4)
+        )
+        self.window._detectar_janelas_sessoes()
+        self.assertTrue(sessao["encaixada"])
 
     def test_duas_genericas_mesma_varredura_nao_encaixa(self):
         connection_id = self.conectar_ui()

@@ -145,6 +145,13 @@ class LibX11Fake:
     def XFlush(self, display):
         pass
 
+    def XSetInputFocus(self, display, janela, revert, tempo):
+        self.chamadas.append("focus")
+
+    def XSendEvent(self, display, janela, propagar, mascara, evento):
+        self.chamadas.append("take_focus")
+        return 1
+
 
 class TestReparentVerificado(unittest.TestCase):
     def test_reparent_confirma_pai(self):
@@ -216,3 +223,37 @@ class TestGeometriaEncaixe(unittest.TestCase):
             lib, 1, 555, 1200, 700
         )
         self.assertEqual(real, (1200, 700))
+
+
+class TestFluidezEncaixe(unittest.TestCase):
+    def test_ajustar_geometria_exata_e_noop(self):
+        # Reaplicar geometria/expose sem mudança travava a
+        # visualização em tempo real do remoto.
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        gerenciador._atributos_x11 = lambda *_a: {
+            "x": 0, "y": 0, "largura": 1200, "altura": 700,
+            "map_state": 2, "override_redirect": False,
+        }
+        real = gerenciador._ajustar_geometria_x11(
+            lib, 1, 555, 1200, 700
+        )
+        self.assertEqual(real, (1200, 700))
+        self.assertEqual(lib.chamadas, [])
+
+    def test_focar_nao_forca_expose(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        lib.tamanho = (1200, 700)
+        gerenciador._abrir_display = lambda: (lib, 1)
+        lib.XCloseDisplay = lambda display: None
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador._focar_x11(janela)
+        self.assertIn("focus", lib.chamadas)
+        # WM_TAKE_FOCUS: sem ele o Flutter pode se achar inativo
+        # e congelar a pintura dentro da aba.
+        self.assertIn("take_focus", lib.chamadas)
+        self.assertFalse(
+            any(isinstance(c, tuple) and c[0] == "clear"
+                for c in lib.chamadas)
+        )

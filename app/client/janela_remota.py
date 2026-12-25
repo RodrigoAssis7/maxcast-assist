@@ -149,47 +149,95 @@ def eh_janela_rustdesk(janela, processo_esperado=""):
     )
 
 
-def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
-                      ids_antes=(), processo_esperado=""):
-    """Janelas que podem ser a sessão, da mais provável para a menos.
+def titulo_generico(janela, peer_id=""):
+    titulo = _normalizar(janela.titulo)
+    codigo = re.sub(r"\D", "", str(peer_id or ""))
+    tem_codigo = bool(codigo) and codigo in re.sub(
+        r"\D", "", janela.titulo or ""
+    )
+    return titulo in ("", "rustdesk", "maxcast assist") \
+        and not tem_codigo
 
-    Robusto ao título real da sessão (que pode ser o nome do
-    computador do cliente, o código ou outra coisa): o que manda é
-    ser janela do RustDesk, não ser a janela principal e — quando
-    há snapshot de antes da conexão — ter aparecido depois que o
-    técnico clicou em Conectar. Janela grande pontua mais que
-    diálogos pequenos.
+
+def avaliar_janelas_sessao(janelas, peer_id="", excluir_ids=(),
+                           ids_antes=(), processo_esperado="",
+                           ids_conhecidas=(),
+                           snapshot_realizado=False):
+    """Avalia as janelas do RustDesk e explica cada descarte.
+
+    Devolve ``(candidatas, avaliacoes)``: candidatas da mais
+    provável para a menos e, para cada janela do RustDesk vista,
+    ``(janela, eh_candidata, motivo)`` — é o que vai para o log
+    de diagnóstico de cada varredura.
+
+    ``snapshot_realizado`` distingue "fotografei antes do clique
+    e não havia janela nenhuma" (snapshot vazio, caso real do
+    Rodrigo: o RustDesk só abriu depois do clique) de "não sei o
+    que havia antes". Sem isso, snapshot vazio fazia nenhuma
+    janela genérica ser considerada nova e a sessão nunca era
+    candidata. ``ids_conhecidas`` são as janelas já vistas nas
+    varreduras anteriores desta sessão (a principal provável):
+    candidata genérica é a que aparece DEPOIS delas.
     """
     excluir = {int(i) for i in excluir_ids if i}
-    antes = {int(i) for i in ids_antes if i}
+    conhecidas = {int(i) for i in ids_antes if i} | {
+        int(i) for i in ids_conhecidas if i
+    }
+    snapshot = bool(snapshot_realizado or ids_antes)
     codigo = re.sub(r"\D", "", str(peer_id or ""))
     pontuadas = []
+    avaliacoes = []
     for janela in janelas:
-        if janela.window_id in excluir:
-            continue
         if not eh_janela_rustdesk(janela, processo_esperado):
             continue
-        titulo = _normalizar(janela.titulo)
         digitos_titulo = re.sub(r"\D", "", janela.titulo or "")
         tem_codigo = bool(codigo) and codigo in digitos_titulo
+        nova = snapshot and janela.window_id not in conhecidas
+        tipo = _normalizar(getattr(janela, "tipo", ""))
+        if janela.window_id in excluir:
+            avaliacoes.append((
+                janela, False, "já é a janela de outra sessão",
+            ))
+            continue
         # Diálogos/utilitários do RustDesk (autenticação, avisos)
         # nunca são a tela da sessão.
-        tipo = _normalizar(getattr(janela, "tipo", ""))
         if any(
             marca in tipo
             for marca in ("dialog", "utility", "splash", "dock")
         ):
+            avaliacoes.append((
+                janela, False,
+                f"diálogo/utilitário (tipo {janela.tipo!r})",
+            ))
             continue
-        nova = bool(antes) and janela.window_id not in antes
-        # Título genérico ("RustDesk" seco ou vazio) é o caso real
-        # da janela de sessão do RustDesk Flutter: o código fica
-        # dentro da janela, não no título. Ela só é candidata se
-        # apareceu DEPOIS do clique em Conectar (a janela
-        # principal já existia no snapshot) e for grande o
-        # bastante para ser uma tela remota, não um diálogo.
-        if titulo in ("", "rustdesk", "maxcast assist") \
-                and not tem_codigo:
-            if not nova or janela.area < 500 * 350:
+        # Título genérico ("rustdesk" seco ou vazio) é o caso real
+        # da janela de sessão E da janela principal: mesmo título,
+        # mesma classe, mesmo pid. O que distingue é a ordem: a
+        # principal já existia no snapshot ou foi a primeira
+        # vista nas varreduras; a da sessão aparece depois,
+        # normalmente após a autorização do cliente.
+        if titulo_generico(janela, peer_id):
+            if janela.area < 500 * 350:
+                avaliacoes.append((
+                    janela, False,
+                    "título genérico e pequena demais para ser "
+                    "a tela remota (auxiliar/diálogo)",
+                ))
+                continue
+            if not snapshot:
+                avaliacoes.append((
+                    janela, False,
+                    "título genérico sem snapshot de antes do "
+                    "clique: pode ser a janela principal",
+                ))
+                continue
+            if not nova:
+                avaliacoes.append((
+                    janela, False,
+                    "título genérico já conhecida desde o clique/"
+                    "primeiras varreduras: principal provável, "
+                    "não encaixar",
+                ))
                 continue
         pontos = 2
         if tem_codigo:
@@ -201,33 +249,68 @@ def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
         elif janela.area >= 400 * 300:
             pontos += 1
         pontuadas.append((pontos, janela))
+        avaliacoes.append((
+            janela, True,
+            "candidata"
+            + (" com código no título" if tem_codigo else "")
+            + (" nova desde o clique" if nova else "")
+            + f" ({pontos} pontos)",
+        ))
     pontuadas.sort(key=lambda item: item[0], reverse=True)
-    return [janela for _pontos, janela in pontuadas]
+    return [j for _p, j in pontuadas], avaliacoes
 
 
-def escolher_candidata_sessao(janelas, peer_id="", excluir_ids=(),
-                              ids_antes=(), processo_esperado=""):
-    """Melhor candidata, ou None se nada seguro.
-
-    Com snapshot de antes, uma janela nova do RustDesk já é
-    evidência forte. Sem snapshot, exige código no título ou uma
-    única candidata — na dúvida, não rouba janela errada.
-    """
-    candidatas = candidatas_sessao(
-        janelas, peer_id, excluir_ids, ids_antes, processo_esperado
+def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
+                      ids_antes=(), processo_esperado="",
+                      ids_conhecidas=(), snapshot_realizado=False):
+    """Janelas que podem ser a sessão, da mais provável para a menos."""
+    candidatas, _avaliacoes = avaliar_janelas_sessao(
+        janelas, peer_id, excluir_ids, ids_antes,
+        processo_esperado, ids_conhecidas, snapshot_realizado,
     )
+    return candidatas
+
+
+def selecionar_candidata(candidatas, peer_id="",
+                         snapshot_realizado=False):
+    """Escolhe entre candidatas já avaliadas, ou None se ambíguo.
+
+    Duas janelas genéricas grandes novas na mesma varredura são
+    ambíguas (principal + sessão surgiram juntas): não encaixa
+    nenhuma; quem chama registra a primeira vista como principal
+    provável e a próxima varredura enxerga só a outra como nova.
+    """
     if not candidatas:
         return None
-    if ids_antes:
-        return candidatas[0]
     codigo = re.sub(r"\D", "", str(peer_id or ""))
     if codigo and codigo in re.sub(
         r"\D", "", candidatas[0].titulo or ""
     ):
         return candidatas[0]
+    if len(candidatas) > 1 and all(
+        titulo_generico(j, peer_id) for j in candidatas[:2]
+    ):
+        return None
+    if snapshot_realizado:
+        return candidatas[0]
     if len(candidatas) == 1:
         return candidatas[0]
     return None
+
+
+def escolher_candidata_sessao(janelas, peer_id="", excluir_ids=(),
+                              ids_antes=(), processo_esperado="",
+                              ids_conhecidas=(),
+                              snapshot_realizado=False):
+    """Melhor candidata, ou None se nada seguro."""
+    candidatas = candidatas_sessao(
+        janelas, peer_id, excluir_ids, ids_antes,
+        processo_esperado, ids_conhecidas, snapshot_realizado,
+    )
+    return selecionar_candidata(
+        candidatas, peer_id,
+        snapshot_realizado=bool(snapshot_realizado or ids_antes),
+    )
 
 
 class GerenciadorJanelaRemota:
@@ -281,50 +364,51 @@ class GerenciadorJanelaRemota:
         )
 
     def localizar_sessao(self, peer_id="", excluir_ids=(),
-                         ids_antes=(), processo_esperado=""):
-        """Detecção ativa da janela da sessão, sem depender do IPC."""
+                         ids_antes=(), processo_esperado="",
+                         ids_conhecidas=(),
+                         snapshot_realizado=False,
+                         forcar_log=False):
+        """Uma varredura da detecção ativa da janela da sessão.
+
+        Loga TODA varredura (janelas vistas + motivo de cada
+        descarte): no teste real do Rodrigo a varredura só
+        aconteceu no clique, antes de a janela da sessão existir,
+        e as seguintes foram suprimidas pelo log — sem rastro,
+        não dava para saber onde a cadeia quebrava.
+        """
         janelas = self.listar_janelas()
-        escolhida = escolher_candidata_sessao(
-            janelas, peer_id, excluir_ids,
-            ids_antes, processo_esperado,
+        candidatas, avaliacoes = avaliar_janelas_sessao(
+            janelas, peer_id, excluir_ids, ids_antes,
+            processo_esperado, ids_conhecidas, snapshot_realizado,
         )
-        if escolhida is None:
-            vistas = [
-                j for j in janelas
-                if eh_janela_rustdesk(j, processo_esperado)
-            ]
-            # A detecção roda a cada segundo; só loga quando o
-            # conjunto de janelas muda, para não inundar o log.
-            assinatura = tuple(sorted(
-                (j.window_id, j.titulo, j.largura, j.altura)
-                for j in vistas
-            ))
-            if assinatura == getattr(
-                self, "_ultima_assinatura_deteccao", None
-            ):
-                return None
-            self._ultima_assinatura_deteccao = assinatura
+        escolhida = selecionar_candidata(
+            candidatas, peer_id,
+            snapshot_realizado=bool(
+                snapshot_realizado or ids_antes
+            ),
+        )
+        conhecidas = {int(i) for i in ids_antes if i} | {
+            int(i) for i in ids_conhecidas if i
+        }
+        _log(
+            "varredura"
+            + (" (forçada)" if forcar_log else "")
+            + f": {len(avaliacoes)} janela(s) do RustDesk, "
+            f"{len(candidatas)} candidata(s), escolhida="
+            f"{escolhida.window_id if escolhida else None}, "
+            f"snapshot_realizado={bool(snapshot_realizado)}, "
+            f"conhecidas={sorted(conhecidas)}"
+        )
+        for janela, eh_candidata, motivo in avaliacoes:
             _log(
-                "detecção: nenhuma candidata segura; janelas do "
-                f"RustDesk vistas: {len(vistas)}; snapshot antes: "
-                f"{sorted(int(i) for i in ids_antes if i)}"
-            )
-            for janela in vistas:
-                _log(
-                    f"  janela {janela.window_id} pid={janela.pid} "
-                    f"titulo={janela.titulo!r} "
-                    f"processo={janela.processo!r} "
-                    f"classe={getattr(janela, 'classe', '')!r} "
-                    f"tipo={getattr(janela, 'tipo', '')!r} "
-                    f"{janela.largura}x{janela.altura} "
-                    f"nova={janela.window_id not in set(ids_antes or ())}"
-                )
-        else:
-            _log(
-                f"detecção: janela da sessão {escolhida.window_id} "
-                f"pid={escolhida.pid} titulo={escolhida.titulo!r} "
-                f"processo={escolhida.processo!r} "
-                f"{escolhida.largura}x{escolhida.altura}"
+                f"  janela {janela.window_id} pid={janela.pid} "
+                f"titulo={janela.titulo!r} "
+                f"processo={janela.processo!r} "
+                f"classe={getattr(janela, 'classe', '')!r} "
+                f"tipo={getattr(janela, 'tipo', '')!r} "
+                f"{janela.largura}x{janela.altura} "
+                f"nova={janela.window_id not in conhecidas} "
+                f"candidata={eh_candidata}: {motivo}"
             )
         return escolhida
 

@@ -2,14 +2,17 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from app.client.autostart import definir_iniciar_com_sistema
 from app.client.ipc import ServidorIPC
 from app.client.janela_remota import (
     ErroEncaixe,
     GerenciadorJanelaRemota,
     JanelaRemota,
+    avaliar_janelas_sessao,
     eh_janela_rustdesk,
+    selecionar_candidata,
+    titulo_generico,
 )
 from app.client.log_diagnostico import registrar as _log_encaixe
 from app.client.rustdesk import RustDesk
@@ -31,6 +34,11 @@ from app.ui.sessao_teste import (
 )
 from app.ui.sobre import PaginaSobre
 from app.versao import VERSAO
+
+# Quanto tempo a detecção procura a janela da sessão a cada
+# segundo antes de desistir sozinha (o botão Tentar encaixar
+# sempre força uma varredura nova e reabre esse prazo).
+TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QLockFile, QTimer
@@ -306,6 +314,18 @@ class MainWindow(QMainWindow):
                 connection_id, sessao["nome"], sessao["plataforma"]
             )
 
+    def _outra_sessao_na_tela(self, connection_id):
+        """True se o técnico está olhando outra aba de sessão."""
+        if not hasattr(self, "pages"):
+            return False
+        atual = self.pages.currentWidget()
+        return any(
+            cid != connection_id
+            and sessao.get("pagina") is not None
+            and sessao["pagina"] is atual
+            for cid, sessao in self.sessoes_ativas.items()
+        )
+
     def _confirmar_sessao(self, connection_id, janela=None,
                           selecionar=True):
         """Sessão aguardando vira conectada (janela ou IPC)."""
@@ -314,6 +334,13 @@ class MainWindow(QMainWindow):
             return False
         ja_conectada = sessao.get("estado_conexao") == "conectada"
         sessao["estado_conexao"] = "conectada"
+        if not ja_conectada:
+            # Conectou: reabre o prazo para achar/encaixar a
+            # janela, mesmo que a autorização tenha demorado.
+            sessao["deteccao_deadline"] = (
+                datetime.now() + TIMEOUT_DETECCAO_JANELA
+            )
+            sessao["deteccao_encerrada"] = False
         if janela is not None:
             sessao["janela"] = janela
             pagina = sessao.get("pagina")
@@ -324,7 +351,9 @@ class MainWindow(QMainWindow):
         if selecionar and not ja_conectada:
             # Mostra a página da sessão ANTES de encaixar: a área
             # precisa estar visível e com tamanho real para a
-            # janela remota entrar nela.
+            # janela remota entrar nela. Quem chama pela detecção
+            # passa selecionar=False se outra aba está na tela,
+            # para não roubar o foco do técnico.
             self.selecionar_sessao(connection_id)
         if self._conexoes_dentro_app():
             self._criar_pagina_sessao(connection_id)
@@ -333,42 +362,223 @@ class MainWindow(QMainWindow):
         self.atualizar_dados_interface()
         return True
 
-    def _detectar_janelas_sessoes(self):
-        """Procura a janela das sessões aguardando/sem encaixe."""
+    def _varrer_sessao(self, connection_id, forcar=False):
+        """Uma varredura completa atrás da janela desta sessão.
+
+        Roda a cada segundo (tick) enquanto a sessão aguarda a
+        janela e na hora quando o técnico clica em Tentar
+        encaixar. Cada varredura vai para o log com as janelas
+        vistas e o motivo de cada descarte. Devolve a janela
+        escolhida ou None.
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None or sessao.get("encaixada"):
+            return sessao.get("janela") if sessao else None
+        if sessao.get("janela") is not None:
+            return sessao["janela"]
+        agora = datetime.now()
+        deadline = sessao.get("deteccao_deadline")
+        if forcar:
+            # Botão Tentar encaixar: varredura nova completa já,
+            # mesmo depois do timeout, e prazo reaberto.
+            sessao["deteccao_deadline"] = (
+                agora + TIMEOUT_DETECCAO_JANELA
+            )
+            sessao["deteccao_encerrada"] = False
+        elif deadline is not None and agora > deadline:
+            if not sessao.get("deteccao_encerrada"):
+                sessao["deteccao_encerrada"] = True
+                _log_encaixe(
+                    f"sessão {connection_id}: detecção automática "
+                    "encerrada por timeout; Tentar encaixar "
+                    "força nova varredura"
+                )
+            return None
+        if sessao.get("teste"):
+            try:
+                return self._localizar_janela_sessao(sessao)
+            except Exception:
+                return None
+        excluir = [
+            outra["janela"].window_id
+            for outra in self.sessoes_ativas.values()
+            if outra.get("janela") is not None
+        ]
+        conhecidas = sessao.setdefault(
+            "janelas_conhecidas",
+            set(sessao.get("janelas_antes") or ()),
+        )
+        snapshot = bool(
+            sessao.get("snapshot_janelas_realizado")
+            or sessao.get("janelas_antes")
+        )
+        listar = getattr(self.gerenciador_janela, "listar_janelas", None)
+        if listar is None:
+            # Gerenciador sem listagem (dublês antigos): caminho
+            # de localização anterior, sem aprendizagem.
+            localizar = getattr(
+                self.gerenciador_janela, "localizar_sessao", None
+            )
+            if localizar is not None:
+                return localizar(
+                    peer_id=sessao["peer_id"],
+                    excluir_ids=excluir,
+                    ids_antes=sessao.get("janelas_antes") or (),
+                    processo_esperado=(
+                        self._processo_rustdesk_esperado()
+                    ),
+                )
+            return self._localizar_janela_sessao(sessao)
+        try:
+            janelas = listar()
+        except Exception as erro:
+            _log_encaixe(
+                f"sessão {connection_id}: varredura falhou ao "
+                f"listar janelas: {erro}"
+            )
+            return None
+        candidatas, avaliacoes = avaliar_janelas_sessao(
+            janelas,
+            peer_id=sessao["peer_id"],
+            excluir_ids=excluir,
+            ids_antes=sessao.get("janelas_antes") or (),
+            processo_esperado=self._processo_rustdesk_esperado(),
+            ids_conhecidas=conhecidas,
+            snapshot_realizado=snapshot,
+        )
+        escolhida = selecionar_candidata(
+            candidatas, sessao["peer_id"],
+            snapshot_realizado=snapshot,
+        )
+        _log_encaixe(
+            f"sessão {connection_id} varredura"
+            + (" forçada" if forcar else "")
+            + f": {len(avaliacoes)} janela(s) do RustDesk, "
+            f"{len(candidatas)} candidata(s), escolhida="
+            f"{escolhida.window_id if escolhida else None}, "
+            f"estado={sessao.get('estado_conexao')}, "
+            f"snapshot_realizado={snapshot}, "
+            f"conhecidas={sorted(conhecidas)}, "
+            f"principal_provavel="
+            f"{sessao.get('principal_provavel_id')}"
+        )
+        for janela, eh_candidata, motivo in avaliacoes:
+            _log_encaixe(
+                f"  janela {janela.window_id} pid={janela.pid} "
+                f"titulo={janela.titulo!r} "
+                f"processo={janela.processo!r} "
+                f"classe={getattr(janela, 'classe', '')!r} "
+                f"tipo={getattr(janela, 'tipo', '')!r} "
+                f"{janela.largura}x{janela.altura} "
+                f"nova={janela.window_id not in conhecidas} "
+                f"candidata={eh_candidata}: {motivo}"
+            )
+        if escolhida is not None:
+            if (
+                titulo_generico(escolhida, sessao["peer_id"])
+                and sessao.get("principal_provavel_id") is None
+                and not conhecidas
+            ):
+                # Snapshot vazio e esta é a primeira janela
+                # genérica grande vista: é a principal que abriu
+                # junto com o clique, não a sessão (que só existe
+                # depois da autorização). Registra e continua
+                # aguardando a janela posterior — nunca encaixa
+                # a principal. (Evidência do log real: snapshot
+                # [], principal 912x713 título 'rustdesk'.)
+                sessao["principal_provavel_id"] = (
+                    escolhida.window_id
+                )
+                conhecidas.add(escolhida.window_id)
+                sessao["snapshot_janelas_realizado"] = True
+                _log_encaixe(
+                    f"sessão {connection_id}: janela "
+                    f"{escolhida.window_id} é a primeira genérica "
+                    "vista após o clique: principal provável, "
+                    "não encaixar; aguardando a da sessão"
+                )
+                return None
+            return escolhida
+        # Nenhuma candidata segura: aprende a janela principal.
+        # Principal e sessão têm o mesmo título genérico/classe/
+        # pid; a principal é a grande genérica vista primeiro
+        # (no snapshot ou nas primeiras varreduras, antes da
+        # autorização). Registrando ela como conhecida, a janela
+        # que surgir depois é a da sessão. Se principal e sessão
+        # surgirem juntas na mesma varredura (ambíguas), registra
+        # só a primeira vista e a próxima varredura decide.
+        if sessao.get("principal_provavel_id") is None:
+            for janela, eh_candidata, motivo in avaliacoes:
+                if janela.window_id in conhecidas:
+                    continue
+                if janela.window_id in excluir:
+                    continue
+                if janela.area < 500 * 350:
+                    continue
+                if "diálogo" in motivo or "utilitário" in motivo:
+                    continue
+                # Só aprende como principal janela genérica ou
+                # candidata ambígua; janela com código/nome do
+                # cliente nunca vira "principal".
+                generica = not eh_candidata or (
+                    len(candidatas) > 1
+                    and janela in candidatas
+                )
+                if not generica:
+                    continue
+                sessao["principal_provavel_id"] = janela.window_id
+                conhecidas.add(janela.window_id)
+                sessao["snapshot_janelas_realizado"] = True
+                _log_encaixe(
+                    f"sessão {connection_id}: janela "
+                    f"{janela.window_id} registrada como "
+                    "principal provável (vista primeiro); "
+                    "aguardando janela posterior da sessão"
+                )
+                break
+        return None
+
+    def _detectar_janelas_sessoes(self, forcar=False,
+                                  connection_id_alvo=None):
+        """Procura a janela das sessões aguardando/sem encaixe.
+
+        Chamado a cada segundo pelo tick de cronômetros enquanto
+        houver sessão sem janela encaixada — a janela da sessão
+        só existe depois da autorização, então uma varredura só
+        no clique (evidência do log real) nunca a encontra.
+        """
         for connection_id, sessao in list(self.sessoes_ativas.items()):
-            aguardando = sessao.get("estado_conexao") == "aguardando"
-            if not aguardando and (
-                sessao.get("encaixada") or sessao.get("janela")
+            if (
+                connection_id_alvo is not None
+                and connection_id != connection_id_alvo
             ):
                 continue
-            janela = None
+            aguardando = sessao.get("estado_conexao") == "aguardando"
+            if sessao.get("encaixada") or sessao.get("janela"):
+                continue
+            if not self._conexoes_dentro_app():
+                continue
             try:
-                if sessao.get("teste"):
-                    janela = self._localizar_janela_sessao(sessao)
-                else:
-                    localizar = getattr(
-                        self.gerenciador_janela,
-                        "localizar_sessao", None,
-                    )
-                    if localizar is not None:
-                        excluir = [
-                            outra["janela"].window_id
-                            for outra in self.sessoes_ativas.values()
-                            if outra.get("janela") is not None
-                        ]
-                        janela = localizar(
-                            peer_id=sessao["peer_id"],
-                            excluir_ids=excluir,
-                            ids_antes=sessao.get("janelas_antes") or (),
-                            processo_esperado=(
-                                self._processo_rustdesk_esperado()
-                            ),
-                        )
+                janela = self._varrer_sessao(
+                    connection_id, forcar=forcar
+                )
             except Exception:
                 janela = None
             if janela is not None:
                 if aguardando:
-                    self._confirmar_sessao(connection_id, janela)
+                    outra_na_tela = self._outra_sessao_na_tela(
+                        connection_id
+                    )
+                    if outra_na_tela:
+                        _log_encaixe(
+                            f"sessão {connection_id}: janela "
+                            "encontrada com outra aba na tela; "
+                            "encaixando sem trocar de aba"
+                        )
+                    self._confirmar_sessao(
+                        connection_id, janela,
+                        selecionar=not outra_na_tela,
+                    )
                 else:
                     sessao["janela"] = janela
                     self.tentar_encaixar_sessao(connection_id)
@@ -530,7 +740,8 @@ class MainWindow(QMainWindow):
                          peer_id="", window_id=None, process_id=None,
                          window_title="", teste=False,
                          estado_conexao="conectada", selecionar=True,
-                         janelas_antes=None):
+                         janelas_antes=None,
+                         snapshot_janelas_realizado=False):
         if connection_id in self.sessoes_ativas:
             # Evento repetido pode trazer a janela que faltava.
             sessao = self.sessoes_ativas[connection_id]
@@ -558,6 +769,19 @@ class MainWindow(QMainWindow):
             "ipc_connection_id": None,
             "atendimento_iniciado": False,
             "janelas_antes": set(janelas_antes or ()),
+            # Snapshot vazio também é snapshot: distingue de
+            # "não sei o que havia antes do clique".
+            "snapshot_janelas_realizado": bool(
+                snapshot_janelas_realizado or janelas_antes
+            ),
+            # Janelas já vistas nas varreduras (principal
+            # provável incluída); a da sessão é a posterior.
+            "janelas_conhecidas": set(janelas_antes or ()),
+            "principal_provavel_id": None,
+            "deteccao_deadline": (
+                datetime.now() + TIMEOUT_DETECCAO_JANELA
+            ),
+            "deteccao_encerrada": False,
             "avisou_aguardando": False,
         }
         self.barra_sessoes.adicionar_aba(
@@ -637,6 +861,7 @@ class MainWindow(QMainWindow):
             estado_conexao="aguardando",
             selecionar=False,
             janelas_antes=janelas_antes,
+            snapshot_janelas_realizado=True,
         )
         for atraso in (400, 1200, 2500):
             QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
@@ -716,7 +941,9 @@ class MainWindow(QMainWindow):
             inicio=sessao["inicio"],
         )
         pagina.tentar_encaixar_solicitado.connect(
-            self.tentar_encaixar_sessao
+            lambda cid: self.tentar_encaixar_sessao(
+                cid, forcar_varredura=True
+            )
         )
         pagina.trazer_frente_solicitado.connect(
             self.trazer_sessao_para_frente
@@ -756,8 +983,14 @@ class MainWindow(QMainWindow):
             **extras,
         )
 
-    def tentar_encaixar_sessao(self, connection_id):
-        """Tenta encaixar a janela da sessão; fallback sem quebrar."""
+    def tentar_encaixar_sessao(self, connection_id,
+                               forcar_varredura=False):
+        """Tenta encaixar a janela da sessão; fallback sem quebrar.
+
+        ``forcar_varredura`` é o botão Tentar encaixar: procura a
+        janela de novo, completa, na hora — antes ele só logava
+        a tentativa sem varrer (evidência do log real).
+        """
         sessao = self.sessoes_ativas.get(connection_id)
         if sessao is None or not self._conexoes_dentro_app():
             return False
@@ -769,7 +1002,11 @@ class MainWindow(QMainWindow):
             and hasattr(self, "pages")
             and self.pages.currentWidget() is not pagina
             and sessao.get("estado_conexao") == "conectada"
+            and not self._outra_sessao_na_tela(connection_id)
         ):
+            # Mostra a página antes de encaixar, mas nunca rouba
+            # a tela de outra aba de sessão que o técnico está
+            # usando; nesse caso encaixa em segundo plano.
             self.selecionar_sessao(connection_id)
         _log_encaixe(
             f"tentando encaixar sessão {connection_id} "
@@ -790,26 +1027,14 @@ class MainWindow(QMainWindow):
                         titulo=janela.titulo or sessao["window_title"],
                         processo=janela.processo,
                     )
-            if janela is None:
+            if janela is None and sessao.get("teste"):
                 janela = self._localizar_janela_sessao(sessao)
             if janela is None and not sessao.get("teste"):
-                localizar = getattr(
-                    self.gerenciador_janela, "localizar_sessao", None
+                # Varredura completa (com log de motivos e
+                # aprendizagem da principal), igual à periódica.
+                janela = self._varrer_sessao(
+                    connection_id, forcar=forcar_varredura
                 )
-                if localizar is not None:
-                    excluir = [
-                        outra["janela"].window_id
-                        for outra in self.sessoes_ativas.values()
-                        if outra.get("janela") is not None
-                    ]
-                    janela = localizar(
-                        peer_id=sessao["peer_id"],
-                        excluir_ids=excluir,
-                        ids_antes=sessao.get("janelas_antes") or (),
-                        processo_esperado=(
-                            self._processo_rustdesk_esperado()
-                        ),
-                    )
             if janela is None:
                 pagina.mostrar_separada(
                     "A janela de teste está aberta separada. "
@@ -2156,11 +2381,19 @@ class MainWindow(QMainWindow):
                 estado_conexao="aguardando",
                 selecionar=False,
                 janelas_antes=janelas_antes,
+                snapshot_janelas_realizado=True,
             )
         else:
             sessao = self.sessoes_ativas[existente]
             if sessao.get("estado_conexao") == "aguardando":
                 sessao["janelas_antes"] = janelas_antes
+                sessao["snapshot_janelas_realizado"] = True
+                sessao["janelas_conhecidas"] = set(janelas_antes)
+                sessao["principal_provavel_id"] = None
+                sessao["deteccao_deadline"] = (
+                    datetime.now() + TIMEOUT_DETECCAO_JANELA
+                )
+                sessao["deteccao_encerrada"] = False
                 sessao["inicio"] = datetime.now()
                 sessao["avisou_aguardando"] = False
         # Procura a janela já nos primeiros instantes, sem esperar

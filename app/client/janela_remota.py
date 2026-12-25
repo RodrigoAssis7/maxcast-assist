@@ -19,6 +19,8 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 
+from app.client.log_diagnostico import registrar as _log
+
 
 class ErroEncaixe(RuntimeError):
     """O encaixe não foi possível; a sessão segue separada."""
@@ -32,6 +34,8 @@ class JanelaRemota:
     processo: str = ""
     largura: int = 0
     altura: int = 0
+    classe: str = ""
+    tipo: str = ""
 
     @property
     def area(self):
@@ -133,10 +137,16 @@ def eh_janela_rustdesk(janela, processo_esperado=""):
     executável configurado, que pode ter outro nome no fork)."""
     processo = _normalizar(janela.processo)
     titulo = _normalizar(janela.titulo)
+    classe = _normalizar(getattr(janela, "classe", ""))
     esperado = _normalizar(processo_esperado)
-    if "rustdesk" in processo or "rustdesk" in titulo:
+    if (
+        "rustdesk" in processo or "rustdesk" in titulo
+        or "rustdesk" in classe
+    ):
         return True
-    return bool(esperado) and esperado in processo
+    return bool(esperado) and (
+        esperado in processo or esperado in classe
+    )
 
 
 def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
@@ -162,14 +172,29 @@ def candidatas_sessao(janelas, peer_id="", excluir_ids=(),
         titulo = _normalizar(janela.titulo)
         digitos_titulo = re.sub(r"\D", "", janela.titulo or "")
         tem_codigo = bool(codigo) and codigo in digitos_titulo
-        # Janela principal do RustDesk não é sessão, salvo se o
-        # título trouxer o código do cliente.
-        if titulo in ("", "rustdesk", "maxcast assist") and not tem_codigo:
+        # Diálogos/utilitários do RustDesk (autenticação, avisos)
+        # nunca são a tela da sessão.
+        tipo = _normalizar(getattr(janela, "tipo", ""))
+        if any(
+            marca in tipo
+            for marca in ("dialog", "utility", "splash", "dock")
+        ):
             continue
+        nova = bool(antes) and janela.window_id not in antes
+        # Título genérico ("RustDesk" seco ou vazio) é o caso real
+        # da janela de sessão do RustDesk Flutter: o código fica
+        # dentro da janela, não no título. Ela só é candidata se
+        # apareceu DEPOIS do clique em Conectar (a janela
+        # principal já existia no snapshot) e for grande o
+        # bastante para ser uma tela remota, não um diálogo.
+        if titulo in ("", "rustdesk", "maxcast assist") \
+                and not tem_codigo:
+            if not nova or janela.area < 500 * 350:
+                continue
         pontos = 2
         if tem_codigo:
             pontos += 5
-        if antes and janela.window_id not in antes:
+        if nova:
             pontos += 4
         if janela.area >= 800 * 500:
             pontos += 3
@@ -258,10 +283,50 @@ class GerenciadorJanelaRemota:
     def localizar_sessao(self, peer_id="", excluir_ids=(),
                          ids_antes=(), processo_esperado=""):
         """Detecção ativa da janela da sessão, sem depender do IPC."""
-        return escolher_candidata_sessao(
-            self.listar_janelas(), peer_id, excluir_ids,
+        janelas = self.listar_janelas()
+        escolhida = escolher_candidata_sessao(
+            janelas, peer_id, excluir_ids,
             ids_antes, processo_esperado,
         )
+        if escolhida is None:
+            vistas = [
+                j for j in janelas
+                if eh_janela_rustdesk(j, processo_esperado)
+            ]
+            # A detecção roda a cada segundo; só loga quando o
+            # conjunto de janelas muda, para não inundar o log.
+            assinatura = tuple(sorted(
+                (j.window_id, j.titulo, j.largura, j.altura)
+                for j in vistas
+            ))
+            if assinatura == getattr(
+                self, "_ultima_assinatura_deteccao", None
+            ):
+                return None
+            self._ultima_assinatura_deteccao = assinatura
+            _log(
+                "detecção: nenhuma candidata segura; janelas do "
+                f"RustDesk vistas: {len(vistas)}; snapshot antes: "
+                f"{sorted(int(i) for i in ids_antes if i)}"
+            )
+            for janela in vistas:
+                _log(
+                    f"  janela {janela.window_id} pid={janela.pid} "
+                    f"titulo={janela.titulo!r} "
+                    f"processo={janela.processo!r} "
+                    f"classe={getattr(janela, 'classe', '')!r} "
+                    f"tipo={getattr(janela, 'tipo', '')!r} "
+                    f"{janela.largura}x{janela.altura} "
+                    f"nova={janela.window_id not in set(ids_antes or ())}"
+                )
+        else:
+            _log(
+                f"detecção: janela da sessão {escolhida.window_id} "
+                f"pid={escolhida.pid} titulo={escolhida.titulo!r} "
+                f"processo={escolhida.processo!r} "
+                f"{escolhida.largura}x{escolhida.altura}"
+            )
+        return escolhida
 
     def obter(self, window_id):
         """Valida uma janela informada pelo IPC (window_id)."""
@@ -316,20 +381,40 @@ class GerenciadorJanelaRemota:
                 "janela de outro programa dentro do Maxcast."
             )
         if ambiente == "x11":
-            from PySide6.QtCore import Qt
-            from PySide6.QtGui import QWindow
-            from PySide6.QtWidgets import QWidget
-
-            qwindow = QWindow.fromWinId(int(janela.window_id))
-            if qwindow is None:
-                raise ErroEncaixe(
-                    "Não foi possível encaixar a janela da sessão."
+            # Encaixe direto via XReparentWindow para dentro da
+            # área da sessão. O caminho anterior
+            # (QWindow.fromWinId + createWindowContainer) não
+            # encaixou a janela real do RustDesk nos testes do
+            # Rodrigo e, pior, o código marcava "encaixada" sem
+            # conferir se a janela tinha realmente mudado de pai.
+            # Aqui o encaixe só é dado como feito depois de
+            # verificar no X11 que o pai da janela é a área.
+            area_id = int(area.winId())
+            largura = max(int(area.width()), 320)
+            altura = max(int(area.height()), 240)
+            lib, display = self._abrir_display()
+            try:
+                ok = self._reparent_x11(
+                    lib, display, int(janela.window_id),
+                    area_id, largura, altura,
                 )
-            container = QWidget.createWindowContainer(qwindow, area)
-            container.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            # Mantém a QWindow viva junto do container.
-            container._maxcast_qwindow = qwindow
-            return container
+            finally:
+                lib.XCloseDisplay(display)
+            if not ok:
+                _log(
+                    "encaixe X11 recusado: janela "
+                    f"{janela.window_id} não mudou para dentro "
+                    f"da área {area_id}; sessão segue separada"
+                )
+                raise ErroEncaixe(
+                    "O gerenciador de janelas não deixou encaixar "
+                    "a tela da sessão aqui dentro."
+                )
+            _log(
+                f"encaixe X11 ok: janela {janela.window_id} "
+                f"dentro da área {area_id} ({largura}x{altura})"
+            )
+            return None
         if ambiente == "windows":
             self._encaixar_windows(janela, area)
             return None
@@ -348,15 +433,28 @@ class GerenciadorJanelaRemota:
             pass
 
     def redimensionar(self, janela, area):
-        if self.ambiente() != "windows" or janela is None:
+        if janela is None:
             return
         try:
-            import ctypes
+            if self.ambiente() == "x11":
+                lib, display = self._abrir_display()
+                try:
+                    lib.XMoveResizeWindow(
+                        display, int(janela.window_id), 0, 0,
+                        max(int(area.width()), 1),
+                        max(int(area.height()), 1),
+                    )
+                    lib.XFlush(display)
+                finally:
+                    lib.XCloseDisplay(display)
+            elif self.ambiente() == "windows":
+                import ctypes
 
-            ctypes.windll.user32.MoveWindow(
-                int(janela.window_id), 0, 0,
-                max(area.width(), 1), max(area.height(), 1), True,
-            )
+                ctypes.windll.user32.MoveWindow(
+                    int(janela.window_id), 0, 0,
+                    max(area.width(), 1),
+                    max(area.height(), 1), True,
+                )
         except Exception:
             pass
 
@@ -470,6 +568,17 @@ class GerenciadorJanelaRemota:
         lib.XGetClassHint.argtypes = [void_p, ulong, void_p]
         lib.XGetWindowAttributes.argtypes = [void_p, ulong, void_p]
         lib.XMapWindow.argtypes = [void_p, ulong]
+        lib.XUnmapWindow.argtypes = [void_p, ulong]
+        lib.XMoveResizeWindow.argtypes = [
+            void_p, ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint,
+        ]
+        lib.XChangeProperty.argtypes = [
+            void_p, ulong, ulong, ulong, ctypes.c_int,
+            ctypes.c_int, void_p, ctypes.c_int,
+        ]
+        lib.XGetAtomName.argtypes = [void_p, ulong]
+        lib.XGetAtomName.restype = void_p
         lib.XRaiseWindow.argtypes = [void_p, ulong]
         lib.XSetInputFocus.argtypes = [
             void_p, ulong, ctypes.c_int, ulong
@@ -533,7 +642,7 @@ class GerenciadorJanelaRemota:
                 titulo = self._titulo_x11(lib, display, atual)
                 classe = self._classe_x11(lib, display, atual)
                 pid = self._pid_x11(lib, display, atual)
-                if titulo or classe:
+                if titulo or classe or pid:
                     largura, altura = self._tamanho_x11(
                         lib, display, atual
                     )
@@ -541,9 +650,11 @@ class GerenciadorJanelaRemota:
                         window_id=int(atual),
                         pid=pid,
                         titulo=titulo,
-                        processo=self._processo_linux(pid) or classe,
+                        processo=self._processo_linux(pid),
                         largura=largura,
                         altura=altura,
+                        classe=classe,
+                        tipo=self._tipo_x11(lib, display, atual),
                     ))
             return janelas
         finally:
@@ -638,6 +749,27 @@ class GerenciadorJanelaRemota:
                 lib.XFree(ponteiro)
         return " ".join(partes)
 
+    def _tipo_x11(self, lib, display, janela):
+        atomo = self._propriedade_x11(
+            lib, display, janela, "_NET_WM_WINDOW_TYPE"
+        )
+        if not isinstance(atomo, int) or not atomo:
+            return ""
+        try:
+            nome = lib.XGetAtomName(display, atomo)
+        except Exception:
+            return ""
+        if not nome:
+            return ""
+        import ctypes
+
+        try:
+            return ctypes.string_at(nome).decode(
+                "utf-8", "replace"
+            )
+        finally:
+            lib.XFree(nome)
+
     def _pid_x11(self, lib, display, janela):
         pid = self._propriedade_x11(lib, display, janela, "_NET_WM_PID")
         return int(pid) if isinstance(pid, int) and pid > 0 else None
@@ -727,6 +859,87 @@ class GerenciadorJanelaRemota:
             lib.XFlush(display)
         finally:
             lib.XCloseDisplay(display)
+
+    def _pai_x11(self, lib, display, janela_id):
+        import ctypes
+
+        raiz = ctypes.c_ulong()
+        pai = ctypes.c_ulong()
+        filhos = ctypes.POINTER(ctypes.c_ulong)()
+        quantidade = ctypes.c_uint()
+        ok = lib.XQueryTree(
+            display, int(janela_id), ctypes.byref(raiz),
+            ctypes.byref(pai), ctypes.byref(filhos),
+            ctypes.byref(quantidade),
+        )
+        if filhos:
+            lib.XFree(filhos)
+        return int(pai.value) if ok else None
+
+    def _reparent_x11(self, lib, display, janela_id, pai_id,
+                      largura, altura):
+        """Reparenta a janela para dentro da área e verifica.
+
+        Desmapeia antes (o gerenciador de janelas solta a janela),
+        tira as decorações via _MOTIF_WM_HINTS, reparenta,
+        redimensiona para a área e remapeia. Só devolve True se o
+        pai confirmado no X11 for a área; se o gerenciador
+        recusar/devolver, restaura a janela na área de trabalho.
+        """
+        import ctypes
+
+        janela_id = int(janela_id)
+        pai_id = int(pai_id)
+        raiz = int(lib.XDefaultRootWindow(display))
+        pai_antes = self._pai_x11(lib, display, janela_id)
+        _log(
+            f"reparent X11: janela {janela_id} pai atual "
+            f"{pai_antes} -> área {pai_id}"
+        )
+        if pai_antes == pai_id:
+            lib.XMoveResizeWindow(
+                display, janela_id, 0, 0,
+                max(int(largura), 1), max(int(altura), 1),
+            )
+            lib.XMapWindow(display, janela_id)
+            lib.XFlush(display)
+            return True
+        # Sem decorações dentro da aba.
+        try:
+            hints = (ctypes.c_ulong * 5)(2, 0, 0, 0, 0)
+            lib.XChangeProperty(
+                display, janela_id,
+                lib.XInternAtom(display, b"_MOTIF_WM_HINTS", False),
+                lib.XInternAtom(display, b"_MOTIF_WM_HINTS", False),
+                32, 0, hints, 5,
+            )
+        except Exception:
+            pass
+        lib.XUnmapWindow(display, janela_id)
+        lib.XFlush(display)
+        lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
+        lib.XMoveResizeWindow(
+            display, janela_id, 0, 0,
+            max(int(largura), 1), max(int(altura), 1),
+        )
+        lib.XMapWindow(display, janela_id)
+        lib.XFlush(display)
+        pai_depois = self._pai_x11(lib, display, janela_id)
+        _log(
+            f"reparent X11: janela {janela_id} pai depois "
+            f"{pai_depois} (esperado {pai_id})"
+        )
+        if pai_depois == pai_id:
+            return True
+        # Recusado: devolve a janela visível na área de trabalho,
+        # nunca deixa a sessão escondida/quebrada.
+        try:
+            lib.XReparentWindow(display, janela_id, raiz, 0, 0)
+            lib.XMapWindow(display, janela_id)
+            lib.XFlush(display)
+        except Exception:
+            pass
+        return False
 
     def _liberar_x11(self, janela):
         lib, display = self._abrir_display()

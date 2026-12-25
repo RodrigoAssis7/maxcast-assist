@@ -1,0 +1,164 @@
+"""Correção do encaixe: título genérico, reparent verificado, log."""
+
+import os
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["MAXCAST_ASSIST_LOG"] = os.path.join(
+    os.path.dirname(__file__), ".encaixe-teste.log"
+)
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.client.janela_remota import (
+    GerenciadorJanelaRemota,
+    JanelaRemota,
+    candidatas_sessao,
+    escolher_candidata_sessao,
+)
+from app.client.log_diagnostico import mascarar, registrar
+
+
+class TestCandidataTituloGenerico(unittest.TestCase):
+    def test_janela_nova_titulo_rustdesk_e_candidata(self):
+        # Caso real do RustDesk Flutter: título "RustDesk" seco,
+        # código dentro da janela. Nova desde o snapshot e grande
+        # = sessão; a principal já existia e fica fora.
+        principal = JanelaRemota(
+            1, 10, "RustDesk", "rustdesk", 1100, 750,
+            classe="rustdesk RustDesk",
+        )
+        sessao = JanelaRemota(
+            2, 10, "RustDesk", "rustdesk", 1500, 950,
+            classe="rustdesk RustDesk",
+        )
+        escolhida = escolher_candidata_sessao(
+            [principal, sessao], "987654321", ids_antes=[1]
+        )
+        self.assertEqual(escolhida.window_id, 2)
+
+    def test_titulo_generico_sem_snapshot_nao_rouba(self):
+        sessao = JanelaRemota(
+            2, 10, "RustDesk", "rustdesk", 1500, 950
+        )
+        self.assertIsNone(
+            escolher_candidata_sessao([sessao], "987654321")
+        )
+        self.assertEqual(candidatas_sessao([sessao]), [])
+
+    def test_titulo_generico_pequena_nao_e_sessao(self):
+        dialogo = JanelaRemota(
+            3, 10, "RustDesk", "rustdesk", 420, 300
+        )
+        self.assertIsNone(escolher_candidata_sessao(
+            [dialogo], "987654321", ids_antes=[1]
+        ))
+
+    def test_dialogo_nunca_e_candidata(self):
+        dialogo = JanelaRemota(
+            4, 10, "Autenticação", "rustdesk", 900, 600,
+            tipo="_NET_WM_WINDOW_TYPE_DIALOG",
+        )
+        self.assertIsNone(escolher_candidata_sessao(
+            [dialogo], "987654321", ids_antes=[1]
+        ))
+
+    def test_classe_identifica_rustdesk_sem_processo(self):
+        sessao = JanelaRemota(
+            5, None, "RustDesk", "", 1500, 950,
+            classe="rustdesk RustDesk",
+        )
+        escolhida = escolher_candidata_sessao(
+            [sessao], "987654321", ids_antes=[1]
+        )
+        self.assertEqual(escolhida.window_id, 5)
+
+
+class LibX11Fake:
+    """X11 de mentira: registra chamadas e simula o pai."""
+
+    def __init__(self, pai_inicial=999, aceita=True):
+        self.pai = pai_inicial
+        self.aceita = aceita
+        self.chamadas = []
+
+    def XDefaultRootWindow(self, display):
+        return 999
+
+    def XQueryTree(self, display, janela, raiz, pai, filhos,
+                   quantidade):
+        pai._obj.value = self.pai
+        quantidade._obj.value = 0
+        return 1
+
+    def XFree(self, ponteiro):
+        pass
+
+    def XInternAtom(self, display, nome, so_existente):
+        return 42
+
+    def XChangeProperty(self, *args):
+        self.chamadas.append("hints")
+        return 1
+
+    def XUnmapWindow(self, display, janela):
+        self.chamadas.append("unmap")
+
+    def XMapWindow(self, display, janela):
+        self.chamadas.append("map")
+
+    def XReparentWindow(self, display, janela, pai, x, y):
+        self.chamadas.append(("reparent", pai))
+        if self.aceita or pai == 999:
+            self.pai = pai
+
+    def XMoveResizeWindow(self, display, janela, x, y, w, h):
+        self.chamadas.append(("moveresize", w, h))
+
+    def XFlush(self, display):
+        pass
+
+
+class TestReparentVerificado(unittest.TestCase):
+    def test_reparent_confirma_pai(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        ok = gerenciador._reparent_x11(lib, 1, 555, 777, 800, 600)
+        self.assertTrue(ok)
+        self.assertEqual(lib.pai, 777)
+        self.assertIn("unmap", lib.chamadas)
+        self.assertIn(("reparent", 777), lib.chamadas)
+
+    def test_reparent_recusado_restaura_na_area_de_trabalho(self):
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake(aceita=False)
+        ok = gerenciador._reparent_x11(lib, 1, 555, 777, 800, 600)
+        self.assertFalse(ok)
+        # Devolvida para a raiz e remapeada: sessão não some.
+        self.assertEqual(lib.pai, 999)
+        self.assertEqual(lib.chamadas[-1], "map")
+
+
+class TestLogDiagnostico(unittest.TestCase):
+    def test_mascara_codigo_longo(self):
+        self.assertNotIn("987654321", mascarar("peer 987654321 ok"))
+        self.assertIn("***21", mascarar("peer 987654321 ok"))
+        self.assertEqual(
+            mascarar("janela 12345"), "janela 12345"
+        )
+
+    def test_registra_em_arquivo_mascarado(self):
+        with tempfile.TemporaryDirectory() as pasta:
+            caminho = Path(pasta) / "encaixe.log"
+            registrar(
+                "sessão 987654321 encaixada",
+                env={"MAXCAST_ASSIST_LOG": str(caminho)},
+            )
+            conteudo = caminho.read_text(encoding="utf-8")
+            self.assertIn("[MAXCAST ENCAIXE]", conteudo)
+            self.assertNotIn("987654321", conteudo)
+
+
+if __name__ == "__main__":
+    unittest.main()

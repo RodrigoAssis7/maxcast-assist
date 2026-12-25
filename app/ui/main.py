@@ -11,6 +11,7 @@ from app.client.janela_remota import (
     JanelaRemota,
     eh_janela_rustdesk,
 )
+from app.client.log_diagnostico import registrar as _log_encaixe
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.data.configuracoes import Configuracoes
@@ -320,11 +321,14 @@ class MainWindow(QMainWindow):
                 pagina.janela = janela
         self._registrar_atendimento_sessao(connection_id)
         self._atualizar_dados_sessao(connection_id)
+        if selecionar and not ja_conectada:
+            # Mostra a página da sessão ANTES de encaixar: a área
+            # precisa estar visível e com tamanho real para a
+            # janela remota entrar nela.
+            self.selecionar_sessao(connection_id)
         if self._conexoes_dentro_app():
             self._criar_pagina_sessao(connection_id)
             self.tentar_encaixar_sessao(connection_id)
-        if selecionar and not ja_conectada:
-            self.selecionar_sessao(connection_id)
         self.atualizar_status_sessoes()
         self.atualizar_dados_interface()
         return True
@@ -474,6 +478,12 @@ class MainWindow(QMainWindow):
                     pendente.peer_platform if pendente else ""
                 ),
                 peer_id,
+            )
+            _log_encaixe(
+                "evento IPC connected recebido "
+                f"(conexão {evento.connection_id}, "
+                f"window_id={evento.window_id}, "
+                f"pid={evento.process_id})"
             )
             self._notificar_conexao(evento)
             self._confirmar_sessao(existente)
@@ -754,6 +764,19 @@ class MainWindow(QMainWindow):
         pagina = self._criar_pagina_sessao(connection_id)
         if sessao.get("encaixada"):
             return True
+        if (
+            pagina is not None
+            and hasattr(self, "pages")
+            and self.pages.currentWidget() is not pagina
+            and sessao.get("estado_conexao") == "conectada"
+        ):
+            self.selecionar_sessao(connection_id)
+        _log_encaixe(
+            f"tentando encaixar sessão {connection_id} "
+            f"(janela conhecida: "
+            f"{getattr(sessao.get('janela'), 'window_id', None)}, "
+            f"window_id IPC: {sessao.get('window_id')})"
+        )
         try:
             janela = sessao.get("janela")
             if janela is None and sessao.get("window_id"):
@@ -810,6 +833,9 @@ class MainWindow(QMainWindow):
                 janela, pagina.area_encaixe
             )
         except ErroEncaixe as erro:
+            _log_encaixe(
+                f"encaixe da sessão {connection_id} falhou: {erro}"
+            )
             janela = sessao.get("janela")
             pagina.mostrar_separada(
                 f"{erro} A conexão continua na janela separada "
@@ -834,6 +860,10 @@ class MainWindow(QMainWindow):
             )
             return False
         sessao["encaixada"] = True
+        _log_encaixe(
+            f"sessão {connection_id} encaixada na aba "
+            f"(janela {getattr(janela, 'window_id', None)})"
+        )
         pagina.mostrar_encaixe(container)
         pagina.definir_pode_encerrar(True)
         self.gerenciador_janela.redimensionar(
@@ -2103,6 +2133,10 @@ class MainWindow(QMainWindow):
         # se o evento IPC nunca chegar (RustDesk já rodando sem o
         # ambiente do socket, por exemplo).
         janelas_antes = self._snapshot_janelas_rustdesk()
+        _log_encaixe(
+            "conectando; janelas do RustDesk já existentes: "
+            f"{sorted(janelas_antes)}"
+        )
         try:
             RustDesk.conectar(identificador)
         except (ValueError, RuntimeError) as erro:

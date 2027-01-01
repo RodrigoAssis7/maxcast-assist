@@ -12,18 +12,26 @@ from pathlib import Path
 
 
 def diretorio_dados_padrao():
-    return Path.home() / ".local" / "share" / "maxcast-assist"
+    # Linux: ~/.local/share/maxcast-assist (como sempre).
+    # Windows: %LOCALAPPDATA%\MaxcastAssist.
+    from app.client.plataforma import (
+        diretorio_dados_padrao as _diretorio,
+    )
+    return _diretorio()
 
 
 def caminho_rustdesk_padrao():
-    """Caminho histórico do RustDesk modificado (padrão inicial)."""
-    return os.environ.get(
-        "MAXCAST_RUSTDESK_BIN",
-        str(
-            Path.home()
-            / "Documentos/rustdesk-source/rustdesk/target/release/rustdesk"
-        ),
+    """Executável inicial do RustDesk modificado.
+
+    Linux: caminho histórico do fork. Windows: ``rustdesk.exe``
+    do fork local ou da instalação, o primeiro que existir.
+    ``MAXCAST_RUSTDESK_BIN`` sempre vence; a tela de
+    Configurações pode trocar manualmente nos dois sistemas.
+    """
+    from app.client.plataforma import (
+        caminho_rustdesk_padrao as _caminho,
     )
+    return _caminho()
 
 
 TEMAS_VALIDOS = ("escuro", "claro", "sistema")

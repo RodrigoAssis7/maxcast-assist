@@ -15,6 +15,7 @@ from app.client.janela_remota import (
     titulo_generico,
 )
 from app.client.log_diagnostico import registrar as _log_encaixe
+from app.client.plataforma import diretorio_dados_padrao
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.data.configuracoes import Configuracoes
@@ -186,9 +187,14 @@ class MainWindow(QMainWindow):
         self.id_local_consultado = False
         self.id_local_valor = ""
         self.erro_ipc = ""
-        self._socket_env_anterior = os.environ.get(
-            'MAXCAST_ASSIST_SOCKET'
-        )
+        self._ipc_env_anterior = {
+            nome: os.environ.get(nome)
+            for nome in (
+                "MAXCAST_ASSIST_SOCKET",
+                "MAXCAST_ASSIST_IPC_ADDR",
+                "MAXCAST_ASSIST_IPC_TOKEN",
+            )
+        }
 
         self.setWindowTitle("Maxcast Assist")
         self.setMinimumSize(1050, 680)
@@ -222,7 +228,11 @@ class MainWindow(QMainWindow):
             servidor.iniciar()
             self.servidor_ipc = servidor
             self.erro_ipc = ""
-            os.environ["MAXCAST_ASSIST_SOCKET"] = servidor.caminho
+            # Publica o endereço do IPC para o RustDesk herdar:
+            # socket Unix no Linux; 127.0.0.1:porta + token no
+            # Windows. O token nunca é exibido nem registrado.
+            for nome, valor in servidor.variaveis_ambiente().items():
+                os.environ[nome] = valor
         except (OSError, RuntimeError) as erro:
             self.servidor_ipc = None
             # Detalhe técnico fica só para diagnóstico/copiar
@@ -1555,12 +1565,13 @@ class MainWindow(QMainWindow):
             self.servidor_ipc.encerrar()
             self.servidor_ipc = None
 
-        if self._socket_env_anterior is None:
-            os.environ.pop("MAXCAST_ASSIST_SOCKET", None)
-        else:
-            os.environ["MAXCAST_ASSIST_SOCKET"] = (
-                self._socket_env_anterior
-            )
+        # Restaura o ambiente como estava antes do IPC subir
+        # (inclusive removendo o token do Windows).
+        for nome, anterior in self._ipc_env_anterior.items():
+            if anterior is None:
+                os.environ.pop(nome, None)
+            else:
+                os.environ[nome] = anterior
 
         super().closeEvent(event)
 
@@ -3027,7 +3038,7 @@ def main():
     app.setApplicationName("Maxcast Assist")
     app.setApplicationVersion(VERSAO)
 
-    diretorio_dados = Path.home() / ".local" / "share" / "maxcast-assist"
+    diretorio_dados = diretorio_dados_padrao()
     diretorio_dados.mkdir(parents=True, exist_ok=True)
 
     bloqueio = QLockFile(str(diretorio_dados / "maxcast-assist.lock"))

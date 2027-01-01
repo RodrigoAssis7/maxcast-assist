@@ -1,0 +1,111 @@
+# Patch do fork RustDesk — IPC Maxcast também no Windows
+#
+# Onde aplicar: repositório do fork (~/Documentos/rustdesk-source/rustdesk
+# na máquina do Rodrigo), branch maxcast-assist-integration, arquivo
+# src/server/connection.rs. NÃO tocar nos arquivos não rastreados:
+# .pkgconfig/, return,, src/server/connection.rs.maxcast-bak, {}
+#
+# O que faz: adiciona uma função única de envio dos eventos Maxcast
+# (Unix socket no Linux, como hoje; TCP 127.0.0.1 autenticado por
+# token no Windows) e troca os dois blocos #[cfg(target_os = "linux")]
+# dos eventos connected (~linha 2029) e disconnected (~linha 7379)
+# para chamá-la. Nenhum outro UnixStream interno do RustDesk muda.
+#
+# Como aplicar:
+#   git apply --check patches/rustdesk-windows-ipc.patch   (neste repo)
+#   # no fork:
+#   git apply /caminho/para/rustdesk-windows-ipc.patch
+# Este patch foi preparado sem acesso ao fork, a partir da descrição
+# dos dois pontos (commit 95ceafd). Se o contexto recusar porque o
+# arquivo mudou, aplique à mão: (1) cole a função maxcast_ipc_enviar
+# perto do topo de connection.rs, junto dos outros helpers;
+# (2) em cada bloco Maxcast, apague o #[cfg(target_os = "linux")] e
+# o envio via UnixStream, mantendo a montagem do JSON, e chame
+# maxcast_ipc_enviar(json). Confira se há um terceiro ponto com
+#   grep -n MAXCAST_ASSIST src/server/connection.rs
+# (ex.: authorization_pending) e troque ele também pela mesma função.
+#
+# Protocolo Windows: conectar em MAXCAST_ASSIST_IPC_ADDR
+# (127.0.0.1:<porta>), mandar a primeira linha
+# {"auth": "<MAXCAST_ASSIST_IPC_TOKEN>"} e depois o evento JSON,
+# uma linha por evento, igual ao Linux. Sem token válido o Maxcast
+# fecha a conexão sem processar nada. Nunca registrar o token em log.
+#
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@
++/// Envia um evento Maxcast Assist (JSON, uma linha) ao processo
++/// do Maxcast. Linux: socket Unix de MAXCAST_ASSIST_SOCKET, como
++/// sempre. Windows: TCP somente em 127.0.0.1
++/// (MAXCAST_ASSIST_IPC_ADDR), autenticado com o token de
++/// MAXCAST_ASSIST_IPC_TOKEN na primeira linha. Falha de IPC nunca
++/// derruba a sessão: só deixa de avisar o Maxcast.
++fn maxcast_ipc_enviar(evento_json: &str) {
++    #[cfg(target_os = "linux")]
++    {
++        use std::io::Write;
++        use std::os::unix::net::UnixStream;
++        if let Ok(caminho) = std::env::var("MAXCAST_ASSIST_SOCKET") {
++            if let Ok(mut fluxo) = UnixStream::connect(&caminho) {
++                let _ = fluxo.write_all(evento_json.as_bytes());
++                let _ = fluxo.write_all(b"\n");
++            }
++        }
++    }
++    #[cfg(target_os = "windows")]
++    {
++        use std::io::Write;
++        use std::net::TcpStream;
++        use std::time::Duration;
++        let endereco = match std::env::var("MAXCAST_ASSIST_IPC_ADDR") {
++            Ok(valor) if !valor.is_empty() => valor,
++            _ => return,
++        };
++        let token = match std::env::var("MAXCAST_ASSIST_IPC_TOKEN") {
++            Ok(valor) if !valor.is_empty() => valor,
++            _ => return,
++        };
++        // Só loopback: nunca enviar evento/token para a rede.
++        if !endereco.starts_with("127.0.0.1:") {
++            return;
++        }
++        let destino: std::net::SocketAddr = match endereco.parse() {
++            Ok(valor) => valor,
++            Err(_) => return,
++        };
++        if let Ok(mut fluxo) =
++            TcpStream::connect_timeout(&destino, Duration::from_secs(2))
++        {
++            let _ = fluxo.set_write_timeout(Some(Duration::from_secs(2)));
++            // O token é gerado com secrets.token_urlsafe no
++            // Maxcast (sem aspas nem barra invertida), então a
++            // montagem direta é segura aqui.
++            let autenticacao = format!("{{\"auth\": \"{}\"}}\n", token);
++            let _ = fluxo.write_all(autenticacao.as_bytes());
++            let _ = fluxo.write_all(evento_json.as_bytes());
++            let _ = fluxo.write_all(b"\n");
++        }
++    }
++}
++
+@@ evento connected (perto da linha 2029)
+-        #[cfg(target_os = "linux")]
+-        {
+-            // ... montagem do JSON do evento connected e envio
+-            // via UnixStream para MAXCAST_ASSIST_SOCKET ...
+-        }
++        {
++            // ... mesma montagem do JSON do evento connected ...
++            maxcast_ipc_enviar(&evento_json);
++        }
+@@ evento disconnected (perto da linha 7379)
+-        #[cfg(target_os = "linux")]
+-        {
+-            // ... montagem do JSON do evento disconnected e
+-            // envio via UnixStream para MAXCAST_ASSIST_SOCKET ...
+-        }
++        {
++            // ... mesma montagem do JSON do evento disconnected ...
++            maxcast_ipc_enviar(&evento_json);
++        }

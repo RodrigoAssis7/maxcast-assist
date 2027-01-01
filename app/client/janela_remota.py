@@ -432,6 +432,13 @@ class GerenciadorJanelaRemota:
         self._erro_handler = None
         self._vigias_clique = set()
         self._vigias_parar = set()
+        # Windows: estado original de cada janela encaixada
+        # (estilo, estilo estendido, pai, retângulo), para
+        # liberar devolvendo a janela como ela era.
+        self._estado_original_windows = {}
+        # Injetável nos testes (dublê do user32); no Windows real
+        # fica None e usa ctypes.windll.user32.
+        self._user32_injetado = None
 
     def ambiente(self):
         return ambiente_grafico(self._env, self._sistema)
@@ -676,13 +683,7 @@ class GerenciadorJanelaRemota:
                 finally:
                     lib.XCloseDisplay(display)
             elif self.ambiente() == "windows":
-                import ctypes
-
-                ctypes.windll.user32.MoveWindow(
-                    int(janela.window_id), 0, 0,
-                    max(area.width(), 1),
-                    max(area.height(), 1), True,
-                )
+                self._redimensionar_windows(janela, area)
         except Exception:
             pass
 
@@ -694,11 +695,12 @@ class GerenciadorJanelaRemota:
                 self._focar_x11(janela)
                 return True
             if self.ambiente() == "windows":
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                user32.SetForegroundWindow(int(janela.window_id))
-                user32.SetFocus(int(janela.window_id))
+                user32 = self._user32()
+                hwnd = int(janela.window_id)
+                # Janela filha: foco nela; janela separada: traz
+                # para frente também.
+                user32.SetForegroundWindow(hwnd)
+                user32.SetFocus(hwnd)
                 return True
         except Exception:
             return False
@@ -712,11 +714,11 @@ class GerenciadorJanelaRemota:
                 self._focar_x11(janela, mapear=True)
                 return True
             if self.ambiente() == "windows":
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                user32.ShowWindow(int(janela.window_id), 9)  # restore
-                user32.SetForegroundWindow(int(janela.window_id))
+                user32 = self._user32()
+                hwnd = int(janela.window_id)
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                user32.SetFocus(hwnd)
                 return True
         except Exception:
             return False
@@ -730,10 +732,8 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11":
                 return self._fechar_x11(janela)
             if self.ambiente() == "windows":
-                import ctypes
-
                 WM_CLOSE = 0x0010
-                return bool(ctypes.windll.user32.PostMessageW(
+                return bool(self._user32().PostMessageW(
                     int(janela.window_id), WM_CLOSE, 0, 0
                 ))
         except Exception:
@@ -747,9 +747,7 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11":
                 return self._existe_x11(janela)
             if self.ambiente() == "windows":
-                import ctypes
-
-                return bool(ctypes.windll.user32.IsWindow(
+                return bool(self._user32().IsWindow(
                     int(janela.window_id)
                 ))
         except Exception:
@@ -1692,11 +1690,47 @@ class GerenciadorJanelaRemota:
             lib.XCloseDisplay(display)
 
     # -- Windows -----------------------------------------------------
-    def _janelas_windows(self):
+    def _user32(self):
+        if self._user32_injetado is not None:
+            return self._user32_injetado
+        import ctypes
+
+        return ctypes.windll.user32
+
+    @staticmethod
+    def _retangulo_windows(user32, hwnd):
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
+        class Retangulo(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        retangulo = Retangulo()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(retangulo)):
+            return None
+        return (
+            int(retangulo.left), int(retangulo.top),
+            int(retangulo.right), int(retangulo.bottom),
+        )
+
+    def _janelas_windows(self):
+        """Janelas top-level visíveis (EnumWindows).
+
+        Cada janela traz título, classe (GetClassName), pid do
+        dono (GetWindowThreadProcessId), nome do processo e
+        retângulo — é com isso que a avaliação decide se é a
+        janela da sessão do RustDesk, sem capturar janela de
+        outro aplicativo.
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = self._user32()
         janelas = []
         tipo_callback = ctypes.WINFUNCTYPE(
             wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
@@ -1711,28 +1745,26 @@ class GerenciadorJanelaRemota:
                 buffer = ctypes.create_unicode_buffer(tamanho + 1)
                 user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
                 titulo = buffer.value.strip()
+            classe = ""
+            buffer_classe = ctypes.create_unicode_buffer(256)
+            if user32.GetClassNameW(hwnd, buffer_classe, 256):
+                classe = buffer_classe.value.strip()
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-
-            class Retangulo(ctypes.Structure):
-                _fields_ = [
-                    ("left", wintypes.LONG),
-                    ("top", wintypes.LONG),
-                    ("right", wintypes.LONG),
-                    ("bottom", wintypes.LONG),
-                ]
-
-            retangulo = Retangulo()
-            user32.GetWindowRect(hwnd, ctypes.byref(retangulo))
+            retangulo = self._retangulo_windows(user32, hwnd)
+            esquerda, topo, direita, baixo = retangulo or (0, 0, 0, 0)
+            pai = user32.GetParent(hwnd)
             janelas.append(JanelaRemota(
                 window_id=int(hwnd),
                 pid=int(pid.value) or None,
                 titulo=titulo,
                 processo=self._processo_windows(int(pid.value)),
-                largura=max(retangulo.right - retangulo.left, 0),
-                altura=max(retangulo.bottom - retangulo.top, 0),
-                x=int(retangulo.left), y=int(retangulo.top),
+                classe=classe,
+                largura=max(direita - esquerda, 0),
+                altura=max(baixo - topo, 0),
+                x=esquerda, y=topo,
                 map_state=2,
+                pai_id=int(pai) or None,
             ))
             return True
 
@@ -1764,48 +1796,192 @@ class GerenciadorJanelaRemota:
         finally:
             kernel32.CloseHandle(handle)
 
-    def _encaixar_windows(self, janela, area):
-        import ctypes
+    # Constantes Win32 usadas no encaixe/liberação.
+    _GWL_STYLE = -16
+    _GWL_EXSTYLE = -20
+    _WS_CHILD = 0x40000000
+    _WS_POPUP = 0x80000000
+    _WS_CAPTION = 0x00C00000
+    _WS_THICKFRAME = 0x00040000
+    _WS_MINIMIZEBOX = 0x00020000
+    _WS_MAXIMIZEBOX = 0x00010000
+    _WS_SYSMENU = 0x00080000
+    _WS_EX_APPWINDOW = 0x00040000
+    _SWP_NOZORDER = 0x0004
+    _SWP_NOACTIVATE = 0x0010
+    _SWP_FRAMECHANGED = 0x0020
+    _SW_SHOW = 5
 
-        user32 = ctypes.windll.user32
+    def _estilo_windows(self, user32, hwnd, indice):
+        # SetWindowLongPtr/GetWindowLongPtr são os nomes certos
+        # em 64 bits; em 32 bits o ctypes expõe só os sem Ptr.
+        obter = getattr(
+            user32, "GetWindowLongPtrW",
+            getattr(user32, "GetWindowLongW", None),
+        )
+        return int(obter(hwnd, indice))
+
+    def _definir_estilo_windows(self, user32, hwnd, indice, valor):
+        definir = getattr(
+            user32, "SetWindowLongPtrW",
+            getattr(user32, "SetWindowLongW", None),
+        )
+        definir(hwnd, indice, valor)
+
+    def _tamanho_area_windows(self, user32, area):
+        """Tamanho físico da área, considerando o DPI.
+
+        O Qt trabalha em pixels lógicos; SetWindowPos espera
+        pixels físicos da janela filha. Com escala (125%, 150%)
+        sem essa conversão a tela remota fica menor/maior que a
+        aba. ``devicePixelRatio`` do widget já reflete o DPI do
+        monitor onde a janela do Maxcast está.
+        """
+        razao = 1.0
+        try:
+            razao = float(area.devicePixelRatio())
+        except Exception:
+            razao = 1.0
+        if not razao or razao <= 0:
+            razao = 1.0
+        return (
+            max(int(round(area.width() * razao)), 1),
+            max(int(round(area.height() * razao)), 1),
+        )
+
+    def _encaixar_windows(self, janela, area):
+        """Encaixa a janela do RustDesk na área da aba.
+
+        Preserva estilo/estilo estendido/pai/retângulo originais
+        para ``_liberar_windows`` devolver a janela como era.
+        Só dá o encaixe como feito depois de conferir que o pai
+        virou a área; se qualquer passo falhar, restaura o que
+        mexeu e levanta ErroEncaixe — quem chama mantém a sessão
+        na janela separada (fallback explícito), sem simular
+        integração.
+        """
+        user32 = self._user32()
         hwnd = int(janela.window_id)
         pai = int(area.winId())
-        GWL_STYLE = -16
-        WS_CHILD = 0x40000000
-        WS_CAPTION = 0x00C00000
-        WS_THICKFRAME = 0x00040000
-        WS_MINIMIZEBOX = 0x00020000
-        WS_MAXIMIZEBOX = 0x00010000
-        WS_SYSMENU = 0x00080000
-        estilo = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        estilo = (
-            (estilo | WS_CHILD)
-            & ~WS_CAPTION & ~WS_THICKFRAME
-            & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX & ~WS_SYSMENU
-        )
-        user32.SetWindowLongW(hwnd, GWL_STYLE, estilo)
-        if not user32.SetParent(hwnd, pai):
+        if not user32.IsWindow(hwnd):
             raise ErroEncaixe(
-                "Não foi possível encaixar a janela da sessão."
+                "A janela da sessão não existe mais; a conexão "
+                "segue em janela separada."
             )
-        user32.MoveWindow(
-            hwnd, 0, 0, max(area.width(), 1),
-            max(area.height(), 1), True,
+        # Nunca encaixar janela do próprio Maxcast.
+        pid = self._pid_windows(user32, hwnd)
+        if pid and pid == os.getpid():
+            raise ErroEncaixe(
+                "Essa janela é do próprio Maxcast Assist."
+            )
+
+        estado = {
+            "estilo": self._estilo_windows(
+                user32, hwnd, self._GWL_STYLE),
+            "estilo_ex": self._estilo_windows(
+                user32, hwnd, self._GWL_EXSTYLE),
+            "pai": int(user32.GetParent(hwnd) or 0) or None,
+            "retangulo": self._retangulo_windows(user32, hwnd),
+        }
+        largura, altura = self._tamanho_area_windows(user32, area)
+        try:
+            estilo = (
+                (estado["estilo"] | self._WS_CHILD)
+                & ~self._WS_POPUP & ~self._WS_CAPTION
+                & ~self._WS_THICKFRAME & ~self._WS_MINIMIZEBOX
+                & ~self._WS_MAXIMIZEBOX & ~self._WS_SYSMENU
+            )
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_STYLE, estilo)
+            estilo_ex = estado["estilo_ex"] & ~self._WS_EX_APPWINDOW
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_EXSTYLE, estilo_ex)
+            if not user32.SetParent(hwnd, pai):
+                raise ErroEncaixe(
+                    "O Windows não deixou encaixar a janela da "
+                    "sessão aqui dentro; ela segue separada."
+                )
+            if int(user32.GetParent(hwnd) or 0) != pai:
+                raise ErroEncaixe(
+                    "A janela da sessão não entrou na aba; ela "
+                    "segue separada."
+                )
+            user32.SetWindowPos(
+                hwnd, 0, 0, 0, largura, altura,
+                self._SWP_NOZORDER | self._SWP_NOACTIVATE
+                | self._SWP_FRAMECHANGED,
+            )
+            user32.ShowWindow(hwnd, self._SW_SHOW)
+        except Exception:
+            # Desfaz o que mexeu: a sessão continua utilizável na
+            # janela separada, do jeito que estava.
+            self._estado_original_windows[hwnd] = estado
+            self._liberar_windows(janela)
+            raise
+        self._estado_original_windows[hwnd] = estado
+        _log(
+            f"encaixe Windows ok: janela {hwnd} dentro da área "
+            f"{pai} ({largura}x{altura})"
         )
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+
+    @staticmethod
+    def _pid_windows(user32, hwnd):
+        import ctypes
+        from ctypes import wintypes
+
+        pid = wintypes.DWORD()
+        try:
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        except Exception:
+            return None
+        return int(pid.value) or None
+
+    def _redimensionar_windows(self, janela, area):
+        user32 = self._user32()
+        hwnd = int(janela.window_id)
+        largura, altura = self._tamanho_area_windows(user32, area)
+        user32.SetWindowPos(
+            hwnd, 0, 0, 0, largura, altura,
+            self._SWP_NOZORDER | self._SWP_NOACTIVATE,
+        )
 
     def _liberar_windows(self, janela):
-        import ctypes
+        """Devolve a janela para a área de trabalho.
 
-        user32 = ctypes.windll.user32
+        Restaura pai, estilo, estilo estendido e retângulo
+        originais guardados no encaixe. Sem estado guardado
+        (ex.: janela nunca encaixada por aqui), só tira o
+        WS_CHILD e desanexa, sem inventar estilo novo.
+        """
+        if janela is None:
+            return
+        user32 = self._user32()
         hwnd = int(janela.window_id)
-        GWL_STYLE = -16
-        WS_CHILD = 0x40000000
-        WS_OVERLAPPEDWINDOW = 0x00CF0000
-        user32.SetParent(hwnd, None)
-        estilo = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        user32.SetWindowLongW(
-            hwnd, GWL_STYLE,
-            (estilo & ~WS_CHILD) | WS_OVERLAPPEDWINDOW,
-        )
-        user32.ShowWindow(hwnd, 5)
+        estado = self._estado_original_windows.pop(hwnd, None)
+        if not user32.IsWindow(hwnd):
+            return
+        pai_original = estado["pai"] if estado else None
+        user32.SetParent(hwnd, pai_original or 0)
+        if estado:
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_STYLE, estado["estilo"])
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_EXSTYLE,
+                estado["estilo_ex"])
+            retangulo = estado.get("retangulo")
+            if retangulo:
+                esquerda, topo, direita, baixo = retangulo
+                user32.SetWindowPos(
+                    hwnd, 0, esquerda, topo,
+                    max(direita - esquerda, 1),
+                    max(baixo - topo, 1),
+                    self._SWP_NOZORDER | self._SWP_NOACTIVATE
+                    | self._SWP_FRAMECHANGED,
+                )
+        else:
+            estilo = self._estilo_windows(
+                user32, hwnd, self._GWL_STYLE)
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_STYLE,
+                estilo & ~self._WS_CHILD)
+        user32.ShowWindow(hwnd, self._SW_SHOW)

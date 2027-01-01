@@ -3,18 +3,22 @@ import re
 import subprocess
 from pathlib import Path
 
+from app.client.plataforma import (
+    ambiente_rustdesk,
+    caminho_rustdesk_padrao,
+    diretorio_trabalho_rustdesk,
+    eh_windows,
+    opcoes_processo_desanexado,
+)
+
 
 class RustDesk:
 
     # Padrão inicial; a tela de Configurações pode trocar o caminho
     # em tempo de execução com definir_executavel().
-    EXECUTAVEL_PADRAO = os.environ.get(
-        "MAXCAST_RUSTDESK_BIN",
-        str(
-            Path.home()
-            / "Documentos/rustdesk-source/rustdesk/target/release/rustdesk"
-        )
-    )
+    # Linux: fork compilado em ~/Documentos/.../rustdesk.
+    # Windows: rustdesk.exe do fork local ou da instalação.
+    EXECUTAVEL_PADRAO = caminho_rustdesk_padrao()
     EXECUTAVEL = EXECUTAVEL_PADRAO
 
     @classmethod
@@ -32,33 +36,33 @@ class RustDesk:
         arquivo = Path(caminho).expanduser()
         if not arquivo.is_file():
             return False, "Executável não encontrado neste caminho."
+        if eh_windows() and arquivo.suffix.lower() != ".exe":
+            return False, (
+                "No Windows o executável do RustDesk é um arquivo "
+                ".exe (ex.: rustdesk.exe)."
+            )
         if not os.access(arquivo, os.X_OK):
             return False, "O arquivo existe, mas não tem permissão de execução."
         return True, "Executável encontrado e pronto para conectar."
 
     @classmethod
     def _diretorio_trabalho(cls):
-        pais = Path(cls.EXECUTAVEL).expanduser().resolve().parents
-        return str(pais[2]) if len(pais) > 2 else str(pais[-1])
+        return diretorio_trabalho_rustdesk(cls.EXECUTAVEL)
 
     TIMEOUT = 10
 
     @classmethod
     def ambiente(cls):
-        """Prepara o ambiente necessário para executar o RustDesk."""
+        """Ambiente do RustDesk.
 
-        ambiente = os.environ.copy()
-        diretorio = str(Path(cls.EXECUTAVEL).expanduser().resolve().parent)
-
-        bibliotecas = ambiente.get("LD_LIBRARY_PATH", "")
-        caminhos = [diretorio]
-
-        if bibliotecas:
-            caminhos.append(bibliotecas)
-
-        ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(caminhos)
-
-        return ambiente
+        Inclui as variáveis do IPC já presentes em ``os.environ``
+        (``MAXCAST_ASSIST_SOCKET`` no Linux;
+        ``MAXCAST_ASSIST_IPC_ADDR``/``MAXCAST_ASSIST_IPC_TOKEN``
+        no Windows), porque o servidor IPC as publica ali ao
+        subir. Linux ganha ``LD_LIBRARY_PATH``; Windows ganha a
+        pasta do .exe no ``PATH`` e nunca ``LD_LIBRARY_PATH``.
+        """
+        return ambiente_rustdesk(cls.EXECUTAVEL)
 
     @classmethod
     def obter_id(cls):
@@ -131,7 +135,7 @@ class RustDesk:
                 [cls.EXECUTAVEL],
                 env=cls.ambiente(),
                 cwd=cls._diretorio_trabalho(),
-                start_new_session=True
+                **opcoes_processo_desanexado()
             )
 
         except PermissionError:
@@ -157,7 +161,7 @@ class RustDesk:
                 [cls.EXECUTAVEL, "--connect", identificador],
                 env=cls.ambiente(),
                 cwd=cls._diretorio_trabalho(),
-                start_new_session=True
+                **opcoes_processo_desanexado()
             )
 
             return processo.pid

@@ -746,6 +746,33 @@ class GerenciadorJanelaRemota:
         """
         return cls._retangulo_global_area(area)
 
+    @classmethod
+    def _preenchimento_area(cls, retangulo, proporcao):
+        """Como a tela remota preenche a area, qualquer cliente.
+
+        Foto 02/01: cliente 1024x768 (4:3) na aba larga, com
+        margens cinzas laterais -- adaptive mantem a
+        proporcao, entao proporcao diferente da aba sempre
+        sobra faixa, e nao da para saber a resolucao de todos
+        os clientes nem pedir para mudarem. Preencher ponta a
+        ponta sem cortar, em qualquer proporcao, e esticar
+        X/Y independentes no fork
+        (MAXCAST_ASSIST_PREENCHER=esticar, ver
+        patches/rustdesk-preencher-esticar.patch). Do lado do
+        Maxcast o overlay ja e o retangulo inteiro da area
+        para toda proporcao; aqui so se registra a razao de
+        esticamento esperada, para o log provar a deteccao.
+        """
+        _x, _y, largura, altura = (int(v) for v in retangulo)
+        proporcao_area = largura / altura if altura else 0
+        if not proporcao:
+            return {"proporcao_remota": None,
+                    "proporcao_area": proporcao_area,
+                    "esticamento": None}
+        return {"proporcao_remota": proporcao,
+                "proporcao_area": proporcao_area,
+                "esticamento": proporcao_area / proporcao}
+
     def em_overlay(self, janela):
         return (
             janela is not None
@@ -2591,12 +2618,20 @@ class GerenciadorJanelaRemota:
                     getattr(janela, "altura", 0)))
             retangulo = self._retangulo_overlay_area(
                 area, proporcao)
+            preenchimento = self._preenchimento_area(
+                retangulo, proporcao)
             _log(
                 f"overlay X11: janela {janela_id} tamanho "
                 f"inicial {atributos_iniciais.get('largura')}x"
                 f"{atributos_iniciais.get('altura')}, proporcao "
                 f"remota detectada="
-                f"{proporcao if proporcao else 'padrao 16:9'}")
+                f"{proporcao if proporcao else 'padrao 16:9'}, "
+                f"area {retangulo[2]}x{retangulo[3]} "
+                f"proporcao={preenchimento['proporcao_area']:.3f} "
+                f"esticamento="
+                f"{preenchimento['esticamento'] or 'n/d'} "
+                "(preencher ponta a ponta sem margem nem corte; "
+                "fork estica via MAXCAST_ASSIST_PREENCHER)")
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=True)
             # SEM _NET_WM_STATE_ABOVE e SEM transient-for:

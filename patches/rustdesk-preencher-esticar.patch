@@ -1,0 +1,105 @@
+# RustDesk (fork): preencher a aba do Maxcast em qualquer resolução
+#
+# Estado: patch para aplicar no fork na máquina do Rodrigo
+# (branch maxcast-assist-integration) e recompilar. Nada disto
+# foi aplicado nem compilado fora da máquina dele. Não tocar
+# nos arquivos protegidos (.pkgconfig/, return,,
+# src/server/connection.rs.maxcast-bak, {}).
+#
+# Por quê: foto 02/01, cliente em 1024x768 (4:3) dentro da aba
+# larga do Maxcast com margens cinzas laterais e a listra
+# branca superior visível. O RustDesk só tem view-style
+# original/adaptive: adaptive mantém a proporção, então toda
+# proporção de cliente diferente da aba sobra faixa (cinza/
+# preta) — e não dá para saber a resolução de todos os
+# clientes nem pedir para mudarem. Preencher ponta a ponta
+# sem cortar = esticar X e Y independentes (deformação leve,
+# compromisso assumido pelo Rodrigo: preencher sem cortar >
+# não deformar). O Maxcast já lança o RustDesk com
+# MAXCAST_ASSIST_PREENCHER=esticar e
+# MAXCAST_ASSIST_SEM_LISTRA=1 no ambiente; sem este patch as
+# variáveis são ignoradas e vale o comportamento de hoje
+# (overlay na área inteira + recorte XShape da listra).
+#
+# Como aplicar:
+#   cd ~/Documentos/rustdesk-source/rustdesk
+#   git apply --check ~/Documentos/maxcast-assist/patches/rustdesk-preencher-esticar.patch
+#   git apply ~/Documentos/maxcast-assist/patches/rustdesk-preencher-esticar.patch
+# Se o --check falhar por deslocamento de linhas da versão do
+# fork, aplicar os dois trechos na mão nos pontos indicados
+# (CanvasModel.updateViewStyle e tabBarHeight) e recompilar
+# do jeito já usado no projeto.
+#
+# 1) flutter/lib/models/model.dart — CanvasModel: escala por
+#    eixo quando MAXCAST_ASSIST_PREENCHER=esticar. No cálculo
+#    adaptativo, em vez da razão única
+#    min(larguraCanvas/larguraRemota, alturaCanvas/alturaRemota),
+#    guardar scaleX/scaleY independentes e usá-los na pintura
+#    e na conversão do mouse (offset/scale por eixo), para o
+#    clique cair onde o olho vê. Sem a variável, nada muda.
+#
+# 2) flutter/lib/desktop/pages/remote_tab_page.dart — listra
+#    branca: tabBarHeight 0 e não renderizar o DesktopTabBar
+#    quando MAXCAST_ASSIST_SEM_LISTRA=1 (mesmo caminho do
+#    fullscreen, que já zera a barra), mantendo o normal fora
+#    do Maxcast.
+#
+# Os hunks abaixo são o desenho exato das duas mudanças; os
+# nomes scaleX/scaleY podem precisar casar com os campos
+# existentes da versão do fork (scale/offset do CanvasModel).
+
+diff --git a/flutter/lib/models/model.dart b/flutter/lib/models/model.dart
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@
++import 'dart:io' show Platform;
++
++// Maxcast Assist: preencher a aba em qualquer resolução de
++// cliente, sem margem cinza/preta e sem cortar. Só quando o
++// Maxcast lança a sessão (variável no ambiente).
++bool get maxcastPreencherEsticar =>
++    Platform.environment['MAXCAST_ASSIST_PREENCHER'] == 'esticar';
++bool get maxcastSemListra =>
++    Platform.environment['MAXCAST_ASSIST_SEM_LISTRA'] == '1';
++
+ class CanvasModel with ChangeNotifier {
++  // Escala por eixo (esticar). Fora do Maxcast, scaleX ==
++  // scaleY == scale, comportamento idêntico ao atual.
++  double scaleX = 1.0;
++  double scaleY = 1.0;
+@@
+   updateViewStyle({refreshMousePos = true, notify = true}) async {
+     // ... cálculo atual do modo adaptativo:
+     //   final xscale = canvasWidth / displayWidth;
+     //   final yscale = canvasHeight / displayHeight;
+     //   scale = min(xscale, yscale);   // sobra faixa
++    if (maxcastPreencherEsticar) {
++      // Preenche ponta a ponta sem cortar, qualquer
++      // proporção (1024x768, 1440x900, 1920x1080,
++      // ultrawide): razões independentes por eixo e
++      // offset zerado (imagem encostada nas quatro pontas).
++      scaleX = canvasWidth / displayWidth;
++      scaleY = canvasHeight / displayHeight;
++      scale = scaleY;
++      _x = 0;
++      _y = 0;
++    } else {
++      scaleX = scale;
++      scaleY = scale;
++    }
+     // Pintura e mouse: usar scaleX no eixo X e scaleY no
+     // eixo Y onde hoje se usa scale (drawImageRect destino
+     // canvasWidth x canvasHeight; conversão do ponteiro
+     // (pos - offset) / scale por eixo).
+   }
+
+diff --git a/flutter/lib/desktop/pages/remote_tab_page.dart b/flutter/lib/desktop/pages/remote_tab_page.dart
+--- a/flutter/lib/desktop/pages/remote_tab_page.dart
++++ b/flutter/lib/desktop/pages/remote_tab_page.dart
+@@
+-    tabBarHeight: fullscreen ? 0 : kDesktopRemoteTabBarHeight,
++    // Maxcast Assist: sem a listra branca dentro da aba
++    // (mesmo caminho do fullscreen, só na sessão dele).
++    tabBarHeight: (fullscreen || maxcastSemListra)
++        ? 0
++        : kDesktopRemoteTabBarHeight,

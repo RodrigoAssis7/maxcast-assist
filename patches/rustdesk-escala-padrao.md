@@ -133,3 +133,30 @@ variável de ambiente do Maxcast estiver presente (ex.:
 `MAXCAST_ASSIST_SOCKET`/`MAXCAST_ASSIST_IPC_ADDR`), mantendo o
 comportamento normal fora do Maxcast. Nada disto foi aplicado
 nem compilado no fork.
+
+## Atualização 02/01 (qualquer resolução de cliente)
+
+Foto do teste: cliente em 1024x768 (4:3), sessão dentro da
+aba sem sidebar (aprovado), Maxcast navegável e barra de
+tarefas remota visível — mas margens cinzas grandes nas
+laterais e a listra branca superior ainda visível. Ele teve
+que mudar a proporção na mão para ficar assim e não tem como
+saber a resolução de todos os clientes.
+
+Arranjo final pedido: igual à foto, mas automático para
+qualquer resolução/proporção, sem ele mudar proporção,
+preenchendo a aba ponta a ponta, sem margens cinzas/pretas,
+sem listra branca e sem cortar. Como o RustDesk só tem
+original/adaptive (proporção mantida = faixa sobrando), isso
+fecha com esticar X/Y independentes no fork:
+`patches/rustdesk-preencher-esticar.patch`, ativado pelas
+variáveis `MAXCAST_ASSIST_PREENCHER=esticar` e
+`MAXCAST_ASSIST_SEM_LISTRA=1`, que o Maxcast agora sempre
+passa ao lançar o RustDesk. Do lado do Maxcast: overlay no
+retângulo inteiro da área para toda proporção detectada
+(1024x768, 1440x900, 1920x1080, ultrawide testados), com a
+proporção e o esticamento esperado registrados no log
+(`overlay X11: ... esticamento=...`). Sem recompilar o fork
+com o patch, as variáveis são ignoradas e o comportamento é
+o de hoje (adaptive + recorte da listra). Nada foi aplicado
+nem compilado no fork ainda.

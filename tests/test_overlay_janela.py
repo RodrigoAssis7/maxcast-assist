@@ -212,6 +212,38 @@ class TestOverlay(unittest.TestCase):
                 area, 16 / 10),
             (10, 20, 1900, 880))
 
+    def test_preenchimento_qualquer_resolucao_cliente(self):
+        # Foto 02/01: cliente 1024x768 (4:3) com margens
+        # cinzas laterais. Ele nao tem como saber a resolucao
+        # de todos os clientes: para TODA proporcao o overlay
+        # e a area inteira (sem margem do lado do Maxcast) e
+        # o esticamento esperado fica registrado para o fork
+        # preencher sem cortar.
+        area = AreaFake(x=10, y=20, largura=1900, altura=880)
+        retangulo = (
+            GerenciadorJanelaRemota._retangulo_overlay_area(area))
+        for largura_remota, altura_remota in (
+                (1024, 768), (1440, 900), (1920, 1080),
+                (2560, 1080), (3440, 1440), (1280, 1024)):
+            proporcao = (
+                GerenciadorJanelaRemota._proporcao_da_janela(
+                    largura_remota + 12, altura_remota + 40))
+            self.assertIsNotNone(proporcao)
+            self.assertEqual(
+                GerenciadorJanelaRemota._retangulo_overlay_area(
+                    area, proporcao),
+                (10, 20, 1900, 880))
+            preenchimento = (
+                GerenciadorJanelaRemota._preenchimento_area(
+                    retangulo, proporcao))
+            self.assertAlmostEqual(
+                preenchimento["esticamento"],
+                (1900 / 880) / proporcao)
+        # 1024x768 detectado como 4:3, nao assumido 16:9.
+        self.assertEqual(
+            GerenciadorJanelaRemota._proporcao_da_janela(
+                1024 + 12, 768 + 40), 4 / 3)
+
     def test_sobrepor_sem_reparent_na_geometria_da_area(self):
         gerenciador, lib = gerenciador_com_fake()
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")

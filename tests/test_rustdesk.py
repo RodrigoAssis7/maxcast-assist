@@ -221,6 +221,17 @@ class TestVariavelIPCNoFilho(unittest.TestCase):
                 timeout=10)
             self.assertEqual(saida.stdout.strip(), caminho)
 
+    def test_ambiente_pede_preenchimento_ao_fork(self):
+        # Preencher a aba em qualquer resolucao de cliente
+        # (1024x768 incluso) sem margem nem corte e sem
+        # listra branca: pedido ao fork via ambiente; sem o
+        # patch do fork, as variaveis sao ignoradas.
+        ambiente = RustDesk.ambiente()
+        self.assertEqual(
+            ambiente.get("MAXCAST_ASSIST_PREENCHER"), "esticar")
+        self.assertEqual(
+            ambiente.get("MAXCAST_ASSIST_SEM_LISTRA"), "1")
+
 
 class TestEscalaAdaptativa(unittest.TestCase):
     def test_grava_adaptive_preservando_resto(self):

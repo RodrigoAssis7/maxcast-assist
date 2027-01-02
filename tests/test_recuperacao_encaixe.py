@@ -239,3 +239,35 @@ class TestFoto0101EncaixeManual(unittest.TestCase):
             self.window._vigiar_sessoes_encaixadas()
         self.assertTrue(sessao["encaixada"])
         self.assertEqual(sessao["falhas_saude_encaixe"], 0)
+
+class TestCrashTentarEncaixarBlindagem(TestRecuperacaoEncaixe):
+    def test_erro_inesperado_no_botao_nao_fecha_app(self):
+        # Relato real 01/01 23:37: apertar Tentar encaixar
+        # fechou o sistema. Erro inesperado no caminho do botao
+        # vira janela separada + aviso, sessao/aba intactas.
+        connection_id = self.conectar_ui()
+        self.window._detectar_janelas_sessoes()
+        sessao = self.window.sessoes_ativas[connection_id]
+
+        def explode(janela, area):
+            raise RuntimeError("falha nativa simulada")
+
+        self.gerenciador.preparar_encaixe = explode
+        sessao["pagina"].botao_tentar_encaixar.click()
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(sessao["pagina"].estado, "separada")
+        self.assertIn(connection_id, self.window.sessoes_ativas)
+        # E da para tentar de novo depois do erro.
+        self.gerenciador.preparar_encaixe = (
+            lambda janela, area: QLabel("ok"))
+        sessao["pagina"].botao_tentar_encaixar.click()
+        self.assertTrue(sessao["encaixada"])
+
+    def test_timer_geometria_reaplica(self):
+        cid, sessao = self.encaixar_forcado()
+        self.window.selecionar_sessao(cid)
+        antes = self.gerenciador.redimensionamentos
+        self.window._reaplicar_geometrias_encaixadas()
+        self.assertGreater(
+            self.gerenciador.redimensionamentos, antes)
+        self.assertTrue(sessao["encaixada"])

@@ -219,6 +219,14 @@ class MainWindow(QMainWindow):
             self.atualizar_duracoes_ativas
         )
         self.timer_duracao.start()
+        # Geometria da tela encaixada: reaplicacao rapida para a
+        # janela do RustDesk nao ficar cortada/menor que a area.
+        self.timer_geometria = QTimer(self)
+        self.timer_geometria.setInterval(250)
+        self.timer_geometria.timeout.connect(
+            self._reaplicar_geometrias_encaixadas
+        )
+        self.timer_geometria.start()
 
         if self.modo_teste:
             # Abre já com a sessão fictícia, depois que a janela
@@ -1406,6 +1414,46 @@ class MainWindow(QMainWindow):
 
     def tentar_encaixar_sessao(self, connection_id,
                                forcar_varredura=False):
+        """Botao/automatico: NENHUM erro de encaixe fecha o app.
+
+        Relato real 01/01 23:37: clicar Tentar encaixar fechou o
+        sistema inteiro. Qualquer excecao aqui vira log com
+        traceback, aviso na aba e janela separada, mantendo
+        sessao/aba/atendimento/cronometro.
+        """
+        try:
+            return self._tentar_encaixar_sessao(
+                connection_id, forcar_varredura=forcar_varredura)
+        except Exception:
+            import traceback
+
+            _log_encaixe(
+                f"ERRO inesperado ao tentar encaixar sessao "
+                f"{connection_id} (app segue aberto):\n"
+                + traceback.format_exc()
+            )
+            sessao = self.sessoes_ativas.get(connection_id)
+            if sessao is not None:
+                sessao["encaixada"] = False
+                pagina = sessao.get("pagina")
+                if pagina is not None:
+                    try:
+                        pagina.mostrar_separada(
+                            "Nao foi possivel encaixar a tela "
+                            "aqui. A conexao continua na janela "
+                            "separada do RustDesk.",
+                            pode_trazer=(
+                                sessao.get("janela") is not None),
+                        )
+                        pagina.definir_pode_encerrar(
+                            sessao.get("janela") is not None
+                            or bool(sessao.get("teste")))
+                    except Exception:
+                        pass
+            return False
+
+    def _tentar_encaixar_sessao(self, connection_id,
+                                forcar_varredura=False):
         """Tenta encaixar a janela da sessão; fallback sem quebrar.
 
         ``forcar_varredura`` é o botão Tentar encaixar: procura a
@@ -1519,6 +1567,13 @@ class MainWindow(QMainWindow):
         except Exception:
             # Encaixe é experimental: qualquer erro mantém a
             # conexão viva na janela separada.
+            import traceback
+
+            _log_encaixe(
+                f"encaixe da sessao {connection_id} erro "
+                "inesperado (app segue aberto):\n"
+                + traceback.format_exc()
+            )
             janela = sessao.get("janela")
             pagina.mostrar_separada(
                 "Não foi possível encaixar a tela aqui. A conexão "
@@ -1662,7 +1717,15 @@ class MainWindow(QMainWindow):
             and sessao.get("encaixada")
             and sessao.get("janela") is not None
         ):
-            self.gerenciador_janela.focar(sessao["janela"])
+            try:
+                self.gerenciador_janela.focar(sessao["janela"])
+            except Exception:
+                import traceback
+
+                _log_encaixe(
+                    "erro ao focar sessao encaixada "
+                    f"{connection_id}:\n" + traceback.format_exc()
+                )
 
     def _redimensionar_sessao(self, connection_id):
         sessao = self.sessoes_ativas.get(connection_id)
@@ -1680,9 +1743,33 @@ class MainWindow(QMainWindow):
                 is sessao["pagina"]
             )
         ):
-            self.gerenciador_janela.redimensionar(
-                sessao["janela"], sessao["pagina"].area_encaixe
-            )
+            try:
+                self.gerenciador_janela.redimensionar(
+                    sessao["janela"], sessao["pagina"].area_encaixe
+                )
+            except Exception:
+                import traceback
+
+                _log_encaixe(
+                    "erro ao redimensionar sessao encaixada "
+                    f"{connection_id}:\n" + traceback.format_exc()
+                )
+
+    def _reaplicar_geometrias_encaixadas(self):
+        """Timer rapido (250ms): tela encaixada = area inteira.
+
+        O RustDesk/Flutter encolhe a propria janela para a
+        proporcao da tela remota (relato: "abre cortado, tem
+        que abrir a tela inteira"); reaplicar so a cada 1s
+        deixava a tela cortada a maior parte do tempo. Ajuste
+        exato e no-op silencioso, entao 250ms nao gera expose
+        nem relayout quando ja esta no tamanho cheio.
+        """
+        for connection_id, sessao in list(
+            getattr(self, "sessoes_ativas", {}).items()
+        ):
+            if sessao.get("encaixada"):
+                self._redimensionar_sessao(connection_id)
 
     def _verificar_janelas_sessoes(self):
         # Janela conhecida que sumiu = sessão encerrada do outro
@@ -2403,9 +2490,22 @@ class MainWindow(QMainWindow):
             pagina = sessao.get("pagina")
             if pagina is not None:
                 pagina.atualizar_cronometro()
-        self._vigiar_sessoes_encaixadas()
-        self._detectar_janelas_sessoes()
-        self._verificar_janelas_sessoes()
+        # Nenhum erro de encaixe/deteccao pode fechar o app.
+        for passo in (
+            self._vigiar_sessoes_encaixadas,
+            self._detectar_janelas_sessoes,
+            self._verificar_janelas_sessoes,
+        ):
+            try:
+                passo()
+            except Exception:
+                import traceback
+
+                _log_encaixe(
+                    f"erro no tick {passo.__name__} "
+                    "(app segue aberto):\n"
+                    + traceback.format_exc()
+                )
 
     def build_connections_page(self):
         page = QWidget()

@@ -100,6 +100,12 @@ class LibX11Fake:
 
     def XChangeProperty(self, *args):
         self.chamadas.append("hints")
+        self.propriedades = getattr(self, "propriedades", [])
+        self.propriedades.append(args)
+        return 1
+
+    def XSetWindowBorderWidth(self, display, janela, largura):
+        self.chamadas.append(("borda", largura))
         return 1
 
     def XUnmapWindow(self, display, janela):
@@ -213,7 +219,16 @@ class TestGeometriaEncaixe(unittest.TestCase):
             lib.chamadas.index("hints"),
             lib.chamadas.index(("reparent", 777)),
         )
-        self.assertIn("apagar_hints", lib.chamadas)
+        # Hints min=max=area escritos (apagar nao bastava: o
+        # RustDesk encolhia a janela e a tela abria cortada).
+        self.assertNotIn("apagar_hints", lib.chamadas)
+        valores = None
+        for args in lib.propriedades:
+            if len(args) >= 8 and args[7] == 18:
+                valores = list(args[6])
+        self.assertIsNotNone(valores)
+        self.assertEqual(valores[5:9], [1620, 590, 1620, 590])
+        self.assertIn(("borda", 0), lib.chamadas)
         # Janela filha exatamente no tamanho da área, em 0,0.
         self.assertIn(("moveresize", 0, 0, 1620, 590),
                       lib.chamadas)
@@ -383,3 +398,35 @@ class TestFoto0101GeometriaMouseSaude(unittest.TestCase):
         self.assertIn(555, gerenciador._vigias_clique)
         gerenciador._parar_vigia_cliques_x11(555)
         time.sleep(0.15)
+
+class TestCrashTentarEncaixar0101(unittest.TestCase):
+    def test_toda_funcao_x_chamada_tem_assinatura(self):
+        # Crash real 01/01 23:37: XPending/XUngrabButton sem
+        # argtypes truncavam o Display* de 64 bits para c_int e
+        # a thread do vigia derrubava o processo inteiro logo
+        # apos o clique em Tentar encaixar.
+        import re
+        from pathlib import Path
+
+        fonte = Path(
+            "app/client/janela_remota.py").read_text(
+                encoding="utf-8")
+        chamadas = set(re.findall(r"lib\.(X[A-Za-z]+)\(", fonte))
+        assinadas = set(re.findall(
+            r"lib\.(X[A-Za-z]+)\.argtypes", fonte))
+        self.assertEqual(chamadas - assinadas, set())
+        self.assertIn("XPending", assinadas)
+        self.assertIn("XUngrabButton", assinadas)
+        self.assertIn("XInitThreads", fonte)
+
+    def test_liberar_apaga_hints_min_max(self):
+        gerenciador = GerenciadorJanelaRemota(
+            env={"XDG_SESSION_TYPE": "x11"})
+        lib = LibX11Fake()
+        lib.pai = 777
+        lib.XCloseDisplay = lambda display: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        gerenciador._liberar_x11(
+            JanelaRemota(555, 10, "rustdesk", "rustdesk"))
+        self.assertIn("apagar_hints", lib.chamadas)
+        self.assertEqual(lib.pai, 999)

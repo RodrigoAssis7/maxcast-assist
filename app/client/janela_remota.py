@@ -426,6 +426,9 @@ def escolher_candidata_sessao(janelas, peer_id="", excluir_ids=(),
 class GerenciadorJanelaRemota:
     """Operações de janela por sistema, sempre com fallback."""
 
+    _xlib_threads_pronto = False
+    _erro_handler_global = None
+
     def __init__(self, env=None, sistema=None):
         self._env = env
         self._sistema = sistema
@@ -655,6 +658,15 @@ class GerenciadorJanelaRemota:
             altura = max(altura_fisica, 240)
             lib, display = self._abrir_display()
             try:
+                # Valida antes de qualquer chamada nativa: janela
+                # que sumiu entre identificar e encaixar vira
+                # ErroEncaixe (fallback), nunca crash.
+                if self._atributos_x11(
+                        lib, display, int(janela.window_id)) is None:
+                    raise ErroEncaixe(
+                        "A janela da sessão sumiu antes do "
+                        "encaixe."
+                    )
                 ok = self._reparent_x11(
                     lib, display, int(janela.window_id),
                     area_id, largura, altura,
@@ -675,7 +687,17 @@ class GerenciadorJanelaRemota:
                 f"encaixe X11 ok: janela {janela.window_id} "
                 f"dentro da área {area_id} ({largura}x{altura})"
             )
-            self._vigiar_cliques_x11(int(janela.window_id))
+            try:
+                self._vigiar_cliques_x11(int(janela.window_id))
+            except Exception:
+                # Vigia e acessorio (foco no clique): falhar aqui
+                # nao pode derrubar app nem desfazer o encaixe.
+                import traceback
+
+                _log(
+                    "vigia de cliques nao iniciou:\n"
+                    + traceback.format_exc()
+                )
             return None
         if ambiente == "windows":
             self._encaixar_windows(janela, area)
@@ -922,14 +944,62 @@ class GerenciadorJanelaRemota:
             ctypes.c_int, ulong, ulong,
         ]
         lib.XAllowEvents.argtypes = [void_p, ctypes.c_int, ulong]
+        # TODA funcao chamada precisa de assinatura: sem argtypes
+        # o ctypes passa o Display* (int Python) como c_int de 32
+        # bits, truncando o ponteiro de 64 bits. XPending e
+        # XUngrabButton entraram sem assinatura no vigia de
+        # cliques assincrono (614f115): a thread do vigia chamava
+        # XPending(display_truncado) logo apos o Tentar encaixar
+        # e o processo inteiro caia (relato real 01/01 23:37).
+        lib.XPending.argtypes = [void_p]
+        lib.XPending.restype = ctypes.c_int
+        lib.XUngrabButton.argtypes = [
+            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
+        ]
+        lib.XUngrabButton.restype = ctypes.c_int
+        lib.XSetWindowBorderWidth.argtypes = [
+            void_p, ulong, ctypes.c_uint,
+        ]
+        lib.XSetWindowBorderWidth.restype = ctypes.c_int
+        # Restypes explicitos: retorno int por padrao esta certo
+        # para estas, mas explicito nao deixa duvida nem regressao.
+        for nome in (
+            "XCloseDisplay", "XQueryTree", "XGetWindowProperty",
+            "XFetchName", "XGetClassHint", "XGetWindowAttributes",
+            "XMapWindow", "XUnmapWindow", "XMoveResizeWindow",
+            "XChangeProperty", "XRaiseWindow", "XSetInputFocus",
+            "XReparentWindow", "XSendEvent", "XFlush",
+            "XDeleteProperty", "XClearArea", "XSync",
+            "XSelectInput", "XNextEvent", "XGetInputFocus",
+            "XGrabButton", "XAllowEvents",
+        ):
+            getattr(lib, nome).restype = ctypes.c_int
+        lib.XFree.restype = ctypes.c_int
+        # Varias threads usam Xlib (vigia de cliques + interface,
+        # displays separados): sem XInitThreads antes do primeiro
+        # uso, o Xlib nao e seguro entre threads e pode cair.
+        if not GerenciadorJanelaRemota._xlib_threads_pronto:
+            lib.XInitThreads.argtypes = []
+            lib.XInitThreads.restype = ctypes.c_int
+            lib.XInitThreads()
+            GerenciadorJanelaRemota._xlib_threads_pronto = True
         # Erros X (ex.: janela que sumiu) não podem derrubar o app.
-        if self._erro_handler is None:
+        # Handler em referencia de classe: nunca coletado pelo GC
+        # enquanto o Xlib guarda o ponteiro da funcao.
+        if GerenciadorJanelaRemota._erro_handler_global is None:
             tipo = ctypes.CFUNCTYPE(
                 ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
             )
-            self._erro_handler = tipo(lambda _d, _e: 0)
+            GerenciadorJanelaRemota._erro_handler_global = tipo(
+                lambda _d, _e: 0
+            )
             lib.XSetErrorHandler.argtypes = [tipo]
-            lib.XSetErrorHandler(self._erro_handler)
+            lib.XSetErrorHandler(
+                GerenciadorJanelaRemota._erro_handler_global
+            )
+        self._erro_handler = (
+            GerenciadorJanelaRemota._erro_handler_global
+        )
         return lib
 
     def _abrir_display(self):
@@ -1533,7 +1603,13 @@ class GerenciadorJanelaRemota:
                         except Exception:
                             pass
             except Exception:
-                pass
+                import traceback
+
+                _log(
+                    f"vigia de cliques da janela {janela_id} "
+                    "encerrou com erro (app segue):\n"
+                    + traceback.format_exc()
+                )
             finally:
                 try:
                     lib.XUngrabButton(
@@ -1599,14 +1675,20 @@ class GerenciadorJanelaRemota:
         return int(pai.value) if ok else None
 
 
-    def _sem_decoracoes_x11(self, lib, display, janela_id):
-        """Tira decorações e limites de tamanho da janela filha.
+    def _sem_decoracoes_x11(self, lib, display, janela_id,
+                            largura=None, altura=None):
+        """Tira decorações e fixa o tamanho na área da sessão.
 
         _MOTIF_WM_HINTS com decorations=0 esconde barra de título
-        e botões do gerenciador. Apagar WM_NORMAL_HINTS remove
-        min/max/aspecto que o RustDesk/Flutter possa ter fixado —
-        sem isso o XMoveResizeWindow é ignorado e a janela fica
-        menor que a área, com margens e fantasma (foto real).
+        e botões do gerenciador. WM_NORMAL_HINTS e REESCRITO com
+        min=max=tamanho da area e gravidade NorthWest: apagar os
+        hints nao bastou no teste real (01/01, foto e relato
+        "abre cortado, tem que abrir a tela inteira") -- o
+        RustDesk/Flutter impoe o tamanho proprio (proporcao da
+        tela remota) e encolhe a janela dentro da area. Com
+        min=max na area, o pedido de encolher do proprio app e
+        limitado pelo X/GTK ao tamanho cheio. Ao liberar, os
+        hints sao apagados de novo (ver _liberar_x11).
         """
         import ctypes
 
@@ -1621,12 +1703,40 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
         try:
-            lib.XDeleteProperty(
-                display, janela_id,
-                lib.XInternAtom(
-                    display, b"WM_NORMAL_HINTS", False
-                ),
-            )
+            if largura and altura:
+                # XSizeHints (64 bits, 18 longs): flags, x, y,
+                # width, height, min_w, min_h, max_w, max_h,
+                # w_inc, h_inc, min_aspect(num,den),
+                # max_aspect(num,den), base_w, base_h, gravity.
+                # Flags: PPosition|PSize|PMinSize|PMaxSize|
+                # PWinGravity = 4|8|16|32|512.
+                valores = (ctypes.c_long * 18)(
+                    4 | 8 | 16 | 32 | 512,
+                    0, 0, int(largura), int(altura),
+                    int(largura), int(altura),
+                    int(largura), int(altura),
+                    1, 1, 0, 0, 0, 0,
+                    int(largura), int(altura), 1,  # NorthWest
+                )
+                lib.XChangeProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_NORMAL_HINTS", False),
+                    lib.XInternAtom(
+                        display, b"WM_SIZE_HINTS", False),
+                    32, 0, valores, 18,
+                )
+            else:
+                lib.XDeleteProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_NORMAL_HINTS", False
+                    ),
+                )
+        except Exception:
+            pass
+        try:
+            lib.XSetWindowBorderWidth(display, janela_id, 0)
         except Exception:
             pass
 
@@ -1657,7 +1767,8 @@ class GerenciadorJanelaRemota:
             and atributos["map_state"] == 2
         ):
             return (largura, altura)
-        self._sem_decoracoes_x11(lib, display, janela_id)
+        self._sem_decoracoes_x11(
+            lib, display, janela_id, largura, altura)
         real = (0, 0)
         for _tentativa in range(3):
             lib.XMoveResizeWindow(
@@ -1675,16 +1786,23 @@ class GerenciadorJanelaRemota:
             real = self._tamanho_x11(lib, display, janela_id)
             if real == (largura, altura):
                 break
-        if real != (largura, altura):
-            atributos = self._atributos_x11(
-                lib, display, janela_id) or {}
-            _log(
-                f"geometria X11 divergente: área "
-                f"{largura}x{altura}, janela {janela_id} "
-                f"ficou {real[0]}x{real[1]}"
-                f"+{atributos.get('x')}+{atributos.get('y')} "
-                f"map_state={atributos.get('map_state')}"
-            )
+            # O app pode ter reescrito os hints entre tentativas:
+            # reafirma min=max=area antes de pedir de novo.
+            self._sem_decoracoes_x11(
+                lib, display, janela_id, largura, altura)
+        # Pedido x obtido a cada reaplicacao que mexeu (ajuste
+        # exato e no-op silencioso): e a evidencia para saber se
+        # o RustDesk esta encolhendo sozinho entre reaplicacoes.
+        atributos = self._atributos_x11(
+            lib, display, janela_id) or {}
+        _log(
+            f"geometria X11: pedido {largura}x{altura}+0+0, "
+            f"janela {janela_id} obtido {real[0]}x{real[1]}"
+            f"+{atributos.get('x')}+{atributos.get('y')} "
+            f"map_state={atributos.get('map_state')}"
+            + ("" if real == (largura, altura)
+               else " DIVERGENTE (app encolhendo a janela?)")
+        )
         return real
 
     def _reparent_x11(self, lib, display, janela_id, pai_id,
@@ -1717,7 +1835,8 @@ class GerenciadorJanelaRemota:
             return True
         # Sem decorações e sem limites de tamanho, antes de
         # desmapear/reparentar.
-        self._sem_decoracoes_x11(lib, display, janela_id)
+        self._sem_decoracoes_x11(
+            lib, display, janela_id, largura, altura)
         lib.XUnmapWindow(display, janela_id)
         lib.XFlush(display)
         lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
@@ -1754,8 +1873,11 @@ class GerenciadorJanelaRemota:
     def _liberar_x11(self, janela):
         lib, display = self._abrir_display()
         try:
-            lib.XDefaultRootWindow.restype = __import__("ctypes").c_ulong
             raiz = lib.XDefaultRootWindow(display)
+            # Solta os hints min=max=area do encaixe, senao a
+            # janela separada fica presa no tamanho da aba.
+            self._sem_decoracoes_x11(
+                lib, display, int(janela.window_id))
             lib.XReparentWindow(
                 display, int(janela.window_id), raiz, 0, 0
             )

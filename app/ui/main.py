@@ -2043,7 +2043,33 @@ class MainWindow(QMainWindow):
                 existe = self.gerenciador_janela.existe(janela)
             except Exception:
                 continue
-            if not existe:
+            if existe:
+                sessao["janela_sumida_ticks"] = 0
+            else:
+                # Relato 02/01: abrir outro app/clicar fora
+                # fechava a janela do RustDesk. Minimizada ou
+                # escondida a sessao continua viva; so encerra
+                # com sumico confirmado em ticks seguidos, e
+                # nunca enquanto o tecnico esta em outro app
+                # (overlay minimizado de proposito).
+                sessao["janela_sumida_ticks"] = (
+                    sessao.get("janela_sumida_ticks", 0) + 1)
+                _log_encaixe(
+                    f"sessao {connection_id} janela nao "
+                    f"respondendo tick "
+                    f"{sessao['janela_sumida_ticks']}/3 "
+                    f"(outro_app="
+                    f"{bool(getattr(self, '_usuario_em_outro_app', False))})")
+                if (
+                    sessao["janela_sumida_ticks"] < 3
+                    or getattr(
+                        self, "_usuario_em_outro_app", False)
+                ):
+                    continue
+                _log_encaixe(
+                    f"sessao {connection_id} janela sumiu de "
+                    "vez (confirmado): encerrando aba e "
+                    "atendimento")
                 if sessao.get("atendimento_iniciado"):
                     self.banco_atendimentos.finalizar_atendimento(
                         connection_id
@@ -2624,13 +2650,22 @@ class MainWindow(QMainWindow):
             self._header.setVisible(not ampliar)
         if hasattr(self, "_content_layout"):
             if ampliar:
+                # Relato 02/01: fundo preto saiu, mas a tela
+                # ainda nao preenchia a aba. Cada pixel de
+                # chrome vira largura da tela remota (16:9):
+                # margens/espacos minimos na sessao.
                 self._content_layout.setContentsMargins(
-                    10, 8, 10, 8)
-                self._content_layout.setSpacing(8)
+                    6, 4, 6, 4)
+                self._content_layout.setSpacing(4)
             else:
                 self._content_layout.setContentsMargins(
                     28, 22, 28, 24)
                 self._content_layout.setSpacing(18)
+        if hasattr(self, "barra_sessoes"):
+            # Abas continuam (trocar de cliente = um clique),
+            # so mais baixas na sessao para a tela crescer.
+            self.barra_sessoes.setFixedHeight(
+                46 if ampliar else 54)
 
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.

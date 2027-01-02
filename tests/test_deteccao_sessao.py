@@ -207,7 +207,10 @@ class TestDeteccaoSemIPC(unittest.TestCase):
             j for j in self.gerenciador.janelas
             if j.window_id != 20
         ]
-        self.window._verificar_janelas_sessoes()
+        # Sumico confirmado em 3 ticks (minimizada/outro app
+        # nao encerra a sessao, relato 02/01).
+        for _ in range(3):
+            self.window._verificar_janelas_sessoes()
         self.assertNotIn(connection_id, self.window.sessoes_ativas)
         self.assertEqual(self.window.barra_sessoes.quantidade(), 0)
         historico = self.banco.listar_atendimentos()

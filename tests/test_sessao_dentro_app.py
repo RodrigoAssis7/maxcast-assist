@@ -271,7 +271,8 @@ class TestSessaoDentroApp(unittest.TestCase):
         sessao["janela_identificada_em"] = (
             datetime.now() - timedelta(seconds=30))
         self.gerenciador.existentes.discard(1001)
-        self.window._verificar_janelas_sessoes()
+        for _ in range(3):
+            self.window._verificar_janelas_sessoes()
         self.assertNotIn(111, self.window.sessoes_ativas)
         self.assertEqual(self.window.barra_sessoes.quantidade(), 0)
         self.assertEqual(

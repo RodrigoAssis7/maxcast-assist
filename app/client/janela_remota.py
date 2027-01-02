@@ -846,10 +846,11 @@ class GerenciadorJanelaRemota:
                     f"{atributos.get('altura')}"
                     f"+{atributos.get('x')}+{atributos.get('y')} "
                     f"pedido={registro.get('retangulo')}")
-                if atributos.get("map_state") == 0:
-                    return False, f"desmapeada ({detalhe})"
                 if atributos.get("map_state") != 2:
-                    return None, f"nao visivel ({detalhe})"
+                    # Minimizada/escondida (outro app, outra
+                    # aba) nao e falha nem fechamento: a
+                    # sessao segue viva e volta ao restaurar.
+                    return None, f"minimizada/oculta ({detalhe})"
                 if (atributos.get("largura", 0) <= 0
                         or atributos.get("altura", 0) <= 0):
                     return False, f"tamanho zero ({detalhe})"
@@ -1051,6 +1052,11 @@ class GerenciadorJanelaRemota:
         lib.XGetWindowAttributes.argtypes = [void_p, ulong, void_p]
         lib.XMapWindow.argtypes = [void_p, ulong]
         lib.XUnmapWindow.argtypes = [void_p, ulong]
+        lib.XIconifyWindow.argtypes = [
+            void_p, ulong, ctypes.c_int]
+        lib.XIconifyWindow.restype = ctypes.c_int
+        lib.XDefaultScreen.argtypes = [void_p]
+        lib.XDefaultScreen.restype = ctypes.c_int
         lib.XMoveResizeWindow.argtypes = [
             void_p, ulong, ctypes.c_int, ctypes.c_int,
             ctypes.c_uint, ctypes.c_uint,
@@ -2346,10 +2352,14 @@ class GerenciadorJanelaRemota:
     def mostrar_overlay(self, janela, area, visivel, focar=False):
         """Esconde/mostra o overlay conforme a aba na tela.
 
-        Esconder e XUnmapWindow (como minimizar): a sessao nao
-        desconecta e, ao remapear, o WM/Flutter retoma a
-        pintura igual ao modo janela. Devolve False se a janela
-        nao esta em overlay (reparent/Windows/separada).
+        Esconder e MINIMIZAR de verdade (XIconifyWindow, o
+        mesmo que o botao minimizar da janela): relato 02/01,
+        XUnmapWindow direto fazia o RustDesk FECHAR a janela
+        da sessao ao abrir outro app/clicar fora do Maxcast
+        (janela Flutter desmapeada por fora = encerramento).
+        Minimizada pelo WM a sessao continua viva, como no
+        modo janela; ao voltar, XMapWindow restaura sobre a
+        area. Devolve False se nao esta em overlay.
         """
         if janela is None or self.ambiente() != "x11":
             return False
@@ -2381,11 +2391,17 @@ class GerenciadorJanelaRemota:
                         lib, display, janela_id, retangulo,
                         focar=focar, levantar=True)
                 else:
-                    lib.XUnmapWindow(display, janela_id)
+                    # NUNCA XUnmapWindow: desmapear por fora
+                    # fechava a sessao do RustDesk (02/01).
+                    # Iconify = minimizar pelo WM, sessao viva.
+                    lib.XIconifyWindow(
+                        display, janela_id,
+                        int(lib.XDefaultScreen(display)))
                     lib.XFlush(display)
                     _log(
                         f"overlay X11: janela {janela_id} "
-                        "escondida (outra aba/tela)")
+                        "minimizada (outra aba/app; sessao "
+                        "continua viva)")
             finally:
                 lib.XCloseDisplay(display)
         except Exception:

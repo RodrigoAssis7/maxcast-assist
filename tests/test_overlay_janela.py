@@ -51,6 +51,14 @@ class LibOverlayFake:
         self.chamadas.append("unmap")
         self.mapeada = False
 
+    def XIconifyWindow(self, display, janela, tela):
+        self.chamadas.append("iconify")
+        self.mapeada = False
+        return 1
+
+    def XDefaultScreen(self, display):
+        return 0
+
     def XRaiseWindow(self, display, janela):
         self.chamadas.append("raise")
 
@@ -198,7 +206,10 @@ class TestOverlay(unittest.TestCase):
         gerenciador.preparar_encaixe(janela, area)
         self.assertTrue(
             gerenciador.mostrar_overlay(janela, area, False))
-        self.assertIn("unmap", lib.chamadas)
+        # Esconder = minimizar pelo WM; XUnmapWindow direto
+        # fechava a sessao do RustDesk (relato 02/01).
+        self.assertIn("iconify", lib.chamadas)
+        self.assertNotIn("unmap", lib.chamadas)
         saudavel, _ = gerenciador.saude_encaixe_detalhada(
             janela, area)
         self.assertIsNone(saudavel)  # escondido nao e falha

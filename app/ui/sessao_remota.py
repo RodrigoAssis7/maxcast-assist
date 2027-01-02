@@ -116,7 +116,7 @@ class PaginaSessaoRemota(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
 
         # -- barra fina da sessão -----------------------------------
         barra = QHBoxLayout()
@@ -410,7 +410,7 @@ class PaginaSessaoRemota(QWidget):
                 background-color: {c.get('surface_alt', c['surface'])};
                 color: {c['text']};
                 border: 1px solid {c['border']};
-                border-radius: 8px; padding: 10px 18px;
+                border-radius: 8px; padding: 6px 14px;
                 font-weight: 650;
             }}
             #sessionPageButton:hover {{ border-color: {c['orange']}; }}
@@ -418,7 +418,7 @@ class PaginaSessaoRemota(QWidget):
             #sessionPageClose {{
                 background: transparent; color: #F87171;
                 border: 1px solid #7F1D1D;
-                border-radius: 8px; padding: 9px 18px;
+                border-radius: 8px; padding: 6px 14px;
                 font-weight: 700;
             }}
             #sessionPageClose:hover {{ border-color: #F87171; }}

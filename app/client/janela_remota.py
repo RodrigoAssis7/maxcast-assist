@@ -737,14 +737,29 @@ class GerenciadorJanelaRemota:
 
     @classmethod
     def _retangulo_overlay_area(cls, area, proporcao=None):
-        """Retangulo inteiro da area da sessao, ponta a ponta.
+        """Retangulo da tela remota dentro da area, sem corte.
 
-        Sem centrar menor na proporcao remota: a janela do
-        RustDesk ocupa largura e altura totais da aba. A
-        proporcao detectada segue registrada para log, mas nao
-        encolhe mais o overlay (pedido do Rodrigo, 02/01).
+        Foto urgente 02/01: janela na largura total da aba,
+        proporcao do cliente diferente da aba, parte
+        inferior cortada (sem barra de tarefas remota) --
+        o bloqueio do teste com o outro PC. Prioridade:
+        tela INTEIRA visivel. Encaixa a proporcao real do
+        cliente dentro da area (altura manda quando o
+        cliente e mais estreito que a aba), centrado; a
+        sobra lateral e fundo azul-marinho do Maxcast, nao
+        margem cinza do RustDesk. Preencher ponta a ponta
+        esticando segue no fork (patch), sem cortar nunca.
         """
-        return cls._retangulo_global_area(area)
+        x, y, largura, altura = cls._retangulo_global_area(area)
+        if not proporcao or proporcao <= 0:
+            return (x, y, largura, altura)
+        largura_cabe = int(altura * proporcao)
+        if largura_cabe <= largura:
+            return (x + (largura - largura_cabe) // 2, y,
+                    max(largura_cabe, 320), altura)
+        altura_cabe = int(largura / proporcao)
+        return (x, y + (altura - altura_cabe) // 2,
+                largura, max(altura_cabe, 240))
 
     @classmethod
     def _preenchimento_area(cls, retangulo, proporcao):
@@ -2566,10 +2581,15 @@ class GerenciadorJanelaRemota:
                 f"+{atributos.get('x')}+{atributos.get('y')} "
                 f"map_state={atributos.get('map_state')}")
         else:
-            # Ja exata: nao mexer em nada. XRaiseWindow a cada
-            # tick de 250ms fazia a aba piscar preta no teste
-            # real (02/01) sem mudar geometria nenhuma.
-            pass
+            # Ja exata: nao mexer na geometria (raise a cada
+            # tick piscava a aba). So reaplica a mascara da
+            # listra: foto 02/01, listra branca visivel com a
+            # geometria exata -- o Flutter/WM limpa o shape
+            # no resize e ninguem reaplicava. Mesmo retangulo,
+            # sem mudanca visual quando ja estava aplicada.
+            self._recortar_listra_x11(
+                lib, display, janela_id, largura,
+                int(retangulo[3]))
         if focar:
             self._focar_overlay_x11(lib, display, janela_id)
         return atributos
@@ -2648,8 +2668,14 @@ class GerenciadorJanelaRemota:
                         display, b"WM_TRANSIENT_FOR", False))
             except Exception:
                 pass
+            # Um app so na barra de tarefas (foto 02/01: dois
+            # icones, Maxcast + RustDesk): encaixada, a janela
+            # do RustDesk pula taskbar/pager e quem aparece e
+            # o Maxcast. Janela separada devolve os icones.
             self._estado_net_wm_x11(
                 lib, display, janela_id,
+                adicionar=("_NET_WM_STATE_SKIP_TASKBAR",
+                           "_NET_WM_STATE_SKIP_PAGER"),
                 remover=("_NET_WM_STATE_ABOVE",
                          "_NET_WM_STATE_HIDDEN",
                          "_NET_WM_STATE_FOCUSED"))
@@ -2792,7 +2818,9 @@ class GerenciadorJanelaRemota:
             self._estado_net_wm_x11(
                 lib, display, janela_id,
                 remover=("_NET_WM_STATE_ABOVE",
-                         "_NET_WM_STATE_HIDDEN"))
+                         "_NET_WM_STATE_HIDDEN",
+                         "_NET_WM_STATE_SKIP_TASKBAR",
+                         "_NET_WM_STATE_SKIP_PAGER"))
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=False)
             # Janela separada volta inteira, com a barra dela.

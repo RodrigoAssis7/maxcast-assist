@@ -188,9 +188,9 @@ class RustDesk:
                 # rendezvous, nada chega para aceitar) ou se a
                 # verificacao ficou restrita. Limpa os tres.
                 for chave, valor in (
-                        ("approve-mode", "click"),
+                        ("approve-mode", "password-click"),
                         ("verification-method",
-                         "use-both-passwords"),
+                         "use-temporary-password"),
                         ("stop-service", "")):
                     cls._definir_opcao_toml(
                         pasta / "RustDesk2.toml", chave,
@@ -359,11 +359,24 @@ class RustDesk:
             return True
         for proc in cls.processos_rustdesk():
             args = proc.get("args") or ""
-            if "--server" not in args:
-                continue
             if eh_windows() and str(proc.get("sessao")) == "0":
                 continue
-            return True
+            # Print a5d40b6: so --tray legivel na sessao 3 e
+            # processos sem permissao nas sessoes 0/3, servico
+            # nao_instalado. O host portatil e o processo
+            # PRINCIPAL (sem args/--noinstall/--cm): core_main
+            # sobe start_server em thread quando args vazio.
+            # Exigir "--server" tratava esse host como morto e
+            # o Cliente ficava Indisponivel. --tray sozinho e
+            # --connect (sessao de saida) nao sao host.
+            if "--tray" in args or "--connect" in args:
+                continue
+            if ("--server" in args or "--cm" in args
+                    or "--noinstall" in args
+                    or not args.strip()
+                    or args.strip().lower().endswith(
+                        ("rustdesk", "rustdesk.exe"))):
+                return True
         return False
 
     @classmethod
@@ -423,6 +436,22 @@ class RustDesk:
                 f" stop-service={opcoes.get('stop-service', '-')}"
                 " rendezvous_proprio="
                 f"{bool(opcoes.get('custom-rendezvous-server'))}")
+        linhas.append(
+            "modo_host=" + ("portatil-principal"
+                            if eh_windows() else "server"))
+        for pasta in pastas_diag:
+            for log in sorted((pasta.parent / "log").glob("*.log"))[-2:] \
+                    if cls._eh_diretorio(pasta.parent / "log") else []:
+                try:
+                    cauda = log.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()[-5:]
+                except OSError:
+                    continue
+                for linha in cauda:
+                    linhas.append(
+                        "log_rustdesk="
+                        + re.sub(r"\b\d{6,12}\b", "***", linha)[:300])
         return "\n".join(linhas)
 
     @classmethod
@@ -454,7 +483,7 @@ class RustDesk:
             # Ja ha --server na sessao do usuario (nosso ou de
             # teste anterior): e ele quem mostra o aceite.
             # Reaplica o aceite por clique ao vivo nele.
-            cls.aplicar_opcao_ao_vivo("approve-mode", "click")
+            cls.aplicar_opcao_ao_vivo("approve-mode", "password-click")
             return cls._processo_host
         # Servico Windows rodando (sessao 0) NAO dispensa o
         # --server do usuario: sem ele nao ha dialogo de
@@ -471,27 +500,29 @@ class RustDesk:
         # nenhum pedido chegava para aceitar. No Windows sobe
         # --server E --tray (icone); o dialogo de aceite e do
         # processo de conexao que o --server abre.
+        # Mudanca de estrategia (print a5d40b6): no Windows o
+        # --server embutido NAO fica de pe na sessao do usuario
+        # (so --tray sobrou, servico nao_instalado, processos
+        # sem permissao): ele encaminha/morre disputando o IPC
+        # principal com processo existente. O caminho provado
+        # do suporte rapido portatil e o processo PRINCIPAL
+        # sem instalacao: --noinstall limpa os args e o
+        # core_main sobe start_server na sessao do usuario,
+        # com janela mostrando codigo + senha temporaria e o
+        # dialogo de aceite. Aceite password-click: tecnico
+        # entra com a senha temporaria OU cliente clica.
+        comando_host = ([cls.EXECUTAVEL, "--noinstall"]
+                        if eh_windows()
+                        else [cls.EXECUTAVEL, "--server"])
         try:
             cls._processo_host = subprocess.Popen(
-                [cls.EXECUTAVEL, "--server"],
+                comando_host,
                 env=cls.ambiente(),
                 cwd=cls._diretorio_trabalho(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **opcoes_processo_desanexado()
             )
-            if eh_windows():
-                try:
-                    cls._processo_tray = subprocess.Popen(
-                        [cls.EXECUTAVEL, "--tray"],
-                        env=cls.ambiente(),
-                        cwd=cls._diretorio_trabalho(),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        **opcoes_processo_desanexado()
-                    )
-                except OSError:
-                    cls._processo_tray = None
         except PermissionError:
             raise RuntimeError(
                 "Sem permissão para iniciar a conexão deste "
@@ -528,9 +559,15 @@ class RustDesk:
                     "Assist de novo e, se continuar, reinicie o "
                     "computador. Diagnóstico:\n"
                     + cls.diagnostico_host())
-            cls.aplicar_opcao_ao_vivo("approve-mode", "click")
+            cls.aplicar_opcao_ao_vivo("approve-mode", "password-click")
         else:
-            cls.aplicar_opcao_ao_vivo("approve-mode", "click")
+            cls.aplicar_opcao_ao_vivo("approve-mode", "password-click")
+        if eh_windows():
+            cls.aviso_host = (
+                "Pronto para o suporte: informe o código ao "
+                "técnico. Quando ele conectar, clique em "
+                "Aceitar ou informe a senha temporária da "
+                "janela do RustDesk.")
         if not cls.host_usuario_rodando():
             raise RuntimeError(
                 "Não consegui confirmar a conexão pronta neste "

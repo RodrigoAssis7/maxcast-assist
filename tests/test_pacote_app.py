@@ -257,7 +257,7 @@ class TestClienteHostEmbutido(unittest.TestCase):
                 self.assertTrue(
                     RustDesk.preparar_aceite_por_clique())
             texto = (Path(tmp) / "RustDesk2.toml").read_text()
-        self.assertIn("approve-mode = 'click'", texto)
+        self.assertIn("approve-mode = 'password-click'", texto)
 
     def test_zip_preserva_permissao_execucao(self):
         import zipfile
@@ -304,7 +304,7 @@ class TestSessaoEmBranco(unittest.TestCase):
         self.assertIn("codec-preference = 'vp9'", global_)
         self.assertIn("codec-preference = 'vp9'", peer)
 
-    def test_host_windows_sobe_server_e_tray(self):
+    def test_host_windows_sobe_portatil_principal(self):
         # --tray sozinho NAO sobe host (core_main: start_tray
         # e retorna); Windows precisa --server + --tray.
         from unittest.mock import MagicMock, patch
@@ -326,7 +326,7 @@ class TestSessaoEmBranco(unittest.TestCase):
             RustDesk._processo_host = None
             RustDesk.garantir_host()
         argumentos = [c[0][0][1] for c in popen.call_args_list]
-        self.assertEqual(argumentos[:2], ["--server", "--tray"])
+        self.assertEqual(argumentos[:1], ["--noinstall"])
         RustDesk._processo_host = None
         RustDesk._processo_tray = None
 
@@ -368,7 +368,7 @@ class TestHostNaoAceita(unittest.TestCase):
         # config antiga; aceite aplicado ao vivo nele.
         RustDesk, _processo, vivo = self._host(poll=0, ao_vivo=True)
         RustDesk.garantir_host(espera=0, dormir=lambda _: None)
-        vivo.assert_called_with("approve-mode", "click")
+        vivo.assert_called_with("approve-mode", "password-click")
 
     def test_host_morto_erro_claro_com_diagnostico(self):
         RustDesk, _processo, _vivo = self._host(
@@ -456,7 +456,7 @@ class TestHostNaoAceita(unittest.TestCase):
                     RustDesk.preparar_aceite_por_clique())
             for pasta in (usuario, servico):
                 texto = (pasta / "RustDesk2.toml").read_text()
-                self.assertIn("approve-mode = 'click'", texto)
+                self.assertIn("approve-mode = 'password-click'", texto)
 
 
 class TestServicoWindowsCodigo(unittest.TestCase):
@@ -518,7 +518,7 @@ class TestServicoWindowsCodigo(unittest.TestCase):
                         return_value=True):
                 self.assertEqual(RustDesk.obter_id(), "222222222")
 
-    def test_servico_sozinho_sobe_server_do_usuario(self):
+    def test_servico_sozinho_sobe_portatil_do_usuario(self):
         # Video 02/01 head 4bb827d: codigo no Windows, tela
         # branca no ThinkPad, nada para aceitar. So o servico
         # (sessao 0) rodava; quem mostra o dialogo de aceite
@@ -546,7 +546,7 @@ class TestServicoWindowsCodigo(unittest.TestCase):
                       return_value=processo) as popen:
             RustDesk.garantir_host(espera=0, dormir=lambda _: None)
         argumentos = [c[0][0][1] for c in popen.call_args_list]
-        self.assertEqual(argumentos[:2], ["--server", "--tray"])
+        self.assertEqual(argumentos[:1], ["--noinstall"])
         RustDesk._processo_host = None
         RustDesk._processo_tray = None
 
@@ -650,3 +650,31 @@ def test_obter_id_com_espera_tem_prazo_total(monkeypatch):
     except RuntimeError as erro:
         assert "não apareceu" in str(erro)
     assert _t.monotonic() - inicio < 5
+
+
+def test_host_usuario_principal_sem_args_e_tray_nao(monkeypatch):
+    # Print a5d40b6: so --tray legivel sessao 3, servico
+    # nao_instalado, --server nao fica de pe. Host portatil e
+    # o processo principal; tray sozinho nao conta.
+    from app.client.rustdesk import RustDesk
+    monkeypatch.setattr(RustDesk, "_processo_host", None)
+    monkeypatch.setattr("app.client.rustdesk.eh_windows", lambda: True)
+    monkeypatch.setattr(RustDesk, "processos_rustdesk", classmethod(
+        lambda cls: [{"pid": 1, "sessao": "3", "caminho": "",
+                      "args": "rustdesk.exe --tray"}]))
+    assert not RustDesk.host_usuario_rodando()
+    monkeypatch.setattr(RustDesk, "processos_rustdesk", classmethod(
+        lambda cls: [{"pid": 2, "sessao": "3", "caminho": "",
+                      "args": "rustdesk.exe --noinstall"}]))
+    assert RustDesk.host_usuario_rodando()
+
+
+def test_aceite_password_click_senha_temporaria(tmp_path, monkeypatch):
+    from app.client.rustdesk import RustDesk
+    monkeypatch.setattr(RustDesk, "_pasta_config_rustdesk",
+                        staticmethod(lambda: tmp_path))
+    monkeypatch.setattr("app.client.rustdesk.eh_windows", lambda: False)
+    assert RustDesk.preparar_aceite_por_clique()
+    texto = (tmp_path / "RustDesk2.toml").read_text()
+    assert "approve-mode = 'password-click'" in texto
+    assert "verification-method = 'use-temporary-password'" in texto

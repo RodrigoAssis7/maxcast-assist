@@ -319,7 +319,7 @@ class TestSessaoEmBranco(unittest.TestCase):
                              return_value={}), \
                 patch("app.client.rustdesk.eh_windows",
                       return_value=True), \
-                patch.object(RustDesk, "host_rodando",
+                patch.object(RustDesk, "host_usuario_rodando",
                              side_effect=[False, True]), \
                 patch("app.client.rustdesk.subprocess.Popen",
                       return_value=processo) as popen:
@@ -348,7 +348,7 @@ class TestHostNaoAceita(unittest.TestCase):
                          return_value={}),
             patch.object(RustDesk, "aplicar_opcao_ao_vivo",
                          return_value=ao_vivo),
-            patch.object(RustDesk, "host_rodando",
+            patch.object(RustDesk, "host_usuario_rodando",
                          return_value=rodando),
             patch.object(RustDesk, "diagnostico_host",
                          return_value="host_rodando=False"),
@@ -518,10 +518,15 @@ class TestServicoWindowsCodigo(unittest.TestCase):
                         return_value=True):
                 self.assertEqual(RustDesk.obter_id(), "222222222")
 
-    def test_garantir_host_usa_servico_sem_subir_outro(self):
-        from unittest.mock import patch
+    def test_servico_sozinho_sobe_server_do_usuario(self):
+        # Video 02/01 head 4bb827d: codigo no Windows, tela
+        # branca no ThinkPad, nada para aceitar. So o servico
+        # (sessao 0) rodava; quem mostra o dialogo de aceite
+        # e o --server da sessao do usuario, que nunca subia.
+        from unittest.mock import MagicMock, patch
         from app.client.rustdesk import RustDesk
         RustDesk._processo_host = None
+        processo = MagicMock(); processo.poll.return_value = None
         with patch.object(RustDesk, "garantir_permissao_execucao",
                           return_value=True), \
                 patch.object(RustDesk, "validar_executavel",
@@ -531,16 +536,36 @@ class TestServicoWindowsCodigo(unittest.TestCase):
                              return_value={}), \
                 patch.object(RustDesk, "host_rodando",
                              return_value=True), \
+                patch.object(RustDesk, "host_usuario_rodando",
+                             side_effect=[False, True]), \
                 patch.object(RustDesk, "aplicar_opcao_ao_vivo",
-                             return_value=False), \
+                             return_value=True), \
                 patch("app.client.rustdesk.eh_windows",
                       return_value=True), \
-                patch("app.client.rustdesk.subprocess.Popen") as popen:
+                patch("app.client.rustdesk.subprocess.Popen",
+                      return_value=processo) as popen:
             RustDesk.garantir_host(espera=0, dormir=lambda _: None)
-        popen.assert_not_called()
-        # Codigo nao e escondido: aviso claro na tela.
-        self.assertIn("administrador", RustDesk.aviso_host)
-        RustDesk.aviso_host = None
+        argumentos = [c[0][0][1] for c in popen.call_args_list]
+        self.assertEqual(argumentos[:2], ["--server", "--tray"])
+        RustDesk._processo_host = None
+        RustDesk._processo_tray = None
+
+    def test_host_usuario_ignora_servico_sessao0(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        RustDesk._processo_host = None
+        with patch("app.client.rustdesk.eh_windows",
+                   return_value=True), \
+                patch.object(RustDesk, "processos_rustdesk",
+                             return_value=[
+                                 {"pid": 1, "sessao": "0",
+                                  "caminho": "",
+                                  "args": "rustdesk --service"},
+                                 {"pid": 2, "sessao": "0",
+                                  "caminho": "",
+                                  "args": "rustdesk --server"}]):
+            self.assertFalse(RustDesk.host_usuario_rodando())
+            self.assertTrue(RustDesk.host_rodando())
 
     def test_config_servico_sem_permissao_nao_derruba_codigo(self):
         # Print Windows head 48a6720: Cliente "Indisponivel",

@@ -339,6 +339,34 @@ class RustDesk:
         return False
 
     @classmethod
+    def host_usuario_rodando(cls):
+        """True se ha --server na sessao do USUARIO logado.
+
+        Video 02/01 head 4bb827d: Cliente Windows mostrava o
+        codigo, atendente conectava e a sessao ficava branca,
+        sem nada para aceitar no Windows. Causa: so o servico
+        (sessao 0, LocalService) estava rodando e
+        garantir_host() nao subia nada ("ja ha host"). Mas quem
+        mostra o dialogo de aceite (connection manager) e
+        sincroniza a config do usuario com o servico e o
+        --server da sessao do usuario -- instalacao oficial do
+        RustDesk e servico + --server por usuario. Servico
+        sozinho = codigo na tela, pedido nunca aparece,
+        atendente na pagina branca de espera.
+        """
+        processo = cls._processo_host
+        if processo is not None and processo.poll() is None:
+            return True
+        for proc in cls.processos_rustdesk():
+            args = proc.get("args") or ""
+            if "--server" not in args:
+                continue
+            if eh_windows() and str(proc.get("sessao")) == "0":
+                continue
+            return True
+        return False
+
+    @classmethod
     def _ler_opcoes_config(cls, pasta):
         opcoes = {}
         try:
@@ -366,6 +394,8 @@ class RustDesk:
             "executavel_existe="
             f"{cls._eh_arquivo(Path(cls.EXECUTAVEL).expanduser())}",
             f"host_rodando={cls.host_rodando()}",
+            "host_usuario_rodando="
+            f"{cls.host_usuario_rodando()}",
         ]
         for proc in cls.processos_rustdesk():
             args = re.sub(r"\b\d{6,12}\b", "***",
@@ -420,29 +450,19 @@ class RustDesk:
         processo = cls._processo_host
         if processo is not None and processo.poll() is None:
             return processo
-        if cls.host_rodando():
-            # Ja ha host vivo (servico oficial do Windows ou
-            # resto de teste): usar ele a favor, sem subir
-            # outro --server brigando/encaminhando. O codigo
-            # mostrado e o desse host (obter_id le a config
-            # do servico). Aceite por clique: tenta ao vivo;
-            # se nao der sem admin e a config do servico nao
-            # foi gravada, avisa na tela -- nunca esconder o
-            # codigo por isso.
-            if not cls.aplicar_opcao_ao_vivo(
-                    "approve-mode", "click"):
-                pastas = cls.pastas_config_rustdesk()
-                servico_gravado = len(pastas) > 1 and gravacao.get(
-                    str(pastas[-1]), False)
-                if eh_windows() and not servico_gravado:
-                    cls.aviso_host = (
-                        "Código do serviço de conexão já "
-                        "instalado neste computador. Se o "
-                        "técnico não conseguir conectar, rode o "
-                        "instalador uma vez como administrador "
-                        "(botão direito) para liberar o aceite "
-                        "por clique.")
+        if cls.host_usuario_rodando():
+            # Ja ha --server na sessao do usuario (nosso ou de
+            # teste anterior): e ele quem mostra o aceite.
+            # Reaplica o aceite por clique ao vivo nele.
+            cls.aplicar_opcao_ao_vivo("approve-mode", "click")
             return cls._processo_host
+        # Servico Windows rodando (sessao 0) NAO dispensa o
+        # --server do usuario: sem ele nao ha dialogo de
+        # aceite nem sincronizacao da config (approve-mode
+        # gravado no usuario nunca chega ao servico) -- era
+        # o "codigo aparece, nada para aceitar, tela branca"
+        # do video 02/01. Sobe o embutido na sessao do usuario
+        # mesmo com o servico vivo, como a instalacao oficial.
         # --server e o HOST (start_server: rendezvous, aceite,
         # captura) nos dois sistemas. --tray sozinho NAO sobe
         # host nenhum (core_main.rs: start_tray e retorna) --
@@ -497,10 +517,12 @@ class RustDesk:
             # a config gravada nas pastas e o que vale, e host
             # antigo com config velha em memoria precisa ser
             # fechado -- erro claro com diagnostico.
-            if not cls.host_rodando():
+            if not cls.host_usuario_rodando():
                 raise RuntimeError(
                     "O programa de conexão não ficou rodando "
-                    "neste computador, então nenhum pedido "
+                    "na sua sessão do Windows (só o serviço "
+                    "está de pé, e ele não mostra o pedido "
+                    "para aceitar), então nenhum pedido "
                     "chegaria para aceitar. Feche o RustDesk "
                     "(ícone perto do relógio), abra o Maxcast "
                     "Assist de novo e, se continuar, reinicie o "
@@ -509,7 +531,7 @@ class RustDesk:
             cls.aplicar_opcao_ao_vivo("approve-mode", "click")
         else:
             cls.aplicar_opcao_ao_vivo("approve-mode", "click")
-        if not cls.host_rodando():
+        if not cls.host_usuario_rodando():
             raise RuntimeError(
                 "Não consegui confirmar a conexão pronta neste "
                 "computador. Feche e abra o Maxcast Assist de "

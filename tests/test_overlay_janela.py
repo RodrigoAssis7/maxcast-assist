@@ -515,6 +515,38 @@ class TestMaximizadoNaAba(unittest.TestCase):
         self.assertFalse(any(
             c[2] == 1 for c in self._pedidos_estado(lib)))
 
+    def test_contencao_que_nao_pega_para_de_brigar(self):
+        # Log real 02/01 10:28: pedido 1908x868+6+120,
+        # obtido 2032x1193+-56+-50 a cada tick, sem parar.
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake(x=6, y=156, largura=1908, altura=880)
+        gerenciador.preparar_encaixe(janela, area)
+        # Janela maior que a tela, ignorando MoveResize.
+        lib.geometria = (-56, -50, 2032, 1193)
+        lib.XMoveResizeWindow = (
+            lambda display, janela_id, x, y, w, h:
+            lib.chamadas.append(("moveresize", x, y, w, h)))
+        lib.chamadas.clear()
+        for _ in range(10):
+            gerenciador.redimensionar(janela, area)
+        # Uma tentativa com escalada, depois silencio:
+        # nada de reaplicar o mesmo pedido a cada tick.
+        tentativas = [
+            c for c in lib.chamadas
+            if isinstance(c, tuple) and c[0] == "moveresize"]
+        self.assertEqual(len(tentativas), 1)
+        # Escalada tirou maximizado/fullscreen do WM.
+        self.assertTrue(any(
+            c[2] == 0 for c in self._pedidos_estado(lib)))
+        # Geometria mudou: pode tentar de novo.
+        lib.geometria = (0, 0, 1920, 1080)
+        lib.chamadas.clear()
+        gerenciador.redimensionar(janela, area)
+        self.assertTrue(any(
+            isinstance(c, tuple) and c[0] == "moveresize"
+            for c in lib.chamadas))
+
     def test_liberar_tira_maximizado_janela_normal(self):
         gerenciador, lib = gerenciador_com_fake()
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")

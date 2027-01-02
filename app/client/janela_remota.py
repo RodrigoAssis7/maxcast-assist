@@ -1021,14 +1021,65 @@ class GerenciadorJanelaRemota:
                                  > esperado[0] + esperado[2]
                                  or atual[1] + atual[3]
                                  > esperado[1] + esperado[3]))
+                        assinatura = (atual, esperado)
+                        if escapou and registro.get(
+                                "contencao_falhou") == assinatura:
+                            # Log real 02/01 10:28: pedido
+                            # 1908x868+6+120, obtido
+                            # 2032x1193+-56+-50 a cada tick,
+                            # sem parar. Contencao ja tentada
+                            # com escalada e nao pegou nesta
+                            # geometria: nao reaplicar o mesmo
+                            # pedido nem repetir o log. So
+                            # tenta de novo se a janela ou a
+                            # area mudarem (assinatura nova).
+                            return
                         if escapou:
-                            _log(
-                                "overlay escapou da aba: janela "
-                                f"{int(janela.window_id)} estava "
-                                f"{atual}, contendo em {esperado}")
+                            if registro.get(
+                                    "contencao_log") != assinatura:
+                                registro["contencao_log"] = (
+                                    assinatura)
+                                _log(
+                                    "overlay escapou da aba: "
+                                    "janela "
+                                    f"{int(janela.window_id)} "
+                                    f"estava {atual}, contendo "
+                                    f"em {esperado}")
+                            # Escalada, nao repeticao: tira
+                            # maximizado/fullscreen de verdade
+                            # (ClientMessage + propriedade) e
+                            # trava min=max no tamanho da aba
+                            # via WM_NORMAL_HINTS, para o WM
+                            # nao deixar a janela maior que a
+                            # area. Hints saem ao liberar/
+                            # esconder (_decoracoes_overlay).
                             self._desmaximizar_overlay_x11(
                                 lib, display,
                                 int(janela.window_id))
+                            self._hints_tamanho_overlay_x11(
+                                lib, display,
+                                int(janela.window_id),
+                                esperado[2], esperado[3])
+                            registro["hints_contencao"] = (
+                                esperado[2], esperado[3])
+                        elif registro.pop(
+                                "hints_contencao", None):
+                            # Voltou para dentro: solta a
+                            # trava, senao ela impede o
+                            # RustDesk de encolher proporcional
+                            # e de acompanhar outra area.
+                            registro.pop("contencao_falhou", None)
+                            registro.pop("contencao_log", None)
+                            try:
+                                lib.XDeleteProperty(
+                                    display,
+                                    int(janela.window_id),
+                                    lib.XInternAtom(
+                                        display,
+                                        b"WM_NORMAL_HINTS",
+                                        False))
+                            except Exception:
+                                pass
                         proporcional = (
                             self._largura_proporcional_aceita(
                                 esperado, atual))
@@ -1072,7 +1123,49 @@ class GerenciadorJanelaRemota:
                             self._posicionar_overlay_x11(
                                 lib, display,
                                 int(janela.window_id),
-                                retangulo)
+                                retangulo,
+                                preservar_hints=escapou)
+                            if escapou:
+                                depois = self._atributos_x11(
+                                    lib, display,
+                                    int(janela.window_id))
+                                obtido = (
+                                    None if depois is None else (
+                                        depois.get("x"),
+                                        depois.get("y"),
+                                        depois.get("largura"),
+                                        depois.get("altura")))
+                                ainda_fora = (
+                                    obtido is not None
+                                    and None not in obtido
+                                    and (
+                                        obtido[0] < esperado[0]
+                                        or obtido[1] < esperado[1]
+                                        or obtido[0] + obtido[2]
+                                        > esperado[0]
+                                        + esperado[2]
+                                        or obtido[1] + obtido[3]
+                                        > esperado[1]
+                                        + esperado[3]))
+                                if ainda_fora:
+                                    # Nao pegou nem com
+                                    # escalada: registra e
+                                    # para a briga nesta
+                                    # geometria (ver topo).
+                                    registro[
+                                        "contencao_falhou"] = (
+                                        assinatura)
+                                    _log(
+                                        "overlay contencao nao "
+                                        "pegou: janela "
+                                        f"{int(janela.window_id)}"
+                                        f" segue {obtido} fora "
+                                        f"de {esperado}; parando "
+                                        "de reaplicar ate a "
+                                        "geometria mudar")
+                                else:
+                                    registro.pop(
+                                        "contencao_falhou", None)
                     finally:
                         lib.XCloseDisplay(display)
             elif self.ambiente() == "x11":
@@ -2590,9 +2683,42 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
 
+    def _hints_tamanho_overlay_x11(self, lib, display,
+                                   janela_id, largura, altura):
+        """WM_NORMAL_HINTS min=max=tamanho da aba.
+
+        Escalada da contencao (log 02/01 10:28: janela
+        2032x1193 ignorando MoveResize para 1908x868 a cada
+        tick). Com min=max o WM nao deixa a janela maior
+        que a area. So na contencao: no uso normal a trava
+        impediria o encolhimento proporcional do RustDesk.
+        Sai ao voltar para dentro, esconder ou liberar.
+        """
+        import ctypes
+
+        try:
+            # XSizeHints: flags, x, y, width, height,
+            # min_width, min_height, max_width, max_height,
+            # ... (18 longs). PMinSize=1<<4, PMaxSize=1<<5.
+            hints = (ctypes.c_long * 18)()
+            hints[0] = (1 << 4) | (1 << 5)
+            hints[5] = hints[7] = int(largura)
+            hints[6] = hints[8] = int(altura)
+            lib.XChangeProperty(
+                display, janela_id,
+                lib.XInternAtom(
+                    display, b"WM_NORMAL_HINTS", False),
+                lib.XInternAtom(
+                    display, b"WM_SIZE_HINTS", False),
+                32, 0, hints, 18)
+            lib.XFlush(display)
+        except Exception:
+            pass
+
     def _posicionar_overlay_x11(self, lib, display, janela_id,
                                 retangulo, focar=False,
-                                levantar=False):
+                                levantar=False,
+                                preservar_hints=False):
         # retangulo e a AREA da aba; a janela vai deslocada
         # para cima pela listra branca interna do RustDesk,
         # recortada pela mascara (ver _ALTURA_LISTRA_RUSTDESK).
@@ -2624,12 +2750,15 @@ class GerenciadorJanelaRemota:
                 lib.XFlush(display)
             atributos = self._atributos_x11(
                 lib, display, janela_id) or {}
-            if (atributos.get("largura") != largura
-                    or atributos.get("altura") != altura):
+            if (not preservar_hints
+                    and (atributos.get("largura") != largura
+                         or atributos.get("altura") != altura)):
                 # Foto real 02/01: janela menor que a area e
                 # cortada embaixo. O Flutter/RustDesk impoe
                 # hints de tamanho/proporcao e o WM obedece.
-                # Solta os hints e pede de novo uma vez.
+                # Solta os hints e pede de novo uma vez. Na
+                # contencao nao: os hints min=max sao a
+                # propria trava que acabou de ser posta.
                 try:
                     lib.XDeleteProperty(
                         display, janela_id,
@@ -2835,6 +2964,11 @@ class GerenciadorJanelaRemota:
                         if area is not None
                         else registro["retangulo"])
                     registro["retangulo"] = retangulo
+                    # Voltou para a aba por acao do tecnico:
+                    # contencao pode tentar de novo, mesmo
+                    # que ja tenha falhado nesta geometria.
+                    registro.pop("contencao_falhou", None)
+                    registro.pop("contencao_log", None)
                     self._posicionar_overlay_x11(
                         lib, display, janela_id, retangulo,
                         focar=focar, levantar=True)
@@ -2856,6 +2990,17 @@ class GerenciadorJanelaRemota:
                     # acao normal, nao fecha a sessao).
                     self._desmaximizar_overlay_x11(
                         lib, display, janela_id)
+                    # Solta a trava min=max da contencao:
+                    # fora da aba ela so atrapalha.
+                    registro.pop("hints_contencao", None)
+                    try:
+                        lib.XDeleteProperty(
+                            display, janela_id,
+                            lib.XInternAtom(
+                                display, b"WM_NORMAL_HINTS",
+                                False))
+                    except Exception:
+                        pass
                     lib.XMoveWindow(
                         display, janela_id,
                         -int(largura) - 200, int(y))

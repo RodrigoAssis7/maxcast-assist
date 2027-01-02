@@ -28,7 +28,8 @@ Thumbs.db
 /teste_conexao.py
 /teste_rustdesk.py
 
-# Executáveis gerados (PyInstaller)
+# Pacote unico gerado (download final, nao versionar binarios)
 dist/
 build/
-*.spec
+*.zip
+/rustdesk/

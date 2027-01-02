@@ -129,13 +129,13 @@ class TestRustDesk(unittest.TestCase):
                 unittest.mock.call(
                     [RustDesk.EXECUTAVEL, "--connect", "123456789"],
                     env=RustDesk.ambiente(),
-                    cwd=str(Path(RustDesk.EXECUTAVEL).resolve().parents[2]),
+                    cwd=RustDesk._diretorio_trabalho(),
                     start_new_session=True
                 ),
                 unittest.mock.call(
                     [RustDesk.EXECUTAVEL, "--connect", "987654321"],
                     env=RustDesk.ambiente(),
-                    cwd=str(Path(RustDesk.EXECUTAVEL).resolve().parents[2]),
+                    cwd=RustDesk._diretorio_trabalho(),
                     start_new_session=True
                 )
             ]

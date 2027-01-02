@@ -33,32 +33,51 @@ def diretorio_dados_padrao(env=None, sistema=None, home=None):
     return raiz / "maxcast-assist"
 
 
-def diretorio_config_rustdesk(env=None, sistema=None, home=None):
-    """Pasta de configuração do RustDesk (peers/*.toml).
+def diretorio_aplicativo(env=None, executavel=None, congelado=None):
+    """Pasta do aplicativo instalado (download único).
 
-    Linux: ``$XDG_CONFIG_HOME/rustdesk`` (ou ``~/.config/rustdesk``);
-    se uma instalação antiga já usa ``RustDesk`` com maiúsculas,
-    essa pasta existente vence. Windows:
-    ``%APPDATA%\\RustDesk\\config``. ``MAXCAST_RUSTDESK_CONFIG_DIR``
-    força o caminho (testes e instalações fora do padrão).
+    No pacote final (PyInstaller) é a pasta do executável do
+    Maxcast Assist; rodando do código-fonte, é a raiz do projeto.
+    ``MAXCAST_ASSIST_HOME`` força a pasta (testes/instaladores).
     """
     env = os.environ if env is None else env
-    home = Path.home() if home is None else Path(home)
-    forcado = str(
-        env.get("MAXCAST_RUSTDESK_CONFIG_DIR") or "").strip()
+    forcado = str(env.get("MAXCAST_ASSIST_HOME") or "").strip()
     if forcado:
         return Path(forcado).expanduser()
-    if eh_windows(sistema):
-        base = str(env.get("APPDATA") or "").strip()
-        raiz = Path(base) if base else home / "AppData" / "Roaming"
-        return raiz / "RustDesk" / "config"
-    base = str(env.get("XDG_CONFIG_HOME") or "").strip()
-    raiz = Path(base) if base else home / ".config"
-    padrao = raiz / "rustdesk"
-    alternativo = raiz / "RustDesk"
-    if alternativo.is_dir() and not padrao.is_dir():
-        return alternativo
-    return padrao
+    if congelado is None:
+        congelado = bool(getattr(sys, "frozen", False))
+    if congelado:
+        exe = executavel or sys.executable
+        return Path(str(exe)).expanduser().resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def candidatos_rustdesk_embutido(env=None, sistema=None,
+                                 pasta_app=None):
+    """RustDesk que vem DENTRO do download do Maxcast Assist.
+
+    Estrutura do pacote único::
+
+        MaxcastAssist/
+          MaxcastAssist-Atendente(.exe)
+          MaxcastAssist-Cliente(.exe)
+          rustdesk/rustdesk(.exe)   <- embutido, procurado primeiro
+    """
+    nome = "rustdesk.exe" if eh_windows(sistema) else "rustdesk"
+    base = (Path(pasta_app) if pasta_app is not None
+            else diretorio_aplicativo(env=env))
+    return [base / "rustdesk" / nome, base / nome]
+
+
+def caminho_rustdesk_embutido(env=None, sistema=None, pasta_app=None,
+                              existe=None):
+    """Caminho do RustDesk embutido, se ele estiver no pacote."""
+    existe = (lambda p: Path(p).is_file()) if existe is None else existe
+    for candidato in candidatos_rustdesk_embutido(
+            env=env, sistema=sistema, pasta_app=pasta_app):
+        if existe(candidato):
+            return str(candidato)
+    return None
 
 
 def _candidatos_rustdesk_windows(env, home):
@@ -82,32 +101,38 @@ def _candidatos_rustdesk_windows(env, home):
 
 
 def caminho_rustdesk_padrao(env=None, sistema=None, home=None,
-                            existe=None):
+                            existe=None, pasta_app=None):
     """Executável inicial; a tela de Configurações pode trocar.
 
-    ``MAXCAST_RUSTDESK_BIN`` sempre vence. No Windows, devolve o
-    primeiro candidato que existe (fork local, instalação por
-    usuário, Program Files); se nenhum existir, devolve o caminho
-    do fork, para a tela de Configurações mostrar onde ele é
-    esperado e o técnico corrigir manualmente.
+    Ordem: ``MAXCAST_RUSTDESK_BIN`` (forçado) > RustDesk
+    **embutido no pacote** (``rustdesk/rustdesk[.exe]`` ao lado
+    do app — download único, sem instalar nada separado) >
+    fork local/instalação do sistema. Sem nenhum existente,
+    devolve o caminho esperado do embutido, para a tela de
+    Configurações mostrar onde ele deveria estar.
     """
     env = os.environ if env is None else env
     home = Path.home() if home is None else Path(home)
     forcado = str(env.get("MAXCAST_RUSTDESK_BIN") or "").strip()
     if forcado:
         return forcado
+    existe = (lambda p: Path(p).is_file()) if existe is None else existe
+    embutido = caminho_rustdesk_embutido(
+        env=env, sistema=sistema, pasta_app=pasta_app, existe=existe)
+    if embutido:
+        return embutido
     if eh_windows(sistema):
-        existe = (lambda p: Path(p).is_file()) if existe is None \
-            else existe
         candidatos = _candidatos_rustdesk_windows(env, home)
         for candidato in candidatos:
             if existe(candidato):
                 return str(candidato)
-        return str(candidatos[0])
-    return str(
-        home / "Documentos" / "rustdesk-source" / "rustdesk"
-        / "target" / "release" / "rustdesk"
-    )
+    else:
+        fork = (home / "Documentos" / "rustdesk-source" / "rustdesk"
+                / "target" / "release" / "rustdesk")
+        if existe(fork):
+            return str(fork)
+    return str(candidatos_rustdesk_embutido(
+        env=env, sistema=sistema, pasta_app=pasta_app)[0])
 
 
 def ambiente_rustdesk(executavel, env=None, sistema=None):
@@ -164,11 +189,15 @@ def diretorio_trabalho_rustdesk(executavel, sistema=None):
     """cwd do RustDesk.
 
     Windows: a pasta do próprio ``.exe`` (DLLs e recursos ficam
-    ao lado). Linux: preserva o comportamento histórico (raiz do
-    fork, dois níveis acima de ``target/release``).
+    ao lado). Linux embutido (``<app>/rustdesk/rustdesk``): a
+    pasta do binário. Linux fork de desenvolvimento
+    (``.../target/release/rustdesk``): raiz do fork, como sempre.
     """
     if eh_windows(sistema):
         return str(PureWindowsPath(str(executavel)).parent)
     caminho = Path(str(executavel)).expanduser().resolve()
     pais = caminho.parents
-    return str(pais[2]) if len(pais) > 2 else str(pais[-1])
+    if len(pais) > 2 and pais[0].name == "release" \
+            and pais[1].name == "target":
+        return str(pais[2])
+    return str(pais[0])

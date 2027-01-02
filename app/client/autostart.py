@@ -19,7 +19,25 @@ NOME_CLIENTE = "MaxcastAssistCliente"
 ARQUIVO_DESKTOP_CLIENTE = "maxcast-assist-cliente.desktop"
 
 
-def comando_padrao(modulo="app.ui.main"):
+def comando_padrao(modulo="app.ui.main", executavel=None,
+                   congelado=None):
+    """Comando de abertura do app.
+
+    No pacote final (PyInstaller, download único) o comando é o
+    próprio executável do app — atendente ou cliente, conforme
+    o módulo — sem Python nem terminal. Rodando do código-fonte,
+    continua ``python -m app.ui.main/cliente``.
+    """
+    if congelado is None:
+        congelado = bool(getattr(sys, "frozen", False))
+    if congelado:
+        exe = Path(executavel or sys.executable).resolve()
+        if modulo.endswith("cliente"):
+            nome = exe.name.replace("Atendente", "Cliente")
+            if nome == exe.name:
+                nome = "MaxcastAssist-Cliente" + exe.suffix
+            exe = exe.parent / nome
+        return f'"{exe}"', str(exe.parent)
     raiz = Path(__file__).resolve().parents[2]
     return f'"{sys.executable}" -m {modulo}', str(raiz)
 

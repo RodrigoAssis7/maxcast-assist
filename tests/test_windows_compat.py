@@ -25,7 +25,6 @@ from app.client.janela_remota import (
 from app.client.plataforma import (
     ambiente_rustdesk,
     caminho_rustdesk_padrao,
-    diretorio_config_rustdesk,
     diretorio_dados_padrao,
     diretorio_trabalho_rustdesk,
     opcoes_processo_desanexado,
@@ -205,14 +204,18 @@ class TestCaminhosPorSistema(unittest.TestCase):
         self.assertIn("rustdesk.exe", caminho)
         self.assertIn("Programs", caminho)
 
-    def test_rustdesk_windows_sem_nenhum_aponta_fork(self):
+    def test_rustdesk_windows_sem_nenhum_aponta_embutido(self):
+        # Download unico: sem nenhum RustDesk, o caminho esperado
+        # e o embutido no pacote (rustdesk/rustdesk.exe ao lado
+        # do app), nao mais o fork de desenvolvimento.
         caminho = caminho_rustdesk_padrao(
             env={}, sistema="win32",
             home=Path(r"C:\Users\rodrigo"),
             existe=lambda p: False,
+            pasta_app=Path(r"C:\MaxcastAssist"),
         )
         self.assertTrue(caminho.endswith("rustdesk.exe"))
-        self.assertIn("rustdesk-source", caminho)
+        self.assertIn("rustdesk", caminho)
 
     def test_rustdesk_env_forcado_vence(self):
         caminho = caminho_rustdesk_padrao(
@@ -221,9 +224,11 @@ class TestCaminhosPorSistema(unittest.TestCase):
         )
         self.assertEqual(caminho, r"D:\ferramentas\rd.exe")
 
-    def test_rustdesk_linux_preservado(self):
+    def test_rustdesk_linux_fork_quando_existe(self):
         caminho = caminho_rustdesk_padrao(
-            env={}, sistema="linux", home=Path("/home/rodrigo")
+            env={}, sistema="linux", home=Path("/home/rodrigo"),
+            existe=lambda p: "rustdesk-source" in str(p),
+            pasta_app=Path("/opt/maxcast-assist"),
         )
         self.assertEqual(
             caminho,
@@ -410,26 +415,3 @@ class TestJanelaWindows(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class TestDiretorioConfigRustDesk(unittest.TestCase):
-    def test_linux_xdg(self):
-        pasta = diretorio_config_rustdesk(
-            env={"XDG_CONFIG_HOME": "/home/tecnico/.config"},
-            sistema="linux", home="/home/tecnico")
-        self.assertEqual(
-            str(pasta), "/home/tecnico/.config/rustdesk")
-
-    def test_windows_appdata(self):
-        pasta = diretorio_config_rustdesk(
-            env={"APPDATA": r"C:\Users\tecnico\AppData\Roaming"},
-            sistema="win32", home=r"C:\Users\tecnico")
-        self.assertTrue(
-            str(pasta).endswith(r"RustDesk\config")
-            or str(pasta).endswith("RustDesk/config"))
-
-    def test_env_forca_caminho(self):
-        pasta = diretorio_config_rustdesk(
-            env={"MAXCAST_RUSTDESK_CONFIG_DIR": "/tmp/rd-config"},
-            sistema="linux", home="/home/tecnico")
-        self.assertEqual(str(pasta), "/tmp/rd-config")

@@ -89,6 +89,7 @@ class PaginaSessaoRemota(QWidget):
 
     tentar_encaixar_solicitado = Signal(object)
     trazer_frente_solicitado = Signal(object)
+    liberar_solicitado = Signal(object)
     encerrar_solicitado = Signal(object)
 
     def __init__(self, connection_id, nome="", peer_id="",
@@ -130,6 +131,26 @@ class PaginaSessaoRemota(QWidget):
         self.cronometro_label.setObjectName("sessionPageTimer")
         barra.addWidget(self.cronometro_label)
         barra.addStretch()
+
+        # Escape visivel enquanto encaixada: se a imagem
+        # congelar, um clique devolve a tela para a janela
+        # separada sem encerrar nada.
+        self.botao_liberar = QPushButton("Janela separada")
+        self.botao_liberar.setObjectName("sessionPageButton")
+        self.botao_liberar.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.botao_liberar.setToolTip(
+            "Abrir a tela em janela separada sem encerrar a "
+            "conexao (use se a imagem travar/congelar)"
+        )
+        self.botao_liberar.clicked.connect(
+            lambda: self.liberar_solicitado.emit(
+                self.connection_id
+            )
+        )
+        self.botao_liberar.setVisible(False)
+        barra.addWidget(self.botao_liberar)
 
         self.botao_encerrar = QPushButton("Encerrar")
         self.botao_encerrar.setObjectName("sessionPageClose")
@@ -246,6 +267,7 @@ class PaginaSessaoRemota(QWidget):
     def mostrar_aguardando(self, mensagem=""):
         """Conexão iniciada, janela da sessão ainda não localizada."""
         self.estado = "aguardando"
+        self.botao_liberar.setVisible(False)
         self.fallback_titulo.setText(
             "Aguardando a janela da sessão…"
         )
@@ -275,14 +297,17 @@ class PaginaSessaoRemota(QWidget):
             container.setParent(self.area_encaixe)
             self._encaixe_layout.addWidget(container)
         self.estado = "encaixada"
+        self.botao_liberar.setVisible(True)
         self.pilha.setCurrentWidget(self.area_encaixe)
         self.rodape_label.setText(
-            "Conectado • tela dentro do app. Clique numa aba para "
-            "trocar de cliente — nenhuma conexão é encerrada."
+            "Conectado - tela dentro do app. Se travar ou "
+            "congelar, clique em Janela separada: a conexao "
+            "continua sem encerrar nada."
         )
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):
         self.estado = "separada"
+        self.botao_liberar.setVisible(False)
         self.fallback_titulo.setText(
             "Tela aberta em janela separada"
         )

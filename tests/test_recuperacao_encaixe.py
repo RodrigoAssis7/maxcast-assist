@@ -1,0 +1,165 @@
+"""Recuperacao garantida do encaixe (prazo teste real 02/01/2027).
+
+Encaixe forcado sem connected que nao confirma libera sozinho
+para janela separada sem perder aba/atendimento/cronometro;
+botao Janela separada faz o mesmo manualmente; saude ruim
+repetida tambem libera e nao re-encaixa sozinho.
+"""
+
+import os
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QApplication, QLabel
+
+from app.client.ipc import EventoIPC
+from app.client.janela_remota import JanelaRemota
+from app.data.atendimentos import BancoAtendimentos
+from app.data.configuracoes import Configuracoes
+from app.ui.main import MainWindow
+
+
+class GerenciadorFake:
+    def __init__(self):
+        self.janelas = []
+        self._janela_sessao = JanelaRemota(
+            10, 19783, "rustdesk", "rustdesk", 912, 713,
+            classe="Rustdesk rustdesk",
+            tipo="_NET_WM_WINDOW_TYPE_NORMAL",
+            ppid=os.getpid(),
+        )
+        self.liberadas = []
+        self.saudavel = True
+
+    def ambiente(self):
+        return "x11"
+
+    def listar_janelas(self):
+        return list(self.janelas)
+
+    def localizar(self, **_kwargs):
+        return self.janelas[0] if self.janelas else None
+
+    def preparar_encaixe(self, janela, area):
+        return QLabel("Tela remota encaixada")
+
+    def liberar(self, janela):
+        self.liberadas.append(janela.window_id)
+
+    def redimensionar(self, janela, area):
+        pass
+
+    def focar(self, janela):
+        return True
+
+    def trazer_para_frente(self, janela):
+        return True
+
+    def fechar(self, janela):
+        return True
+
+    def existe(self, janela):
+        return True
+
+    def saude_encaixe(self, janela, area):
+        return self.saudavel
+
+
+class TestRecuperacaoEncaixe(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        pasta = Path(self.tempdir.name)
+        self.banco = BancoAtendimentos(pasta / "teste.db")
+        self.config = Configuracoes(pasta / "configuracoes.json")
+        self.gerenciador = GerenciadorFake()
+        with patch.object(MainWindow, "iniciar_servidor_ipc"):
+            self.window = MainWindow(
+                banco_atendimentos=self.banco,
+                configuracoes=self.config,
+                gerenciador_janela=self.gerenciador,
+            )
+
+    def tearDown(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.tempdir.cleanup()
+
+    def conectar_ui(self):
+        with patch("app.ui.main.RustDesk.conectar"):
+            self.window.dashboard_codigo_input.setText("987654321")
+            self.assertTrue(self.window.conectar_pelo_dashboard())
+        self.gerenciador.janelas = [self.gerenciador._janela_sessao]
+        return [
+            cid for cid, sessao in self.window.sessoes_ativas.items()
+            if sessao["peer_id"] == "987654321"
+        ][0]
+
+    def encaixar_forcado(self):
+        connection_id = self.conectar_ui()
+        self.window._detectar_janelas_sessoes()
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.assertFalse(sessao["encaixada"])
+        sessao["pagina"].botao_tentar_encaixar.click()
+        self.assertTrue(sessao["encaixada"])
+        return connection_id, sessao
+
+    def test_forcado_sem_connected_libera_sozinho(self):
+        connection_id, sessao = self.encaixar_forcado()
+        inicio = sessao["inicio"]
+        sessao["encaixada_em"] = (
+            datetime.now() - timedelta(seconds=30))
+        self.window._vigiar_sessoes_encaixadas()
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(self.gerenciador.liberadas, [10])
+        self.assertEqual(sessao["pagina"].estado, "separada")
+        self.assertIn(
+            "Conectando", sessao["pagina"].fallback_mensagem.text())
+        # Aba e cronometro intactos; nao re-encaixa sozinho.
+        self.assertIn(connection_id, self.window.sessoes_ativas)
+        self.assertEqual(sessao["inicio"], inicio)
+        self.window._detectar_janelas_sessoes()
+        self.assertFalse(sessao["encaixada"])
+
+    def test_botao_janela_separada_libera_sem_encerrar(self):
+        connection_id = self.conectar_ui()
+        self.window._detectar_janelas_sessoes()
+        self.window.processar_evento_ipc(EventoIPC(
+            "connected", 4242, "987654321", "NOTEBOOK-01",
+            "Windows 11"))
+        sessao = self.window.sessoes_ativas[connection_id]
+        sessao["ipc_connected_em"] = (
+            datetime.now() - timedelta(seconds=10))
+        self.window._detectar_janelas_sessoes()
+        self.assertTrue(sessao["encaixada"])
+        pagina = sessao["pagina"]
+        self.assertTrue(pagina.botao_liberar.isVisibleTo(pagina))
+        pagina.botao_liberar.click()
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(self.gerenciador.liberadas, [10])
+        self.assertEqual(pagina.estado, "separada")
+        # Atendimento continua em andamento, aba continua.
+        self.assertEqual(len(self.banco.listar_em_andamento()), 1)
+        self.assertIn(connection_id, self.window.sessoes_ativas)
+
+    def test_saude_ruim_repetida_libera(self):
+        _cid, sessao = self.encaixar_forcado()
+        sessao["encaixe_forcado_sem_connected"] = False
+        self.gerenciador.saudavel = False
+        for _ in range(3):
+            self.window._vigiar_sessoes_encaixadas()
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(self.gerenciador.liberadas, [10])
+
+
+if __name__ == "__main__":
+    unittest.main()

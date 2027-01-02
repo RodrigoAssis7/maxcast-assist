@@ -668,6 +668,46 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
 
+    def saude_encaixe(self, janela, area):
+        """True/False/None: janela ainda filha mapeada da area?
+
+        None = nao da para afirmar (nao libera por duvida).
+        So leitura, sem expose/redesenho forcado.
+        """
+        if janela is None or area is None:
+            return None
+        try:
+            if self.ambiente() == "x11":
+                lib, display = self._abrir_display()
+                try:
+                    pai = self._pai_x11(
+                        lib, display, int(janela.window_id))
+                    atributos = self._atributos_x11(
+                        lib, display, int(janela.window_id))
+                finally:
+                    lib.XCloseDisplay(display)
+                if pai is None or atributos is None:
+                    return None
+                return bool(
+                    pai == int(area.winId())
+                    and atributos.get("map_state") == 2
+                    and atributos.get("largura", 0) > 0
+                    and atributos.get("altura", 0) > 0
+                )
+            if self.ambiente() == "windows":
+                user32 = self._user32()
+                hwnd = int(janela.window_id)
+                if not user32.IsWindow(hwnd):
+                    return False
+                pai = user32.GetParent(hwnd)
+                return bool(
+                    pai == int(area.winId())
+                    and user32.IsWindowVisible(hwnd)
+                )
+        except Exception:
+            return None
+        return None
+
     def redimensionar(self, janela, area):
         if janela is None:
             return

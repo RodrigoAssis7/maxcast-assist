@@ -797,13 +797,13 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         if janela is None:
             return False
         try:
             if self.ambiente() == "x11":
-                self._focar_x11(janela)
-                return True
+                area_id = int(area.winId()) if area is not None else None
+                return self._focar_x11(janela, area_id=area_id)
             if self.ambiente() == "windows":
                 user32 = self._user32()
                 hwnd = int(janela.window_id)
@@ -1367,15 +1367,56 @@ class GerenciadorJanelaRemota:
         finally:
             lib.XCloseDisplay(display)
 
-    def _focar_x11(self, janela, mapear=False):
+    def _focar_x11(self, janela, mapear=False, area_id=None):
         lib, display = self._abrir_display()
         try:
-            self._ativar_janela_x11(
+            return self._ativar_janela_x11(
                 lib, display, int(janela.window_id),
-                mapear=mapear,
+                area_id=area_id, mapear=mapear,
             )
         finally:
             lib.XCloseDisplay(display)
+
+    def _ancestrais_x11(self, lib, display, janela_id):
+        """[pai, avo, ..., topo] ate a raiz (sem a raiz)."""
+        raiz = int(lib.XDefaultRootWindow(display))
+        ancestrais = []
+        atual = int(janela_id)
+        for _ in range(12):
+            pai = self._pai_x11(lib, display, atual)
+            if not pai or int(pai) == raiz:
+                break
+            ancestrais.append(int(pai))
+            atual = int(pai)
+        return ancestrais
+
+    def _ativar_topo_x11(self, lib, display, topo_id):
+        """Pede ao WM para ativar a janela de topo (Maxcast).
+
+        Sem isto, o XSetInputFocus direto na filha era desfeito
+        pelo WM/Qt e o foco ficava na area/ancestral (log real:
+        "pediu foco, mas o foco ficou em" outra janela, sempre).
+        _NET_ACTIVE_WINDOW na raiz e o pedido padrao EWMH.
+        """
+        import ctypes
+
+        raiz = int(lib.XDefaultRootWindow(display))
+        atomo = lib.XInternAtom(
+            display, b"_NET_ACTIVE_WINDOW", False)
+        evento = ctypes.create_string_buffer(192)
+        inteiros = ctypes.cast(evento, ctypes.POINTER(ctypes.c_int))
+        longs = ctypes.cast(evento, ctypes.POINTER(ctypes.c_ulong))
+        inteiros[0] = 33  # ClientMessage
+        longs[4] = int(topo_id)
+        longs[5] = int(atomo)
+        inteiros[12] = 32
+        longs[7] = 1  # source: aplicacao
+        longs[8] = 0  # CurrentTime
+        longs[9] = 0
+        # SubstructureRedirect|SubstructureNotify na raiz.
+        lib.XSendEvent(
+            display, raiz, False, (1 << 20) | (1 << 19), evento)
+        lib.XRaiseWindow(display, int(topo_id))
 
     def _ativar_janela_x11(self, lib, display, janela_id,
                            area_id=None, mapear=False):
@@ -1399,9 +1440,20 @@ class GerenciadorJanelaRemota:
         isso congelava a visualização em tempo real.
         """
         janela_id = int(janela_id)
+        ancestrais = self._ancestrais_x11(lib, display, janela_id)
+        topo_id = ancestrais[-1] if ancestrais else janela_id
+        if area_id is None and ancestrais:
+            area_id = ancestrais[0]
         try:
             if mapear:
                 lib.XMapWindow(display, janela_id)
+        except Exception:
+            pass
+        # 1) Ativa o topo no WM; 2) sobe/limpa a filha;
+        # 3) WM_TAKE_FOCUS + XEmbed; 4) foco X na filha.
+        # So o passo 4 (como era) perdia para o WM/Qt.
+        try:
+            self._ativar_topo_x11(lib, display, topo_id)
         except Exception:
             pass
         try:
@@ -1409,43 +1461,47 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
         self._limpar_estado_oculto_x11(lib, display, janela_id)
-        try:
-            # RevertToParent = 2, CurrentTime = 0.
-            lib.XSetInputFocus(display, janela_id, 2, 0)
-        except Exception:
-            pass
-        try:
-            self._enviar_take_focus_x11(lib, display, janela_id)
-        except Exception:
-            pass
-        try:
-            self._enviar_xembed_x11(
-                lib, display, janela_id, area_id
-            )
-        except Exception:
-            pass
-        try:
-            lib.XFlush(display)
-        except Exception:
-            pass
-        # Confere o foco real: se outra janela ficou com ele,
-        # o log mostra (diagnóstico do clique/teclado morto).
-        try:
-            import ctypes
+        for _tentativa in range(2):
+            try:
+                self._enviar_take_focus_x11(
+                    lib, display, janela_id)
+            except Exception:
+                pass
+            try:
+                self._enviar_xembed_x11(
+                    lib, display, janela_id, area_id)
+            except Exception:
+                pass
+            try:
+                # RevertToParent=2: se a filha sumir, foco volta
+                # ao pai (area), nunca fica orfao.
+                lib.XSetInputFocus(display, janela_id, 2, 0)
+                lib.XSync(display, False)
+            except Exception:
+                pass
+            foco = self._foco_atual_x11(lib, display)
+            if foco == janela_id:
+                _log(f"foco X11 ok: janela {janela_id} com foco")
+                return True
+        _log(
+            f"foco X11: janela {janela_id} pediu foco, mas o "
+            f"foco ficou em {self._foco_atual_x11(lib, display)} "
+            f"(topo={topo_id} area={area_id})"
+        )
+        return False
 
-            foco = ctypes.c_ulong()
-            reversao = ctypes.c_int()
+    def _foco_atual_x11(self, lib, display):
+        import ctypes
+
+        foco = ctypes.c_ulong()
+        reversao = ctypes.c_int()
+        try:
             lib.XGetInputFocus(
                 display, ctypes.byref(foco),
-                ctypes.byref(reversao),
-            )
-            if int(foco.value) != janela_id:
-                _log(
-                    f"foco X11: janela {janela_id} pediu foco, "
-                    f"mas o foco ficou em {int(foco.value)}"
-                )
+                ctypes.byref(reversao))
+            return int(foco.value)
         except Exception:
-            pass
+            return None
 
     def _limpar_estado_oculto_x11(self, lib, display, janela_id):
         """Remove hidden/withdrawn deixados pelo gerenciador."""

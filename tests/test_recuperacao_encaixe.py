@@ -57,7 +57,7 @@ class GerenciadorFake:
     def redimensionar(self, janela, area):
         self.redimensionamentos += 1
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         return True
 
     def trazer_para_frente(self, janela):
@@ -118,22 +118,41 @@ class TestRecuperacaoEncaixe(unittest.TestCase):
         self.assertTrue(sessao["encaixada"])
         return connection_id, sessao
 
-    def test_forcado_sem_connected_libera_sozinho(self):
+    def test_manual_sem_connected_nunca_libera_por_prazo(self):
+        # Log real 01/01 23:43: manual liberava apos 15s sem IPC
+        # = "desencaixa sozinho". Manual so sai pelo botao dele.
         connection_id, sessao = self.encaixar_forcado()
         inicio = sessao["inicio"]
+        self.assertTrue(sessao["encaixe_manual"])
         sessao["encaixada_em"] = (
-            datetime.now() - timedelta(seconds=30))
-        self.window._vigiar_sessoes_encaixadas()
-        self.assertFalse(sessao["encaixada"])
-        self.assertEqual(self.gerenciador.liberadas, [10])
-        self.assertEqual(sessao["pagina"].estado, "separada")
-        self.assertIn(
-            "Conectando", sessao["pagina"].fallback_mensagem.text())
-        # Aba e cronometro intactos; nao re-encaixa sozinho.
+            datetime.now() - timedelta(minutes=10))
+        for _ in range(5):
+            self.window._vigiar_sessoes_encaixadas()
+        self.assertTrue(sessao["encaixada"])
+        self.assertEqual(self.gerenciador.liberadas, [])
         self.assertIn(connection_id, self.window.sessoes_ativas)
         self.assertEqual(sessao["inicio"], inicio)
+
+    def test_janela_estavel_confirma_sem_ipc_e_encaixa(self):
+        connection_id = self.conectar_ui()
         self.window._detectar_janelas_sessoes()
-        self.assertFalse(sessao["encaixada"])
+        sessao = self.window.sessoes_ativas[connection_id]
+        self.assertEqual(sessao["estado_conexao"], "aguardando")
+        # Primeira leitura registra a assinatura; estavel por
+        # mais que o prazo confirma sem nenhum IPC.
+        self.window._detectar_janelas_sessoes()
+        sessao["janela_estavel_desde"] = (
+            datetime.now() - timedelta(seconds=30))
+        self.window._detectar_janelas_sessoes()
+        self.assertEqual(sessao["estado_conexao"], "conectada")
+        self.assertIsNotNone(sessao["confirmada_sem_ipc_em"])
+        self.assertIsNone(sessao["ipc_connected_em"])
+        self.assertEqual(len(self.banco.listar_em_andamento()), 1)
+        # Apos estabilizacao curta, automatico encaixa sozinho.
+        sessao["confirmada_sem_ipc_em"] = (
+            datetime.now() - timedelta(seconds=10))
+        self.window._detectar_janelas_sessoes()
+        self.assertTrue(sessao["encaixada"])
 
     def test_botao_janela_separada_libera_sem_encerrar(self):
         connection_id = self.conectar_ui()

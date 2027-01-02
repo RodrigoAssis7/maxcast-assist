@@ -69,7 +69,7 @@ class GerenciadorFake:
     def redimensionar(self, janela, area):
         pass
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         return True
 
     def trazer_para_frente(self, janela):

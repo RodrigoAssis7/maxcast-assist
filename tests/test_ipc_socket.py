@@ -234,3 +234,17 @@ class TestRecuperacaoSocket(unittest.TestCase):
             servidor.iniciar()
         with open(self.caminho, encoding="utf-8") as arquivo:
             self.assertEqual(arquivo.read(), "não apague")
+
+
+class TestIPCSemQuebraDeLinha(TestServidorIPC):
+    def test_evento_sem_newline_e_fechando_chega(self):
+        # Fork pode escrever o JSON e fechar sem "\n": o resto
+        # nao pode ser descartado em silencio.
+        mensagem = json.dumps({
+            "event": "connected", "connection_id": 777,
+        })
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.connect(self.caminho)
+            c.sendall(mensagem.encode("utf-8"))
+        self.assertTrue(self.evento_recebido.wait(timeout=2))
+        self.assertEqual(self.eventos[0].connection_id, 777)

@@ -190,3 +190,33 @@ class TestRustDesk(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVariavelIPCNoFilho(unittest.TestCase):
+    def test_socket_ipc_chega_ao_processo_filho_linux(self):
+        # Prova real: ambiente do conectar carrega
+        # MAXCAST_ASSIST_SOCKET e um filho de verdade o recebe.
+        import os
+        import subprocess
+        import sys
+        from unittest.mock import patch, MagicMock
+
+        caminho = "/run/user/1000/maxcast-assist.sock"
+        with patch.dict(os.environ, {"MAXCAST_ASSIST_SOCKET": caminho}):
+            ambiente = RustDesk.ambiente()
+            self.assertEqual(
+                ambiente.get("MAXCAST_ASSIST_SOCKET"), caminho)
+            with patch(
+                    "app.client.rustdesk.subprocess.Popen") as popen:
+                popen.return_value = MagicMock(pid=1)
+                RustDesk.conectar("123456789")
+                env_filho = popen.call_args.kwargs["env"]
+            self.assertEqual(
+                env_filho.get("MAXCAST_ASSIST_SOCKET"), caminho)
+            saida = subprocess.run(
+                [sys.executable, "-c",
+                 "import os;print(os.environ.get("
+                 "'MAXCAST_ASSIST_SOCKET',''))"],
+                env=ambiente, capture_output=True, text=True,
+                timeout=10)
+            self.assertEqual(saida.stdout.strip(), caminho)

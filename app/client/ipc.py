@@ -1,5 +1,7 @@
 import json
 import secrets
+
+from app.client.log_diagnostico import registrar as _log_ipc
 from dataclasses import dataclass
 
 
@@ -357,15 +359,48 @@ class ServidorIPC:
             return False
         return secrets.compare_digest(recebido, self._token)
 
+    def _processar_linha_ipc(self, linha, autenticado):
+        """Uma linha -> (autenticado, continuar). Loga descarte."""
+        if not linha:
+            return autenticado, True
+        if len(linha) > TAMANHO_MAXIMO:
+            _log_ipc("IPC linha descartada: tamanho acima do limite")
+            return autenticado, True
+        if not autenticado:
+            if not self._autenticar(linha):
+                _log_ipc(
+                    "IPC conexao TCP recusada: autenticacao invalida")
+                return False, False
+            return True, True
+        try:
+            evento = interpretar_evento(linha.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as erro:
+            # Evento que chega e e descartado precisa aparecer:
+            # sem isto, "nenhum IPC" e indistinguivel de fork
+            # mudo. Nao loga o conteudo (pode ter codigo).
+            _log_ipc(f"IPC evento descartado na validacao: {erro}")
+            return autenticado, True
+        _log_ipc(f"IPC evento recebido: {evento.event}")
+        try:
+            self.callback(evento)
+        except Exception:
+            import logging
+            logging.exception("Erro ao processar evento IPC.")
+            _log_ipc(f"IPC erro ao entregar evento {evento.event}")
+        return autenticado, True
+
     def _atender(self, conexao):
-        import logging
         import socket
 
         autenticado = self.modo != "tcp"
+        _log_ipc(f"IPC conexao aceita (modo={self.modo})")
         with conexao:
-            conexao.settimeout(2)
+            # 2s era curto: fork pode abrir a conexao na
+            # autorizacao e so escrever o connected depois que o
+            # cliente aceita. Ociosidade longa nao bloqueia
+            # ninguem (thread por conexao).
+            conexao.settimeout(60)
             buffer = b""
-
             while self._executando:
                 try:
                     dados = conexao.recv(1024)
@@ -373,41 +408,27 @@ class ServidorIPC:
                     break
                 except OSError:
                     break
-
                 if not dados:
                     break
-
                 buffer += dados
                 partes = buffer.split(b"\n")
                 buffer = partes.pop()
-
                 for linha in partes:
-                    if not linha:
-                        continue
-                    if len(linha) > TAMANHO_MAXIMO:
-                        continue
-                    if not autenticado:
-                        if not self._autenticar(linha):
-                            # Sem token válido: fecha sem
-                            # processar evento nenhum.
-                            return
-                        autenticado = True
-                        continue
-                    try:
-                        evento = interpretar_evento(
-                            linha.decode("utf-8")
-                        )
-                    except (ValueError, UnicodeDecodeError):
-                        continue
-                    try:
-                        self.callback(evento)
-                    except Exception:
-                        logging.exception(
-                            "Erro ao processar evento IPC."
-                        )
-
+                    autenticado, continuar = (
+                        self._processar_linha_ipc(
+                            linha, autenticado))
+                    if not continuar:
+                        return
                 if len(buffer) > TAMANHO_MAXIMO:
-                    break
+                    _log_ipc(
+                        "IPC conexao encerrada: linha sem fim "
+                        "acima do limite")
+                    return
+            # EOF/timeout com resto sem quebra de linha: o fork
+            # pode escrever o JSON e fechar sem "\n". Antes esse
+            # resto era descartado em silencio.
+            if buffer.strip():
+                self._processar_linha_ipc(buffer.strip(), autenticado)
 
     @property
     def ativo(self):

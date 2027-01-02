@@ -88,7 +88,8 @@ class LibX11Fake:
 
     def XQueryTree(self, display, janela, raiz, pai, filhos,
                    quantidade):
-        pai._obj.value = self.pai
+        pais = getattr(self, "pais", {})
+        pai._obj.value = pais.get(int(janela), self.pai)
         quantidade._obj.value = 0
         return 1
 
@@ -155,6 +156,7 @@ class LibX11Fake:
         self.chamadas.append("focus")
 
     def XSendEvent(self, display, janela, propagar, mascara, evento):
+        self.chamadas.append(("send_event", int(janela), int(mascara)))
         self.chamadas.append("take_focus")
         return 1
 
@@ -430,3 +432,24 @@ class TestCrashTentarEncaixar0101(unittest.TestCase):
             JanelaRemota(555, 10, "rustdesk", "rustdesk"))
         self.assertIn("apagar_hints", lib.chamadas)
         self.assertEqual(lib.pai, 999)
+
+
+class TestFocoTopoEFilha(unittest.TestCase):
+    def test_ativa_topo_antes_do_foco_na_filha(self):
+        # Log real: foco ficava na area/ancestral. Ativar o topo
+        # via _NET_ACTIVE_WINDOW (send_event para a raiz) antes
+        # do XSetInputFocus na filha.
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        lib.pais = {555: 777, 777: 888, 888: 999}
+        lib.XCloseDisplay = lambda display: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        self.assertTrue(gerenciador._focar_x11(janela, area_id=777))
+        eventos_raiz = [c for c in lib.chamadas
+                        if isinstance(c, tuple)
+                        and c[0] == "send_event" and c[1] == 999]
+        self.assertTrue(eventos_raiz)
+        self.assertLess(
+            lib.chamadas.index(eventos_raiz[0]),
+            lib.chamadas.index("focus"))

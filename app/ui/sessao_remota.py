@@ -108,7 +108,7 @@ class PaginaSessaoRemota(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(6)
 
         # -- barra fina da sessão -----------------------------------
         barra = QHBoxLayout()
@@ -299,10 +299,15 @@ class PaginaSessaoRemota(QWidget):
         self.estado = "encaixada"
         self.botao_liberar.setVisible(True)
         self.pilha.setCurrentWidget(self.area_encaixe)
+        # Janela ja ocupa a area inteira (geometria exata no
+        # log). Se mesmo assim sobrar margem preta/corte, e o
+        # modo de escala interno do RustDesk: orientar sem
+        # prometer o que so ele/fork resolve.
         self.rodape_label.setText(
-            "Conectado - tela dentro do app. Se travar ou "
-            "congelar, clique em Janela separada: a conexao "
-            "continua sem encerrar nada."
+            "Conectado - tela dentro do app. Margem preta ou "
+            "corte? Na barra do RustDesk, troque o modo de "
+            "exibicao para ajustar/escalar a tela remota. Se "
+            "travar, clique em Janela separada."
         )
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):

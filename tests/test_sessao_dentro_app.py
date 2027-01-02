@@ -72,7 +72,7 @@ class GerenciadorFake:
     def redimensionar(self, janela, area):
         pass
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         self.focadas.append(janela.window_id)
         return True
 

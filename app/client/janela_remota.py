@@ -751,6 +751,11 @@ class GerenciadorJanelaRemota:
         esticando segue no fork (patch), sem cortar nunca.
         """
         x, y, largura, altura = cls._retangulo_global_area(area)
+        # Reserva inferior: foto 02/01, barra de tarefas do
+        # outro PC cortada embaixo. A imagem remota passa a
+        # caber acima dessa reserva, nunca encostada no
+        # fundo da aba onde o corte comia o rodapé remoto.
+        altura = max(altura - 48, 240)
         if not proporcao or proporcao <= 0:
             return (x, y, largura, altura)
         largura_cabe = int(altura * proporcao)

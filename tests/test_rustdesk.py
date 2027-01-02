@@ -248,6 +248,8 @@ class TestEscalaAdaptativa(unittest.TestCase):
             self.assertIn("view-style = 'adaptive'", peer)
             self.assertIn("username = 'pc'", peer)
             self.assertIn("foo = 'bar'", peer)
+            self.assertIn("collapse-toolbar = 'Y'", global_)
+            self.assertIn("collapse-toolbar = 'Y'", peer)
 
     def test_cria_arquivos_quando_nao_existem(self):
         import tempfile

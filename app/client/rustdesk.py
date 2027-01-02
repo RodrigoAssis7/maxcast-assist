@@ -217,6 +217,14 @@ class RustDesk:
             cls._definir_opcao_toml(
                 pasta / "peers" / f"{identificador}.toml",
                 "view-style", "adaptive", secao="options")
+            # Barra da sessao recolhida: menos altura roubada
+            # da imagem e menos faixa de proporcao.
+            cls._definir_opcao_toml(
+                pasta / "RustDesk2.toml", "collapse-toolbar",
+                "Y", secao="options")
+            cls._definir_opcao_toml(
+                pasta / "peers" / f"{identificador}.toml",
+                "collapse-toolbar", "Y", secao="options")
             try:
                 from app.client.log_diagnostico import registrar
 

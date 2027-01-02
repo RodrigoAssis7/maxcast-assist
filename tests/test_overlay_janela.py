@@ -165,13 +165,27 @@ class TestOverlay(unittest.TestCase):
             GerenciadorJanelaRemota._retangulo_global_area(area),
             (200, 100, 1600, 800))
 
+    def test_retangulo_overlay_casa_proporcao_sem_borda(self):
+        area = AreaFake(x=0, y=0, largura=1900, altura=880)
+        x, y, largura, altura = (
+            GerenciadorJanelaRemota._retangulo_overlay_area(area))
+        # Canvas (sem a barra) em 16:9: imagem preenche a
+        # janela, sem letterbox preto e sem corte.
+        self.assertAlmostEqual(
+            largura / (altura - 36), 16 / 9, places=2)
+        self.assertLessEqual(largura, 1900)
+        self.assertLessEqual(altura, 880)
+        self.assertGreater(x, 0)  # sobra lateral = fundo Maxcast
+
     def test_sobrepor_sem_reparent_na_geometria_da_area(self):
         gerenciador, lib = gerenciador_com_fake()
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
         gerenciador.preparar_encaixe(janela, AreaFake())
         self.assertNotIn("reparent", lib.chamadas)
+        # Janela casada com a proporcao remota 16:9 (+barra),
+        # centrada: sem faixa preta dentro dela.
         self.assertIn(
-            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
+            ("moveresize", 510, 150, 1180, 700), lib.chamadas)
         self.assertTrue(gerenciador.em_overlay(janela))
         saudavel, _motivo = gerenciador.saude_encaixe_detalhada(
             janela, AreaFake())
@@ -199,15 +213,16 @@ class TestOverlay(unittest.TestCase):
         gerenciador.redimensionar(
             janela, AreaFake(x=320, y=160, largura=1500,
                              altura=650))
+        # Segue o resize mantendo a proporcao remota.
         self.assertIn(
-            ("moveresize", 320, 160, 1500, 650), lib.chamadas)
+            ("moveresize", 524, 160, 1091, 650), lib.chamadas)
         gerenciador.liberar(janela)
         self.assertFalse(gerenciador.em_overlay(janela))
         self.assertNotIn("reparent", lib.chamadas)
         # Deslocada da area, tamanho normal de janela.
         ultimo = [c for c in lib.chamadas
                   if isinstance(c, tuple)][-1]
-        self.assertEqual(ultimo, ("moveresize", 360, 200, 1200, 650))
+        self.assertEqual(ultimo, ("moveresize", 564, 200, 1091, 650))
         self.assertTrue(lib.mapeada)
 
 
@@ -244,8 +259,10 @@ class TestSemPiscada(unittest.TestCase):
         lib.geometria = (300, 150, 912, 713)  # encolheu
         lib.chamadas.clear()
         gerenciador.redimensionar(janela, area)
+        # Janela casada com a proporcao remota 16:9 (+barra),
+        # centrada: sem faixa preta dentro dela.
         self.assertIn(
-            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
+            ("moveresize", 510, 150, 1180, 700), lib.chamadas)
         self.assertNotIn("raise", lib.chamadas)
         self.assertNotIn("map", lib.chamadas)
 

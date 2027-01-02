@@ -679,6 +679,35 @@ class GerenciadorJanelaRemota:
             pass
         return (x, y, max(largura, 320), max(altura, 240))
 
+    # Tela remota tipica 16:9 + barra do RustDesk no topo.
+    # Overlay na area inteira (formato bem mais largo sem a
+    # sidebar) fazia o modo adaptativo manter a proporcao e
+    # sobrar faixa preta dos lados (relato 02/01: "so a janela
+    # do PC"). Casando a janela com a proporcao remota, a
+    # imagem preenche a janela sem borda e sem corte; a sobra
+    # da area mostra o fundo azul-marinho do Maxcast.
+    PROPORCAO_REMOTA = 16 / 9
+    ALTURA_BARRA_RUSTDESK = 36
+
+    @classmethod
+    def _retangulo_overlay_area(cls, area):
+        x, y, largura, altura = cls._retangulo_global_area(area)
+        barra = cls.ALTURA_BARRA_RUSTDESK
+        altura_janela = min(
+            altura, int(largura / cls.PROPORCAO_REMOTA) + barra)
+        largura_janela = int(
+            (altura_janela - barra) * cls.PROPORCAO_REMOTA)
+        if largura_janela > largura:
+            largura_janela = largura
+            altura_janela = int(
+                largura / cls.PROPORCAO_REMOTA) + barra
+        return (
+            x + max((largura - largura_janela) // 2, 0),
+            y + max((altura - altura_janela) // 2, 0),
+            max(largura_janela, 320),
+            max(altura_janela, 240),
+        )
+
     def em_overlay(self, janela):
         return (
             janela is not None
@@ -883,7 +912,7 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11" and self.em_overlay(janela):
                 registro = self._overlays[int(janela.window_id)]
                 if registro.get("visivel"):
-                    retangulo = self._retangulo_global_area(area)
+                    retangulo = self._retangulo_overlay_area(area)
                     registro["retangulo"] = retangulo
                     lib, display = self._abrir_display()
                     try:
@@ -2253,7 +2282,7 @@ class GerenciadorJanelaRemota:
     def _sobrepor_x11(self, janela, area):
         """Posiciona a janela gerenciada sobre a area da aba."""
         janela_id = int(janela.window_id)
-        retangulo = self._retangulo_global_area(area)
+        retangulo = self._retangulo_overlay_area(area)
         lib, display = self._abrir_display()
         try:
             if self._atributos_x11(
@@ -2337,14 +2366,14 @@ class GerenciadorJanelaRemota:
             # preta no teste real (02/01). Quem confere se o
             # RustDesk encolheu sozinho e o redimensionar().
             if (not focar and tuple(registro.get("retangulo") or ())
-                    == tuple(self._retangulo_global_area(area))):
+                    == tuple(self._retangulo_overlay_area(area))):
                 return True
         try:
             lib, display = self._abrir_display()
             try:
                 if visivel:
                     retangulo = (
-                        self._retangulo_global_area(area)
+                        self._retangulo_overlay_area(area)
                         if area is not None
                         else registro["retangulo"])
                     registro["retangulo"] = retangulo

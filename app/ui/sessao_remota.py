@@ -49,6 +49,10 @@ class AreaRemota(QWidget):
         super().__init__(parent)
         self.ao_redimensionar = ao_redimensionar
         self.ao_clicar = None
+        # Fundo azul-marinho do padrao, nunca preto: a sobra
+        # de proporcao ao redor da janela do PC tem que sumir
+        # dentro da aba (relato 02/01, bordas pretas).
+        self.cor_fundo = QColor("#101827")
         self.setObjectName("remoteArea")
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.setAttribute(
@@ -63,8 +67,12 @@ class AreaRemota(QWidget):
 
     def paintEvent(self, evento):
         pintor = QPainter(self)
-        pintor.fillRect(self.rect(), QColor("#000000"))
+        pintor.fillRect(self.rect(), self.cor_fundo)
         pintor.end()
+
+    def definir_fundo(self, cor):
+        self.cor_fundo = QColor(cor)
+        self.update()
 
     def resizeEvent(self, evento):
         super().resizeEvent(evento)
@@ -302,13 +310,15 @@ class PaginaSessaoRemota(QWidget):
         self.pilha.setCurrentWidget(self.area_encaixe)
         # Tela remota usa o maximo vertical da aba: rodape
         # some enquanto encaixada (cada linha conta contra o
-        # corte inferior relatado). A escala adaptativa do
-        # RustDesk e gravada no peer antes de conectar, entao
-        # a tela inteira cabe aqui sem ajuste manual.
+        # corte inferior relatado). A orientacao de escala
+        # fica no tooltip do botao Janela separada.
         self.rodape_label.setVisible(False)
         self.botao_liberar.setToolTip(
             "Abrir a tela em janela separada sem encerrar a "
-            "conexao (use se a imagem travar/congelar)."
+            "conexao (use se a imagem travar/congelar). "
+            "Margem preta ou corte dentro do encaixe? Na "
+            "barra do RustDesk, troque o modo de exibicao "
+            "para ajustar/escalar a tela remota."
         )
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):
@@ -433,5 +443,6 @@ class PaginaSessaoRemota(QWidget):
                 font-size: 11px;
             }}
         """)
+        self.area_encaixe.definir_fundo(c["window"])
         self.icone.atualizar_tema(c)
         self.icone_fallback.atualizar_tema(c)

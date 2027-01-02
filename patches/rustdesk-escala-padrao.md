@@ -64,3 +64,23 @@ fork, escolhendo uma destas, no cálculo de escala do canvas
    azul-marinho do tema — a faixa continua, mas some visualmente
    dentro da aba. É a opção segura recomendada se a faixa
    restante incomodar.
+
+## Atualização 02/01 (bordas pretas, sem sidebar aprovado)
+
+Do lado do Maxcast, o overlay agora é dimensionado na
+proporção da tela remota (16:9 + barra do RustDesk) e
+centrado na área: a imagem preenche a janela do RustDesk sem
+faixa preta interna e sem corte (barra de tarefas remota
+visível), e a sobra lateral da área é o fundo azul-marinho do
+Maxcast, não preto. A config gravada antes de conectar ganhou
+`collapse-toolbar = 'Y'` (global e peer), além de
+`view-style = 'adaptive'`.
+
+Se mesmo assim sobrar faixa (tela remota fora de 16:9) e o
+objetivo for preencher a área inteira, só no fork: em
+`flutter/lib/models/model.dart`, no cálculo de escala do
+`CanvasModel` (modo adaptativo), trocar a razão única
+`min(larguraCanvas/larguraRemota, alturaCanvas/alturaRemota)`
+por razões independentes por eixo (stretch) ou pela maior
+razão (crop, corta conteúdo — não recomendado). Nada disto
+foi aplicado nem compilado no fork.

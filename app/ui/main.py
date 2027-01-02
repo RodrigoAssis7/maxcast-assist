@@ -54,10 +54,10 @@ TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 # MANUAL pedido pelo usuario NUNCA e liberado por prazo/falta de
 # confirmacao -- so pelo botao dele, janela sumindo de verdade
 # ou saude afirmada ruim prolongada, sempre com motivo no log.
-ESTABILIZACAO_APOS_CONNECTED = timedelta(seconds=2)
+ESTABILIZACAO_APOS_CONNECTED = timedelta(seconds=1)
 # Janela identificada, mapeada e com tamanho estavel por este
 # tempo = sessao viva mesmo sem IPC (atendimento + automatico).
-CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC = timedelta(seconds=12)
+CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC = timedelta(seconds=5)
 # Compatibilidade: prazo antigo nao libera mais nada.
 PRAZO_CONNECTED_APOS_ENCAIXE_FORCADO = None
 # Saude: so libera apos muitas falhas seguidas afirmadas (pai
@@ -1349,7 +1349,7 @@ class MainWindow(QMainWindow):
             janelas_antes=janelas_antes,
             snapshot_janelas_realizado=True,
         )
-        for atraso in (400, 1200, 2500):
+        for atraso in (150, 500, 1200):
             QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
         self._detectar_janelas_sessoes()
         if processo is None:
@@ -1798,10 +1798,13 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, evento):
         super().changeEvent(evento)
-        if evento.type() == QEvent.Type.WindowStateChange:
-            # Minimizar/restaurar: overlay acompanha na hora
-            # (o tick de 250ms tambem confere).
-            QTimer.singleShot(0, self._sincronizar_overlays)
+        if evento.type() in (
+                QEvent.Type.WindowStateChange,
+                QEvent.Type.WindowDeactivate,
+                QEvent.Type.WindowActivate):
+            # Minimizar/restaurar/trocar de app: overlay
+            # acompanha na hora (tick de 250ms tambem confere).
+            self._sincronizar_overlays()
         # Voltar para a janela do Maxcast (alt-tab, clique na
         # barra de título) devolve o foco à tela remota da aba
         # atual, senão o teclado fica preso no Maxcast e a
@@ -1882,6 +1885,23 @@ class MainWindow(QMainWindow):
             return
         janela_visivel = (
             self.isVisible() and not self.isMinimized())
+        # Minimizar/trocar de app: overlay some junto (relato
+        # 02/01: ficou sobre a conversa). Clicar na propria
+        # sessao ativa a janela overlay, nao esconde.
+        ativa = None
+        try:
+            ativa = self.gerenciador_janela.janela_ativa_x11()
+        except Exception:
+            ativa = None
+        if ativa:
+            ids_proprios = {int(self.winId())}
+            for sessao in list(
+                    getattr(self, "sessoes_ativas", {}).values()):
+                janela_s = sessao.get("janela")
+                if janela_s is not None:
+                    ids_proprios.add(int(janela_s.window_id))
+            if int(ativa) not in ids_proprios:
+                janela_visivel = False
         for sessao in list(
                 getattr(self, "sessoes_ativas", {}).values()):
             if not sessao.get("encaixada"):
@@ -3220,7 +3240,7 @@ class MainWindow(QMainWindow):
                 sessao["avisou_aguardando"] = False
         # Procura a janela já nos primeiros instantes, sem esperar
         # o próximo tick de 1 segundo.
-        for atraso in (400, 1200, 2500):
+        for atraso in (150, 500, 1200):
             QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
 
         self.remote_id_input.setText(

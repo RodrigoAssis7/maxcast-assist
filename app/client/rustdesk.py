@@ -3,11 +3,9 @@ import re
 import subprocess
 from pathlib import Path
 
-from app.client.log_diagnostico import registrar as _log
 from app.client.plataforma import (
     ambiente_rustdesk,
     caminho_rustdesk_padrao,
-    diretorio_config_rustdesk,
     diretorio_trabalho_rustdesk,
     eh_windows,
     opcoes_processo_desanexado,
@@ -146,75 +144,75 @@ class RustDesk:
         except OSError as erro:
             raise RuntimeError(f"Erro ao iniciar RustDesk: {erro}")
 
-    @classmethod
-    def preparar_escala_adaptativa(cls, identificador,
-                                   diretorio_config=None):
-        """Força ``view_style = "adaptive"`` no peer, antes de conectar.
+    @staticmethod
+    def _pasta_config_rustdesk():
+        if eh_windows():
+            base = os.environ.get("APPDATA") or str(
+                Path.home() / "AppData" / "Roaming")
+            return Path(base) / "RustDesk" / "config"
+        return Path.home() / ".config" / "rustdesk"
 
-        O padrão do RustDesk é ``original``: a imagem remota entra
-        na resolução dela (ex.: 1920x1080) e, dentro da aba menor
-        do Maxcast, fica cortada na direita/embaixo por mais que a
-        janela filha ocupe a área exata (vídeo do Rodrigo,
-        01/01). ``adaptive`` escala a tela remota para caber na
-        janela. O valor fica salvo por peer em
-        ``peers/<id>.toml`` e um peer já conhecido mantém o
-        ``original`` salvo, então não basta mudar o padrão global:
-        é preciso ajustar o arquivo do peer antes do --connect.
-
-        Preserva todo o resto do arquivo (senha, tamanho, opções):
-        só substitui/insere a chave de topo ``view_style`` antes
-        da primeira tabela TOML. Falha aqui nunca bloqueia a
-        conexão — devolve False e registra no log de diagnóstico.
-        """
-        identificador = str(identificador or "").strip()
-        if not cls.validar_id(identificador):
-            return False
+    @staticmethod
+    def _definir_opcao_toml(caminho, chave, valor, secao=None):
+        """Define chave='valor' preservando o resto do arquivo."""
         try:
-            base = (
-                Path(diretorio_config).expanduser()
-                if diretorio_config
-                else diretorio_config_rustdesk()
-            )
-            arquivo = base / "peers" / f"{identificador}.toml"
-            try:
-                conteudo = arquivo.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                conteudo = ""
-            linhas = conteudo.splitlines()
-            # view_style é chave escalar de topo: só vale antes da
-            # primeira tabela ([options], [info] etc.).
-            fim_topo = next(
-                (i for i, linha in enumerate(linhas)
-                 if linha.lstrip().startswith("[")),
-                len(linhas),
-            )
-            padrao = re.compile(r"^\s*view_style\s*=")
-            for i in range(fim_topo):
-                if padrao.match(linhas[i]):
-                    if linhas[i].strip() == 'view_style = "adaptive"':
-                        return True
-                    linhas[i] = 'view_style = "adaptive"'
-                    break
+            linhas = caminho.read_text(
+                encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            linhas = []
+        nova = f"{chave} = '{valor}'"
+        padrao = re.compile(
+            rf"^\s*{re.escape(chave)}\s*=")
+        secao_atual = None
+        for i, linha in enumerate(linhas):
+            cab = re.match(r"^\s*\[([^\]]+)\]\s*$", linha)
+            if cab:
+                secao_atual = cab.group(1).strip()
+                continue
+            if secao_atual == secao and padrao.match(linha):
+                if linha.strip() == nova:
+                    return False
+                linhas[i] = nova
+                break
+        else:
+            if secao is None:
+                # Topo do arquivo, antes de qualquer secao.
+                linhas.insert(0, nova)
             else:
-                linhas.insert(fim_topo, 'view_style = "adaptive"')
-            arquivo.parent.mkdir(parents=True, exist_ok=True)
-            temporario = arquivo.with_suffix(".toml.maxcast.tmp")
-            temporario.write_text(
-                "\n".join(linhas).rstrip("\n") + "\n",
-                encoding="utf-8",
-            )
-            temporario.replace(arquivo)
-            _log(
-                "escala adaptativa gravada no peer "
-                f"{identificador} ({arquivo})"
-            )
+                for i, linha in enumerate(linhas):
+                    if re.match(
+                            rf"^\s*\[{re.escape(secao)}\]\s*$",
+                            linha):
+                        linhas.insert(i + 1, nova)
+                        break
+                else:
+                    linhas += [f"[{secao}]", nova]
+        caminho.parent.mkdir(parents=True, exist_ok=True)
+        caminho.write_text(
+            "\n".join(linhas).rstrip() + "\n", encoding="utf-8")
+        return True
+
+    @classmethod
+    def garantir_escala_adaptativa(cls, identificador):
+        """Forca Scale adaptive antes de conectar.
+
+        Sem isso a imagem remota fica pequena/cortada no meio
+        da aba mesmo com a janela ocupando a area inteira
+        (teste real 02/01). Grava o padrao global
+        (view-style em RustDesk2.toml [options]) e o da
+        sessao (view_style no peers/<id>.toml), preservando
+        todo o resto. Falha aqui nunca impede a conexao.
+        """
+        try:
+            pasta = cls._pasta_config_rustdesk()
+            cls._definir_opcao_toml(
+                pasta / "RustDesk2.toml", "view-style",
+                "adaptive", secao="options")
+            cls._definir_opcao_toml(
+                pasta / "peers" / f"{identificador}.toml",
+                "view_style", "adaptive")
             return True
-        except OSError as erro:
-            _log(
-                "nao consegui gravar view_style adaptive do peer "
-                f"{identificador}: {erro!r} (conexao segue; a tela "
-                "pode abrir cortada no modo original)"
-            )
+        except Exception:
             return False
 
     @classmethod
@@ -229,11 +227,7 @@ class RustDesk:
         if not cls.validar_id(identificador):
             raise ValueError("Identificador RustDesk inválido.")
 
-        # Antes do --connect: o RustDesk lê o PeerConfig ao abrir
-        # a sessão; depois de aberta, mudar o arquivo não escala
-        # a tela já cortada.
-        cls.preparar_escala_adaptativa(identificador)
-
+        cls.garantir_escala_adaptativa(identificador)
         try:
             processo = subprocess.Popen(
                 [cls.EXECUTAVEL, "--connect", identificador],

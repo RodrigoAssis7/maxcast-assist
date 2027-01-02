@@ -203,3 +203,26 @@ class TestOverlay(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSemPiscada(unittest.TestCase):
+    def test_tick_mesma_geometria_nao_chama_x(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        lib.chamadas.clear()
+        for _ in range(8):  # ticks de 250ms sem mudanca
+            self.assertTrue(
+                gerenciador.mostrar_overlay(janela, area, True))
+        self.assertEqual(lib.chamadas, [])
+
+    def test_geometria_exata_nao_da_raise(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        lib.chamadas.clear()
+        gerenciador.redimensionar(janela, area)
+        self.assertNotIn("raise", lib.chamadas)
+        self.assertNotIn("map", lib.chamadas)

@@ -1080,6 +1080,8 @@ class GerenciadorJanelaRemota:
             void_p, ulong, ctypes.c_uint,
         ]
         lib.XSetWindowBorderWidth.restype = ctypes.c_int
+        lib.XSetTransientForHint.argtypes = [void_p, ulong, ulong]
+        lib.XSetTransientForHint.restype = ctypes.c_int
         # Restypes explicitos: retorno int por padrao esta certo
         # para estas, mas explicito nao deixa duvida nem regressao.
         for nome in (
@@ -2160,9 +2162,10 @@ class GerenciadorJanelaRemota:
                 f"+{atributos.get('x')}+{atributos.get('y')} "
                 f"map_state={atributos.get('map_state')}")
         else:
-            # Ja exata: so garante acima da area, sem relayout.
-            lib.XRaiseWindow(display, janela_id)
-            lib.XFlush(display)
+            # Ja exata: nao mexer em nada. XRaiseWindow a cada
+            # tick de 250ms fazia a aba piscar preta no teste
+            # real (02/01) sem mudar geometria nenhuma.
+            pass
         if focar:
             self._focar_overlay_x11(lib, display, janela_id)
         return atributos
@@ -2202,6 +2205,17 @@ class GerenciadorJanelaRemota:
                     "A janela da sessão sumiu antes do encaixe.")
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=True)
+            # Amarra ao Maxcast: minimizar/trocar de app leva
+            # o overlay junto, como janela filha do app.
+            try:
+                topo = area.window()
+                topo_id = int(topo.winId()) if topo else 0
+                if topo_id and hasattr(
+                        lib, "XSetTransientForHint"):
+                    lib.XSetTransientForHint(
+                        display, janela_id, topo_id)
+            except Exception:
+                pass
             self._estado_net_wm_x11(
                 lib, display, janela_id,
                 adicionar=("_NET_WM_STATE_ABOVE",),
@@ -2224,6 +2238,22 @@ class GerenciadorJanelaRemota:
             f"sobre a area {retangulo[2]}x{retangulo[3]}"
             f"+{retangulo[0]}+{retangulo[1]} (sem reparent)")
 
+    def janela_ativa_x11(self):
+        """Janela ativa do WM (_NET_ACTIVE_WINDOW) ou None."""
+        if self.ambiente() != "x11":
+            return None
+        try:
+            lib, display = self._abrir_display()
+            try:
+                raiz = int(lib.XDefaultRootWindow(display))
+                valores = self._propriedade_lista_x11(
+                    lib, display, raiz, "_NET_ACTIVE_WINDOW")
+                return int(valores[0]) if valores else None
+            finally:
+                lib.XCloseDisplay(display)
+        except Exception:
+            return None
+
     def mostrar_overlay(self, janela, area, visivel, focar=False):
         """Esconde/mostra o overlay conforme a aba na tela.
 
@@ -2238,9 +2268,17 @@ class GerenciadorJanelaRemota:
         registro = self._overlays.get(janela_id)
         if registro is None:
             return False
-        if bool(registro.get("visivel")) == bool(visivel) and (
-                not visivel or area is None):
-            return True
+        if bool(registro.get("visivel")) == bool(visivel):
+            if not visivel or area is None:
+                return True
+            # Tick de 250ms com a aba ja na tela e a mesma
+            # geometria: nao chamar X nenhum. Reaplicar
+            # raise/map/geometria sem mudanca piscava a aba
+            # preta no teste real (02/01). Quem confere se o
+            # RustDesk encolheu sozinho e o redimensionar().
+            if (not focar and tuple(registro.get("retangulo") or ())
+                    == tuple(self._retangulo_global_area(area))):
+                return True
         try:
             lib, display = self._abrir_display()
             try:
@@ -2280,6 +2318,13 @@ class GerenciadorJanelaRemota:
                          "_NET_WM_STATE_HIDDEN"))
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=False)
+            try:
+                lib.XDeleteProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_TRANSIENT_FOR", False))
+            except Exception:
+                pass
             lib.XMoveResizeWindow(
                 display, janela_id,
                 max(int(x) + 40, 0), max(int(y) + 40, 0),

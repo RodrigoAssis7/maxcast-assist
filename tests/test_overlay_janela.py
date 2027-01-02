@@ -418,12 +418,16 @@ class TestMaximizadoNaAba(unittest.TestCase):
             and c[4] == horz
         ]
 
-    def test_encaixar_pede_maximizado_contido_na_aba(self):
+    def test_encaixar_maximizado_sem_pedir_expansao_ao_wm(self):
+        # Video 02/01: pedir MAXIMIZED ao WM expandia para a
+        # tela inteira (fullscreen solto). Estado vai na
+        # propriedade; nenhum ClientMessage de adicionar.
         gerenciador, lib = gerenciador_com_fake()
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
         gerenciador.preparar_encaixe(janela, AreaFake())
         pedidos = self._pedidos_estado(lib)
-        self.assertTrue(any(c[2] == 1 for c in pedidos))
+        self.assertFalse(any(c[2] == 1 for c in pedidos))
+        self.assertIn("propriedade", lib.chamadas)
         # Geometria final e a area inteira da aba, ponta a
         # ponta, nao a tela inteira: abas/barra do Maxcast
         # seguem visiveis.
@@ -451,9 +455,24 @@ class TestMaximizadoNaAba(unittest.TestCase):
         self.assertTrue(lib.mapeada)
         lib.chamadas.clear()
         gerenciador.mostrar_overlay(janela, area, True)
-        self.assertTrue(any(
+        self.assertFalse(any(
             c[2] == 1 for c in self._pedidos_estado(lib)))
         self.assertEqual(lib.geometria, geometria_aba)
+
+    def test_tick_contem_janela_que_escapou_da_aba(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        # WM expandiu para a tela inteira (video 02/01).
+        lib.geometria = (0, 0, 1920, 1080)
+        lib.chamadas.clear()
+        gerenciador.redimensionar(janela, area)
+        self.assertEqual(lib.geometria, (300, 114, 1600, 736))
+        # Contencao tira maximizado/fullscreen do WM, nunca
+        # repede maximizado.
+        self.assertFalse(any(
+            c[2] == 1 for c in self._pedidos_estado(lib)))
 
     def test_liberar_tira_maximizado_janela_normal(self):
         gerenciador, lib = gerenciador_com_fake()

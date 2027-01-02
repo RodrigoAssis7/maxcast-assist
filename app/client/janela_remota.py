@@ -958,31 +958,37 @@ class GerenciadorJanelaRemota:
                     try:
                         antes = self._atributos_x11(
                             lib, display, int(janela.window_id))
+                        # Escapou da aba (video 02/01: tela
+                        # remota cobrindo o Maxcast inteiro)?
+                        # Tira fullscreen/maximizado do WM e
+                        # contem ja neste tick, sem repedir
+                        # maximizado -- era o pedido repetido
+                        # que fazia o WM expandir de novo.
+                        esperado = self._retangulo_janela_overlay(
+                            retangulo)
+                        atual = None if antes is None else (
+                            antes.get("x"), antes.get("y"),
+                            antes.get("largura"),
+                            antes.get("altura"))
+                        escapou = (
+                            atual is not None
+                            and (atual[0] < esperado[0]
+                                 or atual[1] < esperado[1]
+                                 or atual[0] + atual[2]
+                                 > esperado[0] + esperado[2]
+                                 or atual[1] + atual[3]
+                                 > esperado[1] + esperado[3]))
+                        if escapou:
+                            _log(
+                                "overlay escapou da aba: janela "
+                                f"{int(janela.window_id)} estava "
+                                f"{atual}, contendo em {esperado}")
+                            self._desmaximizar_overlay_x11(
+                                lib, display,
+                                int(janela.window_id))
                         self._posicionar_overlay_x11(
                             lib, display, int(janela.window_id),
                             retangulo)
-                        # Geometria tinha divergido (RustDesk
-                        # encolheu / WM expandiu): reafirma o
-                        # maximizado contido, no maximo a cada
-                        # 2s para nao brigar com o WM no tick
-                        # de 250ms nem piscar.
-                        divergiu = (
-                            antes is None
-                            or (antes.get("x"), antes.get("y"),
-                                antes.get("largura"),
-                                antes.get("altura"))
-                            != tuple(retangulo))
-                        if divergiu:
-                            import time
-
-                            agora = time.monotonic()
-                            if agora - registro.get(
-                                    "maximizado_em", 0) >= 2:
-                                registro["maximizado_em"] = agora
-                                self._maximizar_overlay_x11(
-                                    lib, display,
-                                    int(janela.window_id),
-                                    retangulo)
                     finally:
                         lib.XCloseDisplay(display)
             elif self.ambiente() == "x11":
@@ -2369,22 +2375,24 @@ class GerenciadorJanelaRemota:
 
     def _maximizar_overlay_x11(self, lib, display, janela_id,
                                retangulo):
-        """Maximizado do WM contido na area da aba.
+        """Maximizado contido na area da aba, sem escapar.
 
-        Pede MAXIMIZED_VERT+HORZ (sinal que faz a escala do
-        RustDesk pegar, relato 02/01) e em seguida contem a
-        geometria no retangulo da aba: se o WM expandir para a
-        area de trabalho inteira, as abas do Maxcast sumiriam
-        atras. Loga pedido x obtido (estado e geometria).
+        Video 02/01: pedir MAXIMIZED ao WM por ClientMessage
+        fez o Muffin expandir a janela para a area de
+        trabalho inteira (fullscreen solto cobrindo o
+        Maxcast, sem abas) e janela maximizada ignora o
+        MoveResize de contencao. Entao o estado maximizado
+        vai direto na propriedade _NET_WM_STATE da janela --
+        e esse estado que o RustDesk le para a escala pegar
+        -- sem pedir expansao ao WM, removendo FULLSCREEN, e
+        a geometria fica contida no retangulo da aba.
         """
         x, y, largura, altura = self._retangulo_janela_overlay(
             retangulo)
-        try:
-            self._pedir_estado_wm_x11(
-                lib, display, janela_id, True,
-                self._ESTADOS_MAXIMIZADO)
-        except Exception:
-            pass
+        self._estado_net_wm_x11(
+            lib, display, janela_id,
+            adicionar=self._ESTADOS_MAXIMIZADO,
+            remover=("_NET_WM_STATE_FULLSCREEN",))
         atributos = self._atributos_x11(lib, display, janela_id) or {}
         if (atributos.get("x") != x or atributos.get("y") != y
                 or atributos.get("largura") != largura
@@ -2420,9 +2428,14 @@ class GerenciadorJanelaRemota:
         try:
             self._pedir_estado_wm_x11(
                 lib, display, janela_id, False,
-                self._ESTADOS_MAXIMIZADO)
+                self._ESTADOS_MAXIMIZADO
+                + ("_NET_WM_STATE_FULLSCREEN",))
         except Exception:
             pass
+        self._estado_net_wm_x11(
+            lib, display, janela_id,
+            remover=self._ESTADOS_MAXIMIZADO
+            + ("_NET_WM_STATE_FULLSCREEN",))
 
     def _decoracoes_overlay_x11(self, lib, display, janela_id,
                                 sem_decoracoes=True):

@@ -152,7 +152,8 @@ class TestClienteUI(unittest.TestCase):
     @patch("app.ui.cliente.ConsultaIDThread")
     def test_consulta_usa_thread_existente(self, thread_cls):
         self.janela.consultar_codigo()
-        thread_cls.assert_called_once_with(self.janela)
+        thread_cls.assert_called_once_with(
+            self.janela, preparar_host=True)
         thread = thread_cls.return_value
         thread.sucesso.connect.assert_called_once_with(self.janela.atualizar_codigo)
         thread.falha.connect.assert_called_once_with(self.janela.falha_codigo)

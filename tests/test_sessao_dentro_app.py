@@ -394,3 +394,23 @@ class TestJanelaRemotaLogica(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestChromeSessao(unittest.TestCase):
+    def test_sessao_amplia_area_e_voltar_restaura(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as pasta:
+            config = Configuracoes(Path(pasta) / "c.json")
+            banco = BancoAtendimentos(Path(pasta) / "a.db")
+            with patch.object(
+                    MainWindow, "iniciar_servidor_ipc"):
+                janela = MainWindow(
+                    banco_atendimentos=banco, configuracoes=config,
+                    gerenciador_janela=GerenciadorFake())
+            janela._ajustar_chrome_sessao(True)
+            self.assertTrue(janela.sidebar.isHidden())
+            self.assertTrue(janela._header.isHidden())
+            janela._ajustar_chrome_sessao(False)
+            self.assertFalse(janela.sidebar.isHidden())
+            self.assertFalse(janela._header.isHidden())
+            janela.close()

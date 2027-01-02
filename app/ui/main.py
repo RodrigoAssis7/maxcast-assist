@@ -2148,8 +2148,10 @@ class MainWindow(QMainWindow):
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(28, 22, 28, 24)
         content_layout.setSpacing(18)
+        self._content_layout = content_layout
 
         header = self.build_header()
+        self._header = header
         content_layout.addWidget(header)
 
         # Barra de abas de sessões: home + nova conexão + uma aba
@@ -2605,6 +2607,31 @@ class MainWindow(QMainWindow):
             else "Sessão remota em janela separada do RustDesk"
         )
 
+    def _ajustar_chrome_sessao(self, ampliar):
+        """Area maxima para a tela remota na pagina da sessao.
+
+        A area antiga (~1626x710) tinha formato bem mais largo
+        que a tela remota: mesmo com escala adaptativa sobrava
+        margem/corte. Na sessao, sidebar e cabecalho somem e
+        as margens encolhem (abas continuam: trocar de cliente
+        e voltar segue um clique); fora da sessao, tudo volta
+        ao padrao aprovado.
+        """
+        if not hasattr(self, "sidebar"):
+            return
+        self.sidebar.setVisible(not ampliar)
+        if hasattr(self, "_header"):
+            self._header.setVisible(not ampliar)
+        if hasattr(self, "_content_layout"):
+            if ampliar:
+                self._content_layout.setContentsMargins(
+                    10, 8, 10, 8)
+                self._content_layout.setSpacing(8)
+            else:
+                self._content_layout.setContentsMargins(
+                    28, 22, 28, 24)
+                self._content_layout.setSpacing(18)
+
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.
 
@@ -2623,6 +2650,7 @@ class MainWindow(QMainWindow):
         if pagina is None:
             return
         self.pages.setCurrentWidget(pagina)
+        self._ajustar_chrome_sessao(True)
         self._sincronizar_overlays()
         nome = sessao["nome"] or "Cliente sem nome"
         self.page_title.setText(nome)
@@ -3302,6 +3330,7 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        self._ajustar_chrome_sessao(False)
         self._sincronizar_overlays()
         if hasattr(self, "barra_sessoes"):
             # Tela principal: nenhuma aba de sessão destacada.

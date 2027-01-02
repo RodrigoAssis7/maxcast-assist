@@ -245,6 +245,7 @@ class TestEscalaAdaptativa(unittest.TestCase):
             self.assertIn("theme = 'dark'", global_)
             peer = (base / "peers" / "123456789.toml").read_text()
             self.assertIn("view_style = 'adaptive'", peer)
+            self.assertIn("view-style = 'adaptive'", peer)
             self.assertIn("username = 'pc'", peer)
             self.assertIn("foo = 'bar'", peer)
 

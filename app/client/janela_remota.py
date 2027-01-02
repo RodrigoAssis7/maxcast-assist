@@ -2192,6 +2192,25 @@ class GerenciadorJanelaRemota:
                 lib.XFlush(display)
             atributos = self._atributos_x11(
                 lib, display, janela_id) or {}
+            if (atributos.get("largura") != largura
+                    or atributos.get("altura") != altura):
+                # Foto real 02/01: janela menor que a area e
+                # cortada embaixo. O Flutter/RustDesk impoe
+                # hints de tamanho/proporcao e o WM obedece.
+                # Solta os hints e pede de novo uma vez.
+                try:
+                    lib.XDeleteProperty(
+                        display, janela_id,
+                        lib.XInternAtom(
+                            display, b"WM_NORMAL_HINTS", False))
+                    lib.XMoveResizeWindow(
+                        display, janela_id, x, y,
+                        largura, altura)
+                    lib.XSync(display, False)
+                    atributos = self._atributos_x11(
+                        lib, display, janela_id) or atributos
+                except Exception:
+                    pass
             _log(
                 f"overlay X11: pedido {largura}x{altura}+{x}+{y}, "
                 f"janela {janela_id} obtido "

@@ -211,6 +211,22 @@ class RustDesk:
             cls._definir_opcao_toml(
                 pasta / "peers" / f"{identificador}.toml",
                 "view_style", "adaptive")
+            # A sessao Flutter le a opcao da sessao pelo mapa
+            # [options] do peer (chave com hifen); o campo
+            # view_style sozinho e o legado. Gravar os dois.
+            cls._definir_opcao_toml(
+                pasta / "peers" / f"{identificador}.toml",
+                "view-style", "adaptive", secao="options")
+            try:
+                from app.client.log_diagnostico import registrar
+
+                registrar(
+                    "escala: view-style=adaptive gravado em "
+                    f"{pasta}/RustDesk2.toml [options] e no "
+                    "peer (view_style + [options] view-style) "
+                    "antes de conectar")
+            except Exception:
+                pass
             return True
         except Exception:
             return False

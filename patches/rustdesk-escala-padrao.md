@@ -39,3 +39,28 @@ interface e sem tocar nos arquivos protegidos
 no projeto e repetir o teste real: conectar, esperar o encaixe
 automático e conferir imagem preenchendo a área, mouse e
 teclado respondendo dentro do encaixe.
+
+## Borda preta ao redor (letterbox)
+
+Observação do Rodrigo (02/01): parece que o RustDesk coloca uma
+borda preta em volta da janela. É o fundo preto da janela Flutter
+aparecendo nas sobras: no modo adaptativo a imagem remota mantém
+a proporção original (ex.: 16:9) dentro de uma área com outro
+formato, e a diferença vira faixa preta dos lados ou em cima/
+embaixo. Não é moldura do gerenciador de janelas.
+
+Do lado do Maxcast, a área da sessão foi ampliada (sidebar e
+cabeçalho somem na página da sessão) para o formato ficar perto
+do 16:9 e a faixa encolher ao mínimo. Eliminar de vez só no
+fork, escolhendo uma destas, no cálculo de escala do canvas
+(`flutter/lib/models/model.dart`, `CanvasModel.updateViewStyle`):
+
+1. Preencher cortando (crop): usar a maior razão entre largura e
+   altura em vez da menor — some a borda, mas corta um pedaço
+   da tela remota (não recomendado para suporte).
+2. Esticar (stretch): escalar X e Y independentes — preenche sem
+   corte, deforma levemente a imagem.
+3. Fundo na cor do Maxcast: trocar o fundo preto do canvas pelo
+   azul-marinho do tema — a faixa continua, mas some visualmente
+   dentro da aba. É a opção segura recomendada se a faixa
+   restante incomodar.

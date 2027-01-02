@@ -127,6 +127,10 @@ class JanelaCliente(QMainWindow):
         self.setWindowTitle("Maxcast Assist")
         self.setMinimumSize(780, 660)
         self.resize(1020, 800)
+        # Sempre abre ocupando a tela inteira (maximizado, com os
+        # controles da janela visiveis): codigo e letras maiores
+        # para o cliente, sem prender ninguem na tela.
+        self.setWindowState(Qt.WindowState.WindowMaximized)
 
         self.build_interface()
         self._sincronizar_controles()
@@ -1156,7 +1160,7 @@ def main():
     app.setApplicationVersion(VERSAO)
 
     janela = JanelaCliente()
-    janela.show()
+    janela.showMaximized()
     return app.exec()
 
 

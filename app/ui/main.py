@@ -198,6 +198,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Maxcast Assist")
         self.setMinimumSize(1050, 680)
         self.resize(1380, 850)
+        # Sempre abre ocupando a tela inteira (maximizado, com os
+        # controles da janela visiveis para sair/restaurar facil).
+        self.setWindowState(Qt.WindowState.WindowMaximized)
 
         self.build_interface()
         self._configurar_bandeja()
@@ -2662,7 +2665,7 @@ class MainWindow(QMainWindow):
         self.icone_bandeja.show()
 
     def _mostrar_da_bandeja(self):
-        self.show()
+        self.showMaximized()
         self.raise_()
         self.activateWindow()
 
@@ -3242,7 +3245,7 @@ def main():
 
     try:
         window = MainWindow()
-        window.show()
+        window.showMaximized()
         return app.exec()
     finally:
         bloqueio.unlock()

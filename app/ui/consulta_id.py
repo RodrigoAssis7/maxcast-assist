@@ -11,16 +11,17 @@ class ConsultaIDThread(QThread):
 
     def __init__(self, parent=None, preparar_host=False):
         super().__init__(parent)
-        # App do cliente: antes de mostrar o código, deixa o
-        # computador pronto para receber a conexão (host do
-        # RustDesk de pé). Sem isso o código aparece, mas o
-        # técnico não consegue conectar.
+        # App do cliente: sobe o host embutido antes de mostrar
+        # o código, para o técnico conseguir conectar de verdade
+        # e o cliente aceitar por clique.
         self.preparar_host = preparar_host
 
     def run(self):
         try:
             if self.preparar_host:
                 RustDesk.garantir_host()
-            self.sucesso.emit(RustDesk.obter_id())
+                self.sucesso.emit(RustDesk.obter_id_com_espera())
+            else:
+                self.sucesso.emit(RustDesk.obter_id())
         except RuntimeError as erro:
             self.falha.emit(str(erro))

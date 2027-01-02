@@ -152,6 +152,17 @@ class Configuracoes:
             elif chave not in self._valores and chave != "retencao_dias":
                 # Chave de outra versão/app: guarda para regravar igual.
                 self._extras[chave] = valor
+        # Download único: com o RustDesk embutido ao lado do
+        # app, ele vence caminho antigo salvo (fork/instalação),
+        # nos dois PCs, sem RustDesk separado.
+        try:
+            from app.client.plataforma import (
+                caminho_rustdesk_embutido)
+            embutido = caminho_rustdesk_embutido()
+        except Exception:
+            embutido = None
+        if embutido:
+            self._valores["rustdesk_bin"] = embutido
         # Migração da chave antiga, só se a nova ainda não existir.
         if "retencao_historico" not in dados and "retencao_dias" in dados:
             self._valores["retencao_historico"] = (

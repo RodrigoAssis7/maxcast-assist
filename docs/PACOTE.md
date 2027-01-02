@@ -69,9 +69,11 @@ os atendimentos não são registrados).
       abrir atendente e cliente pelos atalhos, conectar.
 - [ ] **Windows:** mesmo teste limpo no Windows 10 e 11
       (instalador, atalhos, IPC autenticado, encaixe/fallback).
-- [ ] **Cliente:** garantir o host do RustDesk pronto ao abrir
-      o app do cliente (hoje a tela consulta/mostra o código;
-      o host precisa estar rodando para receber a conexão).
+- [x] **Cliente:** ao abrir, o app sobe o host do RustDesk
+      embutido (`--server`), grava aceite por clique
+      (`approve-mode=click`), espera o código ser gerado e só
+      então mostra o código; erro claro se o embutido faltar.
+      Falta provar em máquina limpa (item Linux acima).
 - [ ] **Licença:** publicar o fork modificado (ou oferta do
       fonte) e incluir o texto integral da AGPL-3.0 em
       `licencas/` antes de distribuir fora da equipe — ver
@@ -82,3 +84,23 @@ os atendimentos não são registrados).
 Enquanto esses itens não forem provados em máquina real, o
 pacote é **estrutura pronta para gerar**, não download final
 validado.
+
+## Funcionar nos dois PCs (passo a passo)
+
+Mesmo `.zip` único nos dois computadores, sem RustDesk separado:
+
+1. **PC do cliente:** extrai o zip, dois cliques no instalador,
+   abre **Maxcast Assist (Cliente)**. Ele prepara a conexão
+   (sobe o host embutido), mostra o código grande e fica
+   esperando. O cliente informa o código ao técnico.
+2. **PC do atendente:** mesmo zip, mesmo instalador, abre
+   **Maxcast Assist (Atendente)**, digita o código do cliente
+   e conecta — usando o RustDesk embutido dos dois lados.
+3. **No PC do cliente** aparece o pedido de conexão: ele
+   **clica para aceitar** (sem senha digitada). O técnico
+   passa a controlar mouse e teclado.
+
+Linux: esse fluxo já pode ser testado com o pacote gerado.
+Windows: idem depois de compilar o `rustdesk.exe` modificado
+do fork (item acima) e gerar o pacote na máquina Windows;
+nada foi provado em Windows real ainda.

@@ -198,3 +198,90 @@ class TestInstaladoresEDocumentacao(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestClienteHostEmbutido(unittest.TestCase):
+    """Cliente instalado: host sobe, código aparece, aceite clique."""
+
+    def test_garantir_host_sobe_server_e_aceite_clique(self):
+        from unittest.mock import MagicMock, patch
+        from app.client.rustdesk import RustDesk
+        processo = MagicMock()
+        processo.poll.return_value = None
+        with patch.object(RustDesk, "garantir_permissao_execucao",
+                          return_value=True), \
+                patch.object(RustDesk, "validar_executavel",
+                             return_value=(True, "ok")), \
+                patch.object(RustDesk, "preparar_aceite_por_clique",
+                             return_value=True) as aceite, \
+                patch("app.client.rustdesk.subprocess.Popen",
+                      return_value=processo) as popen:
+            RustDesk._processo_host = None
+            self.assertIs(RustDesk.garantir_host(), processo)
+            # Segunda vez reaproveita, não sobe outro host.
+            self.assertIs(RustDesk.garantir_host(), processo)
+        aceite.assert_called()
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(popen.call_args[0][0][1], "--server")
+        RustDesk._processo_host = None
+
+    def test_host_sem_embutido_erro_claro(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        with patch.object(RustDesk, "garantir_permissao_execucao",
+                          return_value=False), \
+                patch.object(
+                    RustDesk, "validar_executavel",
+                    return_value=(False, "não encontrado")):
+            with self.assertRaises(RuntimeError) as ctx:
+                RustDesk.garantir_host()
+        self.assertIn("Reinstale", str(ctx.exception))
+
+    def test_codigo_espera_host_gerar(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        with patch.object(
+                RustDesk, "obter_id",
+                side_effect=[RuntimeError("sem id"), "123456789"]):
+            codigo = RustDesk.obter_id_com_espera(
+                tentativas=3, intervalo=0, dormir=lambda _: None)
+        self.assertEqual(codigo, "123456789")
+
+    def test_aceite_por_clique_grava_approve_mode(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        with TemporaryDirectory() as tmp:
+            with patch.object(RustDesk, "_pasta_config_rustdesk",
+                              return_value=Path(tmp)):
+                self.assertTrue(
+                    RustDesk.preparar_aceite_por_clique())
+            texto = (Path(tmp) / "RustDesk2.toml").read_text()
+        self.assertIn("approve-mode = 'click'", texto)
+
+    def test_zip_preserva_permissao_execucao(self):
+        import zipfile
+        gerador = _carregar_gerador()
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pacote = base / "MaxcastAssist-0.1.0-linux"
+            (pacote / "rustdesk").mkdir(parents=True)
+            for nome in ("MaxcastAssist-Atendente",
+                         "MaxcastAssist-Cliente",
+                         "instalar-maxcast-assist.sh"):
+                (pacote / nome).write_text("#!/bin/sh\n")
+                (pacote / nome).chmod(0o644)
+            (pacote / "rustdesk" / "rustdesk").write_text("bin")
+            (pacote / "rustdesk" / "rustdesk").chmod(0o644)
+            zip_caminho = gerador.compactar(pacote)
+            with zipfile.ZipFile(zip_caminho) as z:
+                modos = {i.filename: i.external_attr >> 16
+                         for i in z.infolist()}
+        for nome, modo in modos.items():
+            self.assertTrue(modo & 0o111, nome)
+
+    def test_instalador_corrige_permissao_antes_de_exigir(self):
+        texto = (RAIZ / "empacotamento"
+                 / "instalar-maxcast-assist.sh").read_text()
+        self.assertLess(texto.index('chmod +x "$ORIGEM'),
+                        texto.index('if [ ! -f "$ORIGEM'))
+        self.assertNotIn('[ ! -x "$ORIGEM', texto)

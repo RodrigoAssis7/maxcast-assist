@@ -1,6 +1,8 @@
 import os
 import re
+import stat
 import subprocess
+import time
 from pathlib import Path
 
 from app.client.plataforma import (
@@ -50,6 +52,7 @@ class RustDesk:
         return diretorio_trabalho_rustdesk(cls.EXECUTAVEL)
 
     TIMEOUT = 10
+    _processo_host = None
 
     @classmethod
     def ambiente(cls):
@@ -81,12 +84,103 @@ class RustDesk:
         return ambiente
 
     @classmethod
+    def garantir_permissao_execucao(cls):
+        """Zip/instalador podem perder o +x; corrige sem terminal.
+
+        Foto 02/01: Rodrigo precisou de chmod +x na mão para o
+        instalador rodar. O app corrige o próprio embutido.
+        """
+        arquivo = Path(cls.EXECUTAVEL).expanduser()
+        if eh_windows() or not arquivo.is_file():
+            return arquivo.is_file()
+        if os.access(arquivo, os.X_OK):
+            return True
+        try:
+            arquivo.chmod(arquivo.stat().st_mode
+                          | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            return False
+        return os.access(arquivo, os.X_OK)
+
+    @classmethod
+    def preparar_aceite_por_clique(cls):
+        """Cliente aceita a conexão clicando, sem senha digitada."""
+        try:
+            pasta = cls._pasta_config_rustdesk()
+            cls._definir_opcao_toml(
+                pasta / "RustDesk2.toml", "approve-mode",
+                "click", secao="options")
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def garantir_host(cls):
+        """Sobe o host do RustDesk embutido para receber conexão.
+
+        Sem isso o app do cliente só consultava o código e
+        ninguém conseguia conectar (e numa máquina limpa o
+        --get-id nem tinha ID gerado: tela presa em
+        "Preparando a conexão..."). --server é o processo host
+        sem a janela principal do RustDesk; o aceite aparece
+        para o cliente clicar (approve-mode=click). Se já
+        houver host rodando, o novo processo sai rápido e o
+        existente continua valendo.
+        """
+        cls.garantir_permissao_execucao()
+        ok, mensagem = cls.validar_executavel(cls.EXECUTAVEL)
+        if not ok:
+            raise RuntimeError(
+                "Não consegui preparar a conexão deste "
+                f"computador: {mensagem} Reinstale o Maxcast "
+                "Assist pelo pacote completo.")
+        cls.preparar_aceite_por_clique()
+        processo = cls._processo_host
+        if processo is not None and processo.poll() is None:
+            return processo
+        try:
+            cls._processo_host = subprocess.Popen(
+                [cls.EXECUTAVEL, "--server"],
+                env=cls.ambiente(),
+                cwd=cls._diretorio_trabalho(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **opcoes_processo_desanexado()
+            )
+        except PermissionError:
+            raise RuntimeError(
+                "Sem permissão para iniciar a conexão deste "
+                "computador. Reinstale o Maxcast Assist.")
+        except OSError as erro:
+            raise RuntimeError(
+                f"Erro ao preparar a conexão: {erro}")
+        return cls._processo_host
+
+    @classmethod
+    def obter_id_com_espera(cls, tentativas=15, intervalo=2,
+                            dormir=time.sleep):
+        """Espera o host gerar o código na primeira abertura."""
+        ultimo = None
+        for tentativa in range(max(1, tentativas)):
+            try:
+                return cls.obter_id()
+            except RuntimeError as erro:
+                ultimo = erro
+                if tentativa + 1 < tentativas:
+                    dormir(intervalo)
+        raise RuntimeError(
+            "O código não apareceu. Feche e abra o Maxcast "
+            f"Assist de novo. ({ultimo})")
+
+    @classmethod
     def obter_id(cls):
         """Obtém o identificador local do RustDesk."""
 
+        cls.garantir_permissao_execucao()
         try:
             resultado = subprocess.run(
                 [cls.EXECUTAVEL, "--get-id"],
+                cwd=cls._diretorio_trabalho(),
                 capture_output=True,
                 text=True,
                 timeout=cls.TIMEOUT,
@@ -95,7 +189,13 @@ class RustDesk:
             )
 
             if resultado.returncode != 0:
-                detalhe = resultado.stderr.strip()
+                detalhe = (resultado.stderr or "").strip()
+                if "shared librar" in detalhe or \
+                        "cannot open" in detalhe:
+                    raise RuntimeError(
+                        "Falta uma biblioteca do RustDesk "
+                        "embutido. Reinstale pelo pacote "
+                        "completo do Maxcast Assist.")
                 raise RuntimeError(
                     detalhe or "Falha ao consultar o ID do RustDesk."
                 )
@@ -272,6 +372,7 @@ class RustDesk:
         if not cls.validar_id(identificador):
             raise ValueError("Identificador RustDesk inválido.")
 
+        cls.garantir_permissao_execucao()
         cls.garantir_escala_adaptativa(identificador)
         try:
             processo = subprocess.Popen(

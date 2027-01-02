@@ -11,12 +11,17 @@ APLICATIVOS="$HOME/.local/share/applications"
 AREA_TRABALHO="$HOME/Desktop"
 [ -d "$HOME/Área de Trabalho" ] && AREA_TRABALHO="$HOME/Área de Trabalho"
 
-if [ ! -x "$ORIGEM/MaxcastAssist-Atendente" ]; then
+# O zip pode perder o +x: corrige aqui, sem terminal manual.
+chmod +x "$ORIGEM/MaxcastAssist-Atendente" \
+         "$ORIGEM/MaxcastAssist-Cliente" \
+         "$ORIGEM/rustdesk/rustdesk" \
+         "$ORIGEM/instalar-maxcast-assist.sh" 2>/dev/null || true
+if [ ! -f "$ORIGEM/MaxcastAssist-Atendente" ]; then
   echo "ERRO: MaxcastAssist-Atendente não encontrado nesta pasta."
   echo "Extraia o .zip inteiro e rode o instalador de dentro dele."
   exit 1
 fi
-if [ ! -x "$ORIGEM/rustdesk/rustdesk" ]; then
+if [ ! -f "$ORIGEM/rustdesk/rustdesk" ]; then
   echo "ERRO: rustdesk/rustdesk embutido não encontrado."
   echo "O pacote está incompleto; baixe o .zip de novo."
   exit 1
@@ -27,7 +32,9 @@ mkdir -p "$DESTINO" "$APLICATIVOS"
 cp -a "$ORIGEM/." "$DESTINO/"
 chmod +x "$DESTINO/MaxcastAssist-Atendente" \
          "$DESTINO/MaxcastAssist-Cliente" \
-         "$DESTINO/rustdesk/rustdesk"
+         "$DESTINO/rustdesk/rustdesk" \
+         "$DESTINO/instalar-maxcast-assist.sh"
+chmod +x "$DESTINO"/rustdesk/*.so* 2>/dev/null || true
 
 criar_atalho() {
   # $1 arquivo, $2 nome, $3 executável, $4 comentário

@@ -76,12 +76,17 @@ def montar_pacote(destino, rustdesk, executaveis, raiz=RAIZ):
     # Bibliotecas/recursos ao lado do binário do fork, se houver.
     for extra in sorted(rustdesk.parent.glob("*.dll")) + sorted(
             rustdesk.parent.glob("*.so*")):
-        shutil.copy2(extra, destino / "rustdesk" / extra.name)
+        alvo_extra = destino / "rustdesk" / extra.name
+        shutil.copy2(extra, alvo_extra)
+        alvo_extra.chmod(0o755)
     for nome in ("Instalar-Maxcast-Assist.bat",
                  "instalar-maxcast-assist.sh"):
         origem = raiz / "empacotamento" / nome
         if origem.is_file():
             shutil.copy2(origem, destino / nome)
+            # Dois cliques de verdade: instalador já executável
+            # no pacote (02/01 ele precisou de chmod +x na mão).
+            (destino / nome).chmod(0o755)
     licencas = raiz / "licencas"
     if licencas.is_dir():
         shutil.copytree(licencas, destino / "licencas")
@@ -111,10 +116,22 @@ def compactar(pasta):
     """Zip do download único, ao lado da pasta do pacote."""
     pasta = Path(pasta)
     zip_caminho = pasta.with_suffix(".zip")
+    executaveis = set(APPS) | {
+        "rustdesk", "instalar-maxcast-assist.sh"}
     with zipfile.ZipFile(zip_caminho, "w", zipfile.ZIP_DEFLATED) as z:
         for arquivo in sorted(pasta.rglob("*")):
             if arquivo.is_file():
-                z.write(arquivo, arquivo.relative_to(pasta.parent))
+                info = zipfile.ZipInfo.from_file(
+                    arquivo, arquivo.relative_to(pasta.parent))
+                # Preserva/garante +x no zip: sem isso o
+                # instalador e os apps chegam sem permissão.
+                modo = arquivo.stat().st_mode
+                if arquivo.name in executaveis or \
+                        arquivo.suffix.startswith(".so"):
+                    modo |= 0o111
+                info.external_attr = (modo & 0xFFFF) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, arquivo.read_bytes())
     return zip_caminho
 
 

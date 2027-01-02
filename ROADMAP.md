@@ -68,3 +68,7 @@ Só há até **amanhã, 2027-01-02**, para fechar a integração: um rapaz vem o
 - Sem acesso remoto oculto ou sem autorização explícita do usuário atendido.
 - Merge e exclusão de branch só com autorização explícita; commit/push na branch de trabalho autorizados.
 - Não tocar nos arquivos protegidos listados acima; sem códigos/senhas reais em commits, logs ou documentos.
+
+## Estado 2027-01-02 (tarde) — login/aceite Windows aberto
+
+Head `774ed9c`, PR #4 sem merge, 368 testes. Funciona: download único integrado, pacote Linux instalado, Cliente Windows mostrando código sem erro. Não funciona em teste real: pedido de aceite não chega no Windows e tela branca persiste no ThinkPad, mesmo com a estratégia `--noinstall` + `password-click`. Detalhe, evidências e causas descartadas em `docs/ESTADO_2027-01-02.md`. Rodrigo levou essa parte ao ChatGPT dele com handoff completo; escala/barra de tarefas também com o GPT. Não construir versão paralela sem ele trazer a resposta.

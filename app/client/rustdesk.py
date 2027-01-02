@@ -110,6 +110,32 @@ class RustDesk:
             return False
         return os.access(arquivo, os.X_OK)
 
+    @staticmethod
+    def _eh_diretorio(caminho):
+        """is_dir sem levantar: sem permissao = indisponivel.
+
+        Print Windows 02/01 (head 48a6720): Cliente aberto,
+        "Indisponivel", [WinError 5] Acesso negado em
+        C:\\Windows\\ServiceProfiles\\LocalService\\AppData\\
+        Roaming. Era o is_dir() nessa pasta (perfil do
+        servico, sem admin nao le) escapando e derrubando o
+        codigo inteiro. Acesso negado aqui e so "esse caminho
+        nao esta disponivel": segue para as outras fontes
+        (--get-id instalado/embutido, config do usuario), sem
+        exigir administrador.
+        """
+        try:
+            return Path(caminho).is_dir()
+        except OSError:
+            return False
+
+    @staticmethod
+    def _eh_arquivo(caminho):
+        try:
+            return Path(caminho).is_file()
+        except OSError:
+            return False
+
     @classmethod
     def pastas_config_rustdesk(cls):
         """Pastas de config que o host pode estar lendo.
@@ -128,7 +154,10 @@ class RustDesk:
                 os.environ.get("SystemRoot", r"C:\Windows")
             ) / "ServiceProfiles" / "LocalService" / "AppData" \
                 / "Roaming" / "RustDesk" / "config"
-            if servico.parent.parent.is_dir():
+            # Sem permissao de leitura (WinError 5 sem admin)
+            # a pasta do servico simplesmente nao entra: o
+            # codigo vem do --get-id/config do usuario.
+            if cls._eh_diretorio(servico.parent.parent):
                 pastas.append(servico)
         return pastas
 
@@ -147,7 +176,11 @@ class RustDesk:
     def preparar_aceite_detalhado(cls):
         """{pasta: gravou} -- pasta do servico pode negar sem admin."""
         resultado = {}
-        for pasta in cls.pastas_config_rustdesk():
+        try:
+            pastas = cls.pastas_config_rustdesk()
+        except OSError:
+            pastas = [cls._pasta_config_rustdesk()]
+        for pasta in pastas:
             try:
                 # approve-mode=click sozinho nao basta se o
                 # servico foi parado na interface do RustDesk
@@ -331,7 +364,7 @@ class RustDesk:
             f"sistema={'windows' if eh_windows() else 'linux'}",
             f"executavel={cls.EXECUTAVEL}",
             "executavel_existe="
-            f"{Path(cls.EXECUTAVEL).expanduser().is_file()}",
+            f"{cls._eh_arquivo(Path(cls.EXECUTAVEL).expanduser())}",
             f"host_rodando={cls.host_rodando()}",
         ]
         for proc in cls.processos_rustdesk():
@@ -346,10 +379,14 @@ class RustDesk:
             linhas.append(
                 "servico_windows="
                 + str(cls.servico_windows_estado()))
-        for pasta in cls.pastas_config_rustdesk():
+        try:
+            pastas_diag = cls.pastas_config_rustdesk()
+        except OSError:
+            pastas_diag = []
+        for pasta in pastas_diag:
             opcoes = cls._ler_opcoes_config(pasta)
             linhas.append(
-                f"config={pasta} existe={pasta.is_dir()} "
+                f"config={pasta} existe={cls._eh_diretorio(pasta)} "
                 f"approve-mode={opcoes.get('approve-mode', '-')}"
                 " verification-method="
                 f"{opcoes.get('verification-method', '-')}"
@@ -565,11 +602,19 @@ class RustDesk:
             # em --get-id encaminhado ao servico (timeout a
             # cada tentativa = preparando infinito). Servico
             # rodando: codigo dele (ultima pasta) primeiro.
-            pastas = cls.pastas_config_rustdesk()
+            try:
+                pastas = cls.pastas_config_rustdesk()
+            except OSError:
+                pastas = [cls._pasta_config_rustdesk()]
             if cls.servico_windows_estado() == "RUNNING":
                 pastas = list(reversed(pastas))
             for pasta in pastas:
-                identificador = cls._id_da_config(pasta)
+                # Config sem permissao (servico, WinError 5)
+                # e so uma fonte indisponivel, nao o fim.
+                try:
+                    identificador = cls._id_da_config(pasta)
+                except OSError:
+                    identificador = None
                 if identificador:
                     return identificador
         if eh_windows() and \
@@ -582,7 +627,7 @@ class RustDesk:
                         "ProgramFiles(x86)",
                         r"C:\Program Files (x86)"))
                     / "RustDesk" / "RustDesk.exe"):
-                if candidato.is_file():
+                if cls._eh_arquivo(candidato):
                     try:
                         return cls._obter_id_executavel(candidato)
                     except Exception as erro:
@@ -602,12 +647,27 @@ class RustDesk:
         except RuntimeError as erro:
             erros.append(str(erro))
         if eh_windows():
-            for pasta in cls.pastas_config_rustdesk():
-                identificador = cls._id_da_config(pasta)
+            try:
+                pastas = cls.pastas_config_rustdesk()
+            except OSError:
+                pastas = [cls._pasta_config_rustdesk()]
+            for pasta in pastas:
+                try:
+                    identificador = cls._id_da_config(pasta)
+                except OSError:
+                    identificador = None
                 if identificador:
                     return identificador
-        raise RuntimeError(erros[-1] if erros else
-                           "Falha ao consultar o ID do RustDesk.")
+        # Erro so quando TODAS as fontes falharam (config do
+        # servico, --get-id instalado, config do usuario,
+        # --get-id embutido) -- nunca por uma pasta sem
+        # permissao sozinha.
+        raise RuntimeError(
+            "Não consegui obter o código de nenhuma fonte "
+            "(configuração do serviço, RustDesk instalado, "
+            "configuração do usuário e RustDesk embutido). "
+            + (erros[-1] if erros else
+               "Falha ao consultar o ID do RustDesk."))
 
     @staticmethod
     def validar_id(identificador):

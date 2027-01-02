@@ -68,8 +68,6 @@ if ! mv "$NOVO" "$DESTINO"; then
   rm -rf "$NOVO"
   exit 1
 fi
-rm -rf "$ANTIGO" 2>/dev/null || true
-
 criar_atalho() {
   # $1 arquivo, $2 nome, $3 executável, $4 comentário
   cat > "$1" <<EOF
@@ -97,6 +95,22 @@ if [ -d "$AREA_TRABALHO" ]; then
   cp "$APLICATIVOS/maxcast-assist-cliente.desktop" "$AREA_TRABALHO/"
 fi
 
-echo "Pronto! Atalhos criados:"
+# Confere app + atalhos ANTES de apagar a versão anterior:
+# se algo não conferiu, a antiga continua lá para voltar.
+for arquivo in "$DESTINO/MaxcastAssist-Atendente" \
+               "$DESTINO/MaxcastAssist-Cliente" \
+               "$DESTINO/rustdesk/rustdesk" \
+               "$APLICATIVOS/maxcast-assist-atendente.desktop" \
+               "$APLICATIVOS/maxcast-assist-cliente.desktop"; do
+  if [ ! -e "$arquivo" ]; then
+    echo "ERRO: não conferiu: $arquivo"
+    echo "Versão anterior mantida em $ANTIGO (se existia)."
+    exit 1
+  fi
+done
+rm -rf "$ANTIGO" 2>/dev/null || true
+
+echo "Pronto! Maxcast Assist instalado e conferido em $DESTINO"
+echo "Atalhos criados e conferidos:"
 echo "  Maxcast Assist (Atendente) - equipe da Maxcast"
 echo "  Maxcast Assist (Cliente)   - mostra o código ao técnico"

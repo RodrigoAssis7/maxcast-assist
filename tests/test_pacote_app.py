@@ -405,6 +405,44 @@ class TestHostNaoAceita(unittest.TestCase):
         self.assertIn('ren "%DESTINO%"', bat)
         self.assertIn('ren "%NOVO%"', bat)
 
+    def test_instalador_windows_nunca_deixa_sem_app(self):
+        # 02/01: "nao tem app dnv" no ciclo fechar/instalar.
+        # O instalador apagava o -antigo logo no comeco (se a
+        # troca anterior tinha falhado, era o unico app), nao
+        # conferia atalhos/executaveis e dizia "Pronto!" mesmo
+        # com o PowerShell falhando.
+        bat = (RAIZ / "empacotamento"
+               / "Instalar-Maxcast-Assist.bat").read_text()
+        # Recuperacao do -antigo antes de qualquer exclusao.
+        self.assertIn("restaurando a", bat)
+        self.assertIn('set "LEGADO=', bat)
+        # Antiga so sai depois de atalhos conferidos: a
+        # exclusao do backup vem depois de criar_atalhos.
+        self.assertLess(bat.index("call :criar_atalhos"),
+                        bat.index('rmdir /s /q "%ANTIGO%"'))
+        self.assertNotIn('if exist "%ANTIGO%" rmdir /s /q '
+                         '"%ANTIGO%"\nif exist "%NOVO%"', bat)
+        # Atalhos conferidos de verdade, com erro propagado.
+        self.assertIn("Atalho OK:", bat)
+        self.assertIn("ErrorActionPreference='Stop'", bat)
+        self.assertIn("atalho nao foi criado", bat)
+        # Falha no meio restaura/mantem a anterior e abre o
+        # Cliente dela, saindo com erro claro.
+        self.assertIn("falha_troca_restaura", bat)
+        self.assertIn("versao anterior foi mantida", bat)
+        self.assertIn('start "" "%ALVO%\\MaxcastAssist-Cliente.exe"',
+                      bat)
+        # Sucesso abre o Cliente e aponta a pasta instalada.
+        self.assertIn("instalado e conferido", bat)
+        self.assertIn('start "" "%DESTINO%\\MaxcastAssist-Cliente.exe"',
+                      bat)
+        # Instalador dentro da pasta instalada nao troca a
+        # propria pasta (matava o .bat no meio).
+        self.assertIn("ja_instalado", bat)
+        # Fecha so o Maxcast da pasta instalada, sem apagar
+        # atalho e sem tocar no servico RustDesk.
+        self.assertIn("CloseMainWindow", bat)
+
     def test_aceite_grava_config_usuario_e_servico(self):
         from unittest.mock import patch
         from app.client.rustdesk import RustDesk
@@ -503,6 +541,65 @@ class TestServicoWindowsCodigo(unittest.TestCase):
         # Codigo nao e escondido: aviso claro na tela.
         self.assertIn("administrador", RustDesk.aviso_host)
         RustDesk.aviso_host = None
+
+    def test_config_servico_sem_permissao_nao_derruba_codigo(self):
+        # Print Windows head 48a6720: Cliente "Indisponivel",
+        # [WinError 5] em ServiceProfiles\LocalService\...
+        # Roaming. is_dir() sem admin levantava e escapava.
+        from unittest.mock import patch
+        from pathlib import Path as _P
+        from app.client.rustdesk import RustDesk
+        original = _P.is_dir
+
+        def is_dir_sem_permissao(self):
+            if "ServiceProfiles" in str(self):
+                raise PermissionError(
+                    5, "Acesso negado", str(self))
+            return original(self)
+
+        with TemporaryDirectory() as tmp:
+            usuario = Path(tmp) / "usuario"
+            usuario.mkdir()
+            with patch("app.client.rustdesk.eh_windows",
+                       return_value=True), \
+                    patch.object(
+                        RustDesk, "_pasta_config_rustdesk",
+                        return_value=usuario), \
+                    patch.object(_P, "is_dir",
+                                 is_dir_sem_permissao), \
+                    patch.object(
+                        RustDesk, "servico_windows_estado",
+                        return_value="RUNNING"), \
+                    patch.object(RustDesk, "host_rodando",
+                                 return_value=True), \
+                    patch.object(RustDesk, "processos_rustdesk",
+                                 return_value=[]):
+                # Pasta do servico indisponivel, sem levantar.
+                self.assertEqual(
+                    RustDesk.pastas_config_rustdesk(), [usuario])
+                # Diagnostico e aceite tambem nao levantam.
+                self.assertIn("config=",
+                              RustDesk.diagnostico_host())
+                RustDesk.preparar_aceite_detalhado()
+            # Codigo segue para as outras fontes: config do
+            # usuario / --get-id embutido, sem admin.
+            (usuario / "RustDesk.toml").write_text(
+                "id = '333333333'\n")
+            with patch("app.client.rustdesk.eh_windows",
+                       return_value=True), \
+                    patch.object(
+                        RustDesk, "servico_windows_estado",
+                        return_value="RUNNING"), \
+                    patch.object(
+                        RustDesk, "_pasta_config_rustdesk",
+                        return_value=usuario), \
+                    patch.object(_P, "is_dir",
+                                 is_dir_sem_permissao), \
+                    patch.object(
+                        RustDesk, "garantir_permissao_execucao",
+                        return_value=True):
+                self.assertEqual(RustDesk.obter_id(),
+                                 "333333333")
 
     def test_instalador_windows_respeita_servico(self):
         bat = (RAIZ / "empacotamento"

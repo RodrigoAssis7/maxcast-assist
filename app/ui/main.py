@@ -191,6 +191,13 @@ class MainWindow(QMainWindow):
         self.gerenciador_janela = (
             gerenciador_janela or GerenciadorJanelaRemota()
         )
+        # Modo do encaixe Linux vem da configuracao (sobreposto
+        # por padrao; reparent so se ele trocar no JSON/env).
+        try:
+            self.gerenciador_janela.modo_linux = getattr(
+                self.config, "modo_encaixe_linux", "sobreposto")
+        except Exception:
+            pass
         self.servidor_ipc = None
         self.consulta_id_thread = None
         self.id_local_consultado = False
@@ -1689,6 +1696,9 @@ class MainWindow(QMainWindow):
             f"(janela {getattr(janela, 'window_id', None)})"
         )
         pagina.mostrar_encaixe(container)
+        # Overlay encaixado em segundo plano nao aparece sobre
+        # outra aba: sincroniza visibilidade ja.
+        self._sincronizar_overlays()
         self._atualizar_subtitulo_sessao(connection_id)
         pagina.definir_pode_encerrar(True)
         self.gerenciador_janela.redimensionar(
@@ -1788,6 +1798,10 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, evento):
         super().changeEvent(evento)
+        if evento.type() == QEvent.Type.WindowStateChange:
+            # Minimizar/restaurar: overlay acompanha na hora
+            # (o tick de 250ms tambem confere).
+            QTimer.singleShot(0, self._sincronizar_overlays)
         # Voltar para a janela do Maxcast (alt-tab, clique na
         # barra de título) devolve o foco à tela remota da aba
         # atual, senão o teclado fica preso no Maxcast e a
@@ -1853,6 +1867,39 @@ class MainWindow(QMainWindow):
                     f"{connection_id}:\n" + traceback.format_exc()
                 )
 
+    def _sincronizar_overlays(self):
+        """Overlay so aparece sobre a aba da sessao na tela.
+
+        Trocar de aba/tela, minimizar ou esconder na bandeja
+        esconde a janela sobreposta (sem desconectar); voltar
+        mostra de novo sobre a area, ja reposicionada. O tick de
+        250ms chama isto, entao mover/redimensionar/maximizar o
+        Maxcast e acompanhado sem evento dedicado.
+        """
+        mostrar = getattr(
+            self.gerenciador_janela, "mostrar_overlay", None)
+        if mostrar is None:
+            return
+        janela_visivel = (
+            self.isVisible() and not self.isMinimized())
+        for sessao in list(
+                getattr(self, "sessoes_ativas", {}).values()):
+            if not sessao.get("encaixada"):
+                continue
+            pagina = sessao.get("pagina")
+            janela = sessao.get("janela")
+            if pagina is None or janela is None:
+                continue
+            na_tela = bool(
+                janela_visivel
+                and (not hasattr(self, "pages")
+                     or self.pages.currentWidget() is pagina))
+            try:
+                mostrar(
+                    janela, pagina.area_encaixe, na_tela)
+            except Exception:
+                pass
+
     def _reaplicar_geometrias_encaixadas(self):
         """Timer rapido (250ms): tela encaixada = area inteira.
 
@@ -1863,16 +1910,16 @@ class MainWindow(QMainWindow):
         exato e no-op silencioso, entao 250ms nao gera expose
         nem relayout quando ja esta no tamanho cheio.
         """
+        self._sincronizar_overlays()
         for connection_id, sessao in list(
             getattr(self, "sessoes_ativas", {}).items()
         ):
             if sessao.get("encaixada"):
                 self._redimensionar_sessao(connection_id)
-                # Foco por sondagem, sem grab: ponteiro sobre a
-                # tela encaixada da aba atual + foco preso num
-                # ancestral do Maxcast = devolve o foco X a
-                # filha. Nenhum evento de mouse e interceptado
-                # (grab matava o mouse, video 01/01).
+                # Foco por sondagem, sem grab: se o tecnico esta
+                # clicando dentro da tela encaixada da aba atual,
+                # devolve o foco X a filha. Nenhum evento de
+                # mouse e interceptado (grab matava o mouse).
                 pagina = sessao.get("pagina")
                 if (
                     pagina is not None
@@ -1885,7 +1932,7 @@ class MainWindow(QMainWindow):
                     try:
                         focar = getattr(
                             self.gerenciador_janela,
-                            "focar_se_ponteiro_dentro", None)
+                            "focar_se_clique_na_filha", None)
                         if focar is not None:
                             focar(
                                 sessao["janela"],
@@ -1993,6 +2040,7 @@ class MainWindow(QMainWindow):
         ):
             event.ignore()
             self.hide()
+            self._sincronizar_overlays()
             if not self._avisou_bandeja:
                 self._avisou_bandeja = True
                 self.icone_bandeja.showMessage(
@@ -2518,6 +2566,7 @@ class MainWindow(QMainWindow):
         if pagina is None:
             return
         self.pages.setCurrentWidget(pagina)
+        self._sincronizar_overlays()
         nome = sessao["nome"] or "Cliente sem nome"
         self.page_title.setText(nome)
         self._atualizar_subtitulo_sessao(connection_id)
@@ -2939,6 +2988,7 @@ class MainWindow(QMainWindow):
         self.showMaximized()
         self.raise_()
         self.activateWindow()
+        self._sincronizar_overlays()
 
     def _sair(self):
         self._saindo = True
@@ -3195,6 +3245,7 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        self._sincronizar_overlays()
         if hasattr(self, "barra_sessoes"):
             # Tela principal: nenhuma aba de sessão destacada.
             # As sessões continuam ativas nas abas.

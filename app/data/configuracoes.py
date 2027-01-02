@@ -79,6 +79,10 @@ PADROES = {
     # para a janela separada do RustDesk quando o encaixe não é
     # possível). Desligar volta ao comportamento anterior.
     "conexoes_dentro_app": True,
+    # Linux: "sobreposto" (janela gerenciada sobre a aba, padrao)
+    # ou "reparent" (encaixe antigo, desligado por padrao porque
+    # congelava pintura/mouse no teste real).
+    "modo_encaixe_linux": "sobreposto",
     "iniciar_com_sistema": False,
     "minimizar_para_bandeja": True,
     # Preferências do aplicativo do cliente (telas limitadas). O tema
@@ -195,6 +199,8 @@ class Configuracoes:
             return valor in TEMAS_VALIDOS
         if chave == "cliente_tamanho_texto":
             return valor in TAMANHOS_TEXTO_CLIENTE
+        if chave == "modo_encaixe_linux":
+            return valor in ("sobreposto", "reparent")
         if chave in ("rustdesk_bin", "tecnico"):
             return isinstance(valor, str)
         if chave == "retencao_historico":

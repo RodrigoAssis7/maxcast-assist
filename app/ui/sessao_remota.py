@@ -281,6 +281,7 @@ class PaginaSessaoRemota(QWidget):
             "A janela desta sessão ainda não foi localizada."
         )
         self.pilha.setCurrentWidget(self.fallback)
+        self.rodape_label.setVisible(True)
         self.rodape_label.setText(
             "Aguardando autorização do cliente e a abertura da "
             "tela dele."
@@ -299,15 +300,17 @@ class PaginaSessaoRemota(QWidget):
         self.estado = "encaixada"
         self.botao_liberar.setVisible(True)
         self.pilha.setCurrentWidget(self.area_encaixe)
-        # Janela ja ocupa a area inteira (geometria exata no
-        # log). Se mesmo assim sobrar margem preta/corte, e o
-        # modo de escala interno do RustDesk: orientar sem
-        # prometer o que so ele/fork resolve.
-        self.rodape_label.setText(
-            "Conectado - tela dentro do app. Margem preta ou "
-            "corte? Na barra do RustDesk, troque o modo de "
-            "exibicao para ajustar/escalar a tela remota. Se "
-            "travar, clique em Janela separada."
+        # Tela remota usa o maximo vertical da aba: rodape
+        # some enquanto encaixada (cada linha conta contra o
+        # corte inferior relatado). A orientacao de escala
+        # fica no tooltip do botao Janela separada.
+        self.rodape_label.setVisible(False)
+        self.botao_liberar.setToolTip(
+            "Abrir a tela em janela separada sem encerrar a "
+            "conexao (use se a imagem travar/congelar). "
+            "Margem preta ou corte dentro do encaixe? Na "
+            "barra do RustDesk, troque o modo de exibicao "
+            "para ajustar/escalar a tela remota."
         )
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):
@@ -324,6 +327,7 @@ class PaginaSessaoRemota(QWidget):
             "A janela desta sessão ainda não foi localizada."
         )
         self.pilha.setCurrentWidget(self.fallback)
+        self.rodape_label.setVisible(True)
         self.rodape_label.setText(
             "Clique numa aba para trocar de cliente — nenhuma "
             "conexão é encerrada."

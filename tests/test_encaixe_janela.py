@@ -375,31 +375,62 @@ class TestFoto0101GeometriaMouseSaude(unittest.TestCase):
         self.assertIsNone(saudavel)
         self.assertIn("ancestral oculto", motivo)
 
-    def test_vigia_clique_assincrono_e_recriavel(self):
-        import time
+    def test_sem_grab_de_clique_na_filha(self):
+        # Video real 01/01: encaixe automatico funcionou, mas
+        # o mouse ficou morto dentro. O grab passivo do vigia
+        # vira grab ativo no aperto e o soltar/movimento nao
+        # chegam normalmente a filha: clique nunca completa.
+        # Agora nenhum grab e instalado.
         gerenciador = GerenciadorJanelaRemota()
         lib = LibX11Fake()
-        lib.XCloseDisplay = lambda display: None
-        lib.XPending = lambda display: 0
         grabs = []
         lib.XGrabButton = lambda *args: grabs.append(args)
-        lib.XUngrabButton = lambda *args: grabs.append(("ungrab",) + args)
-        lib.XSelectInput = lambda *args: None
         gerenciador._abrir_display = lambda: (lib, 1)
         gerenciador._vigiar_cliques_x11(555)
-        time.sleep(0.1)
-        # owner_events=True e GrabModeAsync: clique nunca fica
-        # congelado esperando replay do vigia.
-        self.assertTrue(grabs)
-        self.assertEqual(grabs[0][4], True)
-        self.assertEqual(grabs[0][6], 1)
         gerenciador._parar_vigia_cliques_x11(555)
-        # Re-encaixar logo apos liberar cria vigia novo.
-        gerenciador._vigiar_cliques_x11(555)
-        time.sleep(0.1)
-        self.assertIn(555, gerenciador._vigias_clique)
-        gerenciador._parar_vigia_cliques_x11(555)
-        time.sleep(0.15)
+        self.assertEqual(grabs, [])
+        self.assertNotIn(555, gerenciador._vigias_clique)
+
+    def test_foco_por_sondagem_sem_interceptar_mouse(self):
+        gerenciador = GerenciadorJanelaRemota(
+            env={"XDG_SESSION_TYPE": "x11"})
+        lib = LibX11Fake()
+        lib.XCloseDisplay = lambda display: None
+        def query_pointer(display, janela, raiz, filha, rx, ry,
+                          jx, jy, mascara):
+            jx._obj.value = 100
+            jy._obj.value = 50
+            mascara._obj.value = 1 << 8  # Button1 apertado
+            return 1
+        lib.XQueryPointer = query_pointer
+        gerenciador._abrir_display = lambda: (lib, 1)
+        gerenciador._atributos_x11 = lambda *_a: {
+            "largura": 800, "altura": 600, "map_state": 2}
+        gerenciador._foco_atual_x11 = lambda *_a: 999
+        ativacoes = []
+        gerenciador._ativar_janela_x11 = (
+            lambda *a, **k: ativacoes.append(a) or True)
+        focou = gerenciador.focar_se_clique_na_filha(
+            JanelaRemota(555, 10, "rustdesk", "rustdesk"))
+        self.assertTrue(focou)
+        self.assertEqual(len(ativacoes), 1)
+        # Sem botao apertado, nao mexe no foco.
+        lib.XQueryPointer = lambda *a: (
+            a[8]._obj.__setattr__("value", 0) or 1)
+        self.assertFalse(gerenciador.focar_se_clique_na_filha(
+            JanelaRemota(555, 10, "rustdesk", "rustdesk")))
+
+    def test_rodape_some_encaixada_para_tela_inteira(self):
+        from PySide6.QtWidgets import QApplication
+        from app.ui.sessao_remota import PaginaSessaoRemota
+        app = QApplication.instance() or QApplication([])
+        pagina = PaginaSessaoRemota("teste", nome="Cliente")
+        pagina.mostrar_encaixe(None)
+        self.assertTrue(pagina.rodape_label.isHidden())
+        pagina.mostrar_separada("separada", pode_trazer=True)
+        self.assertFalse(pagina.rodape_label.isHidden())
+        pagina.deleteLater()
+        app.processEvents()
 
 class TestCrashTentarEncaixar0101(unittest.TestCase):
     def test_toda_funcao_x_chamada_tem_assinatura(self):

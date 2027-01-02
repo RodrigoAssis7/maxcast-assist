@@ -1868,6 +1868,30 @@ class MainWindow(QMainWindow):
         ):
             if sessao.get("encaixada"):
                 self._redimensionar_sessao(connection_id)
+                # Foco por sondagem, sem grab: se o tecnico esta
+                # clicando dentro da tela encaixada da aba atual,
+                # devolve o foco X a filha. Nenhum evento de
+                # mouse e interceptado (grab matava o mouse).
+                pagina = sessao.get("pagina")
+                if (
+                    pagina is not None
+                    and sessao.get("janela") is not None
+                    and (
+                        not hasattr(self, "pages")
+                        or self.pages.currentWidget() is pagina
+                    )
+                ):
+                    try:
+                        focar = getattr(
+                            self.gerenciador_janela,
+                            "focar_se_clique_na_filha", None)
+                        if focar is not None:
+                            focar(
+                                sessao["janela"],
+                                pagina.area_encaixe,
+                            )
+                    except Exception:
+                        pass
 
     def _verificar_janelas_sessoes(self):
         # Janela conhecida que sumiu = sessão encerrada do outro

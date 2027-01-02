@@ -735,36 +735,32 @@ class GerenciadorJanelaRemota:
             return conhecida
         return proporcao
 
+    # Reserva inferior minima (foto 02/01): a barra de
+    # tarefas do outro PC ficava cortada encostada no fundo
+    # da aba. So isso de altura sai; nada de encolher a
+    # janela inteira.
+    RESERVA_INFERIOR_OVERLAY = 48
+
     @classmethod
     def _retangulo_overlay_area(cls, area, proporcao=None):
-        """Retangulo da tela remota dentro da area, sem corte.
+        """Retangulo da tela remota: grande, quase ponta a ponta.
 
-        Foto urgente 02/01: janela na largura total da aba,
-        proporcao do cliente diferente da aba, parte
-        inferior cortada (sem barra de tarefas remota) --
-        o bloqueio do teste com o outro PC. Prioridade:
-        tela INTEIRA visivel. Encaixa a proporcao real do
-        cliente dentro da area (altura manda quando o
-        cliente e mais estreito que a aba), centrado; a
-        sobra lateral e fundo azul-marinho do Maxcast, nao
-        margem cinza do RustDesk. Preencher ponta a ponta
-        esticando segue no fork (patch), sem cortar nunca.
+        Foto 02/01 ("agora voce quebrou"): encaixar pela
+        proporcao detectada encolheu a janela e centrou no
+        meio da aba com sobra azul-marinho enorme -- a
+        proporcao vinha do tamanho salvo da janela inicial
+        do RustDesk, nao da tela do cliente. Desfeito: a
+        janela volta a ocupar a largura inteira da area,
+        ancorada no topo, como na foto aprovada, e so a
+        altura perde a reserva inferior minima para a barra
+        de tarefas remota caber visivel sem corte. A
+        proporcao segue detectada so para log/diagnostico,
+        nunca para dimensionar.
         """
         x, y, largura, altura = cls._retangulo_global_area(area)
-        # Reserva inferior: foto 02/01, barra de tarefas do
-        # outro PC cortada embaixo. A imagem remota passa a
-        # caber acima dessa reserva, nunca encostada no
-        # fundo da aba onde o corte comia o rodapé remoto.
-        altura = max(altura - 48, 240)
-        if not proporcao or proporcao <= 0:
-            return (x, y, largura, altura)
-        largura_cabe = int(altura * proporcao)
-        if largura_cabe <= largura:
-            return (x + (largura - largura_cabe) // 2, y,
-                    max(largura_cabe, 320), altura)
-        altura_cabe = int(largura / proporcao)
-        return (x, y + (altura - altura_cabe) // 2,
-                largura, max(altura_cabe, 240))
+        altura = max(
+            altura - cls.RESERVA_INFERIOR_OVERLAY, 240)
+        return (x, y, largura, altura)
 
     @classmethod
     def _preenchimento_area(cls, retangulo, proporcao):

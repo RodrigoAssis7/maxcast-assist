@@ -8,6 +8,15 @@ from app.client.rustdesk import RustDesk
 
 class TestRustDesk(unittest.TestCase):
 
+    def setUp(self):
+        # conectar() grava a escala adaptativa no peer; nos testes
+        # de subprocess isso e dublê (nunca toca na config real).
+        patcher = patch.object(
+            RustDesk, "preparar_escala_adaptativa",
+            return_value=True)
+        self.mock_escala = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("app.client.rustdesk.subprocess.run")
     def test_obter_id(self, mock_run):
         mock_run.return_value = MagicMock(
@@ -193,6 +202,13 @@ if __name__ == "__main__":
 
 
 class TestVariavelIPCNoFilho(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(
+            RustDesk, "preparar_escala_adaptativa",
+            return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_socket_ipc_chega_ao_processo_filho_linux(self):
         # Prova real: ambiente do conectar carrega
         # MAXCAST_ASSIST_SOCKET e um filho de verdade o recebe.
@@ -220,3 +236,76 @@ class TestVariavelIPCNoFilho(unittest.TestCase):
                 env=ambiente, capture_output=True, text=True,
                 timeout=10)
             self.assertEqual(saida.stdout.strip(), caminho)
+
+
+class TestEscalaAdaptativa(unittest.TestCase):
+    """Tela remota cortada dentro da aba (video 01/01).
+
+    O padrao do RustDesk e view_style=original (imagem na
+    resolucao remota, cortada numa area menor). Antes de
+    conectar, o Maxcast grava adaptive no peers/<id>.toml.
+    """
+
+    def test_cria_peer_novo_adaptive(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as pasta:
+            self.assertTrue(RustDesk.preparar_escala_adaptativa(
+                "123456789", diretorio_config=pasta))
+            arquivo = Path(pasta) / "peers" / "123456789.toml"
+            self.assertEqual(
+                arquivo.read_text(encoding="utf-8"),
+                'view_style = "adaptive"\n')
+
+    def test_troca_original_preservando_resto(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as pasta:
+            peers = Path(pasta) / "peers"
+            peers.mkdir(parents=True)
+            arquivo = peers / "123456789.toml"
+            arquivo.write_text(
+                'password = [1, 2, 3]\n'
+                'view_style = "original"\n'
+                'size = [0, 0, 1920, 1080]\n'
+                '\n[options]\n'
+                'view_style = "original"\n',
+                encoding="utf-8")
+            self.assertTrue(RustDesk.preparar_escala_adaptativa(
+                "123456789", diretorio_config=pasta))
+            conteudo = arquivo.read_text(encoding="utf-8")
+            self.assertIn('password = [1, 2, 3]', conteudo)
+            self.assertIn('size = [0, 0, 1920, 1080]', conteudo)
+            topo = conteudo.split("[options]")[0]
+            self.assertIn('view_style = "adaptive"', topo)
+            self.assertNotIn('"original"', topo)
+            # A chave dentro de [options] nao e a de topo: intacta.
+            self.assertIn(
+                '[options]\nview_style = "original"', conteudo)
+
+    def test_insere_antes_da_primeira_tabela(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as pasta:
+            peers = Path(pasta) / "peers"
+            peers.mkdir(parents=True)
+            arquivo = peers / "123456789.toml"
+            arquivo.write_text(
+                '[info]\nplatform = "Windows"\n',
+                encoding="utf-8")
+            self.assertTrue(RustDesk.preparar_escala_adaptativa(
+                "123456789", diretorio_config=pasta))
+            linhas = arquivo.read_text(
+                encoding="utf-8").splitlines()
+            self.assertEqual(
+                linhas[0], 'view_style = "adaptive"')
+            self.assertIn('[info]', linhas)
+
+    def test_conectar_prepara_escala_antes_do_connect(self):
+        ordem = []
+        with patch.object(
+                RustDesk, "preparar_escala_adaptativa",
+                side_effect=lambda _id: ordem.append("escala")), \
+                patch("app.client.rustdesk.subprocess.Popen",
+                      side_effect=lambda *a, **k: (
+                          ordem.append("connect"),
+                          MagicMock(pid=1))[1]):
+            RustDesk.conectar("123456789")
+        self.assertEqual(ordem, ["escala", "connect"])

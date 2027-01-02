@@ -302,15 +302,13 @@ class PaginaSessaoRemota(QWidget):
         self.pilha.setCurrentWidget(self.area_encaixe)
         # Tela remota usa o maximo vertical da aba: rodape
         # some enquanto encaixada (cada linha conta contra o
-        # corte inferior relatado). A orientacao de escala
-        # fica no tooltip do botao Janela separada.
+        # corte inferior relatado). A escala adaptativa do
+        # RustDesk e gravada no peer antes de conectar, entao
+        # a tela inteira cabe aqui sem ajuste manual.
         self.rodape_label.setVisible(False)
         self.botao_liberar.setToolTip(
             "Abrir a tela em janela separada sem encerrar a "
-            "conexao (use se a imagem travar/congelar). "
-            "Margem preta ou corte dentro do encaixe? Na "
-            "barra do RustDesk, troque o modo de exibicao "
-            "para ajustar/escalar a tela remota."
+            "conexao (use se a imagem travar/congelar)."
         )
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):

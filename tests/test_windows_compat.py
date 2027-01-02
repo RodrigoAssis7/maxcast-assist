@@ -25,6 +25,7 @@ from app.client.janela_remota import (
 from app.client.plataforma import (
     ambiente_rustdesk,
     caminho_rustdesk_padrao,
+    diretorio_config_rustdesk,
     diretorio_dados_padrao,
     diretorio_trabalho_rustdesk,
     opcoes_processo_desanexado,
@@ -409,3 +410,26 @@ class TestJanelaWindows(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDiretorioConfigRustDesk(unittest.TestCase):
+    def test_linux_xdg(self):
+        pasta = diretorio_config_rustdesk(
+            env={"XDG_CONFIG_HOME": "/home/tecnico/.config"},
+            sistema="linux", home="/home/tecnico")
+        self.assertEqual(
+            str(pasta), "/home/tecnico/.config/rustdesk")
+
+    def test_windows_appdata(self):
+        pasta = diretorio_config_rustdesk(
+            env={"APPDATA": r"C:\Users\tecnico\AppData\Roaming"},
+            sistema="win32", home=r"C:\Users\tecnico")
+        self.assertTrue(
+            str(pasta).endswith(r"RustDesk\config")
+            or str(pasta).endswith("RustDesk/config"))
+
+    def test_env_forca_caminho(self):
+        pasta = diretorio_config_rustdesk(
+            env={"MAXCAST_RUSTDESK_CONFIG_DIR": "/tmp/rd-config"},
+            sistema="linux", home="/home/tecnico")
+        self.assertEqual(str(pasta), "/tmp/rd-config")

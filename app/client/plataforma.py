@@ -33,6 +33,34 @@ def diretorio_dados_padrao(env=None, sistema=None, home=None):
     return raiz / "maxcast-assist"
 
 
+def diretorio_config_rustdesk(env=None, sistema=None, home=None):
+    """Pasta de configuração do RustDesk (peers/*.toml).
+
+    Linux: ``$XDG_CONFIG_HOME/rustdesk`` (ou ``~/.config/rustdesk``);
+    se uma instalação antiga já usa ``RustDesk`` com maiúsculas,
+    essa pasta existente vence. Windows:
+    ``%APPDATA%\\RustDesk\\config``. ``MAXCAST_RUSTDESK_CONFIG_DIR``
+    força o caminho (testes e instalações fora do padrão).
+    """
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else Path(home)
+    forcado = str(
+        env.get("MAXCAST_RUSTDESK_CONFIG_DIR") or "").strip()
+    if forcado:
+        return Path(forcado).expanduser()
+    if eh_windows(sistema):
+        base = str(env.get("APPDATA") or "").strip()
+        raiz = Path(base) if base else home / "AppData" / "Roaming"
+        return raiz / "RustDesk" / "config"
+    base = str(env.get("XDG_CONFIG_HOME") or "").strip()
+    raiz = Path(base) if base else home / ".config"
+    padrao = raiz / "rustdesk"
+    alternativo = raiz / "RustDesk"
+    if alternativo.is_dir() and not padrao.is_dir():
+        return alternativo
+    return padrao
+
+
 def _candidatos_rustdesk_windows(env, home):
     candidatos = []
     # Fork compilado na máquina de desenvolvimento (mesma

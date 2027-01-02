@@ -1868,10 +1868,11 @@ class MainWindow(QMainWindow):
         ):
             if sessao.get("encaixada"):
                 self._redimensionar_sessao(connection_id)
-                # Foco por sondagem, sem grab: se o tecnico esta
-                # clicando dentro da tela encaixada da aba atual,
-                # devolve o foco X a filha. Nenhum evento de
-                # mouse e interceptado (grab matava o mouse).
+                # Foco por sondagem, sem grab: ponteiro sobre a
+                # tela encaixada da aba atual + foco preso num
+                # ancestral do Maxcast = devolve o foco X a
+                # filha. Nenhum evento de mouse e interceptado
+                # (grab matava o mouse, video 01/01).
                 pagina = sessao.get("pagina")
                 if (
                     pagina is not None
@@ -1884,7 +1885,7 @@ class MainWindow(QMainWindow):
                     try:
                         focar = getattr(
                             self.gerenciador_janela,
-                            "focar_se_clique_na_filha", None)
+                            "focar_se_ponteiro_dentro", None)
                         if focar is not None:
                             focar(
                                 sessao["janela"],

@@ -17,7 +17,6 @@ import platform
 import re
 import shutil
 import subprocess
-import threading
 from dataclasses import dataclass
 
 from app.client.log_diagnostico import registrar as _log
@@ -433,11 +432,6 @@ class GerenciadorJanelaRemota:
         self._env = env
         self._sistema = sistema
         self._erro_handler = None
-        # janela_id -> {"parar": Event, "thread": Thread}; o
-        # ciclo de vida importa: depois de liberar e re-encaixar,
-        # um vigia antigo ainda bloqueado nao pode impedir o novo
-        # (era uma causa provavel do mouse morto no re-encaixe).
-        self._vigias_clique = {}
         # Windows: estado original de cada janela encaixada
         # (estilo, estilo estendido, pai, retângulo), para
         # liberar devolvendo a janela como ela era.
@@ -687,17 +681,6 @@ class GerenciadorJanelaRemota:
                 f"encaixe X11 ok: janela {janela.window_id} "
                 f"dentro da área {area_id} ({largura}x{altura})"
             )
-            try:
-                self._vigiar_cliques_x11(int(janela.window_id))
-            except Exception:
-                # Vigia e acessorio (foco no clique): falhar aqui
-                # nao pode derrubar app nem desfazer o encaixe.
-                import traceback
-
-                _log(
-                    "vigia de cliques nao iniciou:\n"
-                    + traceback.format_exc()
-                )
             return None
         if ambiente == "windows":
             self._encaixar_windows(janela, area)
@@ -708,8 +691,6 @@ class GerenciadorJanelaRemota:
 
     def liberar(self, janela):
         """Devolve a janela para a área de trabalho (desencaixa)."""
-        if janela is not None:
-            self._parar_vigia_cliques_x11(int(janela.window_id))
         try:
             if self.ambiente() == "x11":
                 self._liberar_x11(janela)
@@ -815,6 +796,79 @@ class GerenciadorJanelaRemota:
         except Exception:
             return False
         return False
+
+    def focar_se_ponteiro_dentro(self, janela, area=None):
+        """Devolve o foco à filha se o ponteiro está sobre ela.
+
+        Substitui o antigo vigia de cliques com XGrabButton: o
+        grab passivo na janela do RustDesk roubava o clique da
+        view do Flutter (provado em Xvfb: ButtonPress/Release e
+        o arrasto iam para o vigia, nunca para a view) — era o
+        mouse morto dentro do encaixe (vídeo 01/01). Sem grab,
+        clique/movimento chegam direto ao RustDesk; o teclado é
+        resolvido aqui, por consulta (timer de geometria, 250ms):
+        ponteiro dentro da filha + foco preso num ancestral
+        (área/topo do Maxcast) = ativa a filha uma vez. Foco em
+        outro aplicativo nunca é roubado.
+        """
+        if janela is None or self.ambiente() != "x11":
+            return False
+        try:
+            lib, display = self._abrir_display()
+            try:
+                janela_id = int(janela.window_id)
+                foco = self._foco_atual_x11(lib, display)
+                if foco == janela_id:
+                    return False
+                ancestrais = self._ancestrais_x11(
+                    lib, display, janela_id)
+                area_id = (
+                    int(area.winId()) if area is not None
+                    else (ancestrais[0] if ancestrais else None)
+                )
+                # 0=None, 1=PointerRoot: foco orfao, pode assumir.
+                if foco not in (0, 1) and foco not in ancestrais:
+                    return False
+                atributos = self._atributos_x11(
+                    lib, display, janela_id)
+                if not atributos or atributos.get("map_state") != 2:
+                    return False
+                if not self._ponteiro_dentro_x11(
+                        lib, display, janela_id,
+                        atributos["largura"], atributos["altura"]):
+                    return False
+                return self._ativar_janela_x11(
+                    lib, display, janela_id, area_id=area_id)
+            finally:
+                lib.XCloseDisplay(display)
+        except Exception:
+            return False
+
+    # Nome usado pelo commit da7e86d (mesma sondagem).
+    focar_se_clique_na_filha = focar_se_ponteiro_dentro
+
+    def _ponteiro_dentro_x11(self, lib, display, janela_id,
+                             largura, altura):
+        import ctypes
+
+        raiz = ctypes.c_ulong()
+        filha = ctypes.c_ulong()
+        raiz_x = ctypes.c_int()
+        raiz_y = ctypes.c_int()
+        win_x = ctypes.c_int()
+        win_y = ctypes.c_int()
+        mascara = ctypes.c_uint()
+        ok = lib.XQueryPointer(
+            display, int(janela_id), ctypes.byref(raiz),
+            ctypes.byref(filha), ctypes.byref(raiz_x),
+            ctypes.byref(raiz_y), ctypes.byref(win_x),
+            ctypes.byref(win_y), ctypes.byref(mascara),
+        )
+        return bool(
+            ok
+            and 0 <= win_x.value < int(largura)
+            and 0 <= win_y.value < int(altura)
+        )
 
     def trazer_para_frente(self, janela):
         if janela is None:
@@ -932,8 +986,6 @@ class GerenciadorJanelaRemota:
             ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
         ]
         lib.XSync.argtypes = [void_p, ctypes.c_int]
-        lib.XSelectInput.argtypes = [void_p, ulong, ctypes.c_long]
-        lib.XNextEvent.argtypes = [void_p, void_p]
         lib.XGetInputFocus.argtypes = [
             void_p, ctypes.POINTER(ulong),
             ctypes.POINTER(ctypes.c_int),
@@ -946,26 +998,10 @@ class GerenciadorJanelaRemota:
             ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_uint),
         ]
-        lib.XQueryPointer.restype = ctypes.c_int
-        lib.XGrabButton.argtypes = [
-            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
-            ctypes.c_int, ctypes.c_uint, ctypes.c_int,
-            ctypes.c_int, ulong, ulong,
-        ]
-        lib.XAllowEvents.argtypes = [void_p, ctypes.c_int, ulong]
         # TODA funcao chamada precisa de assinatura: sem argtypes
         # o ctypes passa o Display* (int Python) como c_int de 32
-        # bits, truncando o ponteiro de 64 bits. XPending e
-        # XUngrabButton entraram sem assinatura no vigia de
-        # cliques assincrono (614f115): a thread do vigia chamava
-        # XPending(display_truncado) logo apos o Tentar encaixar
-        # e o processo inteiro caia (relato real 01/01 23:37).
-        lib.XPending.argtypes = [void_p]
-        lib.XPending.restype = ctypes.c_int
-        lib.XUngrabButton.argtypes = [
-            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
-        ]
-        lib.XUngrabButton.restype = ctypes.c_int
+        # bits, truncando o ponteiro de 64 bits (crash real
+        # 01/01 23:37). O teste de assinaturas confere a lista.
         lib.XSetWindowBorderWidth.argtypes = [
             void_p, ulong, ctypes.c_uint,
         ]
@@ -979,14 +1015,13 @@ class GerenciadorJanelaRemota:
             "XChangeProperty", "XRaiseWindow", "XSetInputFocus",
             "XReparentWindow", "XSendEvent", "XFlush",
             "XDeleteProperty", "XClearArea", "XSync",
-            "XSelectInput", "XNextEvent", "XGetInputFocus",
-            "XGrabButton", "XAllowEvents",
+            "XGetInputFocus", "XQueryPointer",
         ):
             getattr(lib, nome).restype = ctypes.c_int
         lib.XFree.restype = ctypes.c_int
-        # Varias threads usam Xlib (vigia de cliques + interface,
-        # displays separados): sem XInitThreads antes do primeiro
-        # uso, o Xlib nao e seguro entre threads e pode cair.
+        # O Qt e este codigo usam Xlib no mesmo processo: sem
+        # XInitThreads antes do primeiro uso, o Xlib nao e seguro
+        # entre threads e pode cair.
         if not GerenciadorJanelaRemota._xlib_threads_pronto:
             lib.XInitThreads.argtypes = []
             lib.XInitThreads.restype = ctypes.c_int
@@ -1597,113 +1632,6 @@ class GerenciadorJanelaRemota:
             lib.XSendEvent(
                 display, int(janela_id), False, 0, evento
             )
-
-    def _parar_vigia_cliques_x11(self, janela_id):
-        # Sem vigia com grab desde 02/01 (ver _vigiar_cliques_x11):
-        # so limpa registro antigo, se existir.
-        registro = self._vigias_clique.pop(int(janela_id), None)
-        if registro is not None:
-            try:
-                registro["parar"].set()
-            except Exception:
-                pass
-
-    def _vigiar_cliques_x11(self, janela_id):
-        """NAO instala grab nenhum na janela filha.
-
-        Video real 01/01 a noite: encaixe automatico apos
-        alguns segundos funcionou, mas o mouse ficou morto
-        dentro do encaixe. Suspeito principal: o grab passivo
-        de botao do vigia anterior. Ao apertar, o grab passivo
-        vira grab ativo do ponteiro com mascara so de
-        ButtonPress: movimento e o soltar do botao nao sao
-        entregues normalmente a filha, o clique nunca completa
-        no RustDesk/Flutter e o mouse parece morto, mesmo com
-        owner_events=True e GrabModeAsync.
-
-        Mouse nao precisa de foco X para chegar a filha: sem
-        grab, press/motion/release vao direto para ela. O foco
-        de teclado e devolvido por sondagem sem interceptar
-        evento nenhum (focar_se_clique_na_filha, chamada no
-        tick de 250ms da interface) e nos momentos ja
-        existentes (encaixar, trocar de aba, alt-tab, clique
-        na margem da area).
-        """
-        _log(
-            f"sem grab de clique na janela {int(janela_id)}: "
-            "mouse vai direto para a filha; foco por sondagem"
-        )
-        return None
-
-    def focar_se_clique_na_filha(self, janela, area=None):
-        """Se o usuario esta clicando dentro da filha, foca nela.
-
-        Sondagem com XQueryPointer: nao instala grab, nao
-        intercepta nem atrasa evento nenhum do mouse. So
-        observa posicao/botoes e, havendo botao apertado com
-        o ponteiro sobre a filha e foco em outra janela,
-        devolve o foco X a filha para o teclado seguinte.
-        Devolve True quando focou agora.
-        """
-        if janela is None or self.ambiente() != "x11":
-            return False
-        import ctypes
-
-        janela_id = int(janela.window_id)
-        try:
-            lib, display = self._abrir_display()
-        except Exception:
-            return False
-        try:
-            raiz_ret = ctypes.c_ulong()
-            filha_ret = ctypes.c_ulong()
-            raiz_x = ctypes.c_int()
-            raiz_y = ctypes.c_int()
-            janela_x = ctypes.c_int()
-            janela_y = ctypes.c_int()
-            mascara = ctypes.c_uint()
-            ok = lib.XQueryPointer(
-                display, janela_id, ctypes.byref(raiz_ret),
-                ctypes.byref(filha_ret), ctypes.byref(raiz_x),
-                ctypes.byref(raiz_y), ctypes.byref(janela_x),
-                ctypes.byref(janela_y), ctypes.byref(mascara),
-            )
-            if not ok:
-                return False
-            # Button1..5Mask = bits 8..12.
-            botoes = int(mascara.value) & 0x1F00
-            if not botoes:
-                return False
-            atributos = self._atributos_x11(
-                lib, display, janela_id)
-            if atributos is None:
-                return False
-            dentro = (
-                0 <= janela_x.value < atributos.get("largura", 0)
-                and 0 <= janela_y.value
-                < atributos.get("altura", 0)
-            )
-            if not dentro:
-                return False
-            if self._foco_atual_x11(lib, display) == janela_id:
-                return False
-            area_id = (
-                int(area.winId()) if area is not None else None)
-            focou = self._ativar_janela_x11(
-                lib, display, janela_id, area_id=area_id)
-            _log(
-                "clique dentro da filha detectado sem grab "
-                f"(botoes={botoes:#x} pos={janela_x.value},"
-                f"{janela_y.value}); foco devolvido: {focou}"
-            )
-            return bool(focou)
-        except Exception:
-            return False
-        finally:
-            try:
-                lib.XCloseDisplay(display)
-            except Exception:
-                pass
 
     def _enviar_take_focus_x11(self, lib, display, janela_id):
         """Envia WM_PROTOCOLS/WM_TAKE_FOCUS para a janela filha."""

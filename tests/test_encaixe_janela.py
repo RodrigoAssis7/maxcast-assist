@@ -141,12 +141,13 @@ class LibX11Fake:
         # XWindowAttributes: x,y,width,height nos primeiros ints.
         import ctypes
 
-        valores = (ctypes.c_int * 4).from_address(
+        valores = (ctypes.c_int * 64).from_address(
             ctypes.addressof(atributos)
         )
         largura, altura = getattr(self, "tamanho", (0, 0))
         valores[0], valores[1] = 0, 0
         valores[2], valores[3] = largura, altura
+        valores[23] = getattr(self, "map_state", 2)
         return 1
 
     def XFlush(self, display):
@@ -154,6 +155,7 @@ class LibX11Fake:
 
     def XSetInputFocus(self, display, janela, revert, tempo):
         self.chamadas.append("focus")
+        self.foco_atual = int(janela)
 
     def XSendEvent(self, display, janela, propagar, mascara, evento):
         self.chamadas.append(("send_event", int(janela), int(mascara)))
@@ -161,8 +163,15 @@ class LibX11Fake:
         return 1
 
     def XGetInputFocus(self, display, foco, reversao):
-        foco._obj.value = 555
+        foco._obj.value = getattr(self, "foco_atual", 555)
         reversao._obj.value = 2
+        return 1
+
+    def XQueryPointer(self, display, janela, raiz, filha,
+                      raiz_x, raiz_y, win_x, win_y, mascara):
+        x, y = getattr(self, "ponteiro", (10, 10))
+        win_x._obj.value = x
+        win_y._obj.value = y
         return 1
 
 
@@ -375,50 +384,62 @@ class TestFoto0101GeometriaMouseSaude(unittest.TestCase):
         self.assertIsNone(saudavel)
         self.assertIn("ancestral oculto", motivo)
 
-    def test_sem_grab_de_clique_na_filha(self):
-        # Video real 01/01: encaixe automatico funcionou, mas
-        # o mouse ficou morto dentro. O grab passivo do vigia
-        # vira grab ativo no aperto e o soltar/movimento nao
-        # chegam normalmente a filha: clique nunca completa.
-        # Agora nenhum grab e instalado.
-        gerenciador = GerenciadorJanelaRemota()
-        lib = LibX11Fake()
-        grabs = []
-        lib.XGrabButton = lambda *args: grabs.append(args)
-        gerenciador._abrir_display = lambda: (lib, 1)
-        gerenciador._vigiar_cliques_x11(555)
-        gerenciador._parar_vigia_cliques_x11(555)
-        self.assertEqual(grabs, [])
-        self.assertNotIn(555, gerenciador._vigias_clique)
+    def test_sem_grab_de_clique_na_janela_encaixada(self):
+        # Provado em Xvfb (01/01): XGrabButton passivo na janela
+        # do RustDesk roubava ButtonPress/Release e o arrasto da
+        # view do Flutter, mesmo assincrono com owner_events --
+        # era o mouse morto dentro do encaixe. Nada de grab.
+        fonte = Path(
+            "app/client/janela_remota.py").read_text(
+                encoding="utf-8")
+        self.assertNotIn("lib.XGrabButton(", fonte)
+        self.assertNotIn("_vigiar_cliques", fonte)
 
-    def test_foco_por_sondagem_sem_interceptar_mouse(self):
+    def _gerenciador_ponteiro(self, lib):
         gerenciador = GerenciadorJanelaRemota(
             env={"XDG_SESSION_TYPE": "x11"})
-        lib = LibX11Fake()
         lib.XCloseDisplay = lambda display: None
-        def query_pointer(display, janela, raiz, filha, rx, ry,
-                          jx, jy, mascara):
-            jx._obj.value = 100
-            jy._obj.value = 50
-            mascara._obj.value = 1 << 8  # Button1 apertado
-            return 1
-        lib.XQueryPointer = query_pointer
+        lib.pais = {555: 777, 777: 888, 888: 999}
+        lib.tamanho = (800, 600)
         gerenciador._abrir_display = lambda: (lib, 1)
-        gerenciador._atributos_x11 = lambda *_a: {
-            "largura": 800, "altura": 600, "map_state": 2}
-        gerenciador._foco_atual_x11 = lambda *_a: 999
-        ativacoes = []
-        gerenciador._ativar_janela_x11 = (
-            lambda *a, **k: ativacoes.append(a) or True)
-        focou = gerenciador.focar_se_clique_na_filha(
-            JanelaRemota(555, 10, "rustdesk", "rustdesk"))
-        self.assertTrue(focou)
-        self.assertEqual(len(ativacoes), 1)
-        # Sem botao apertado, nao mexe no foco.
-        lib.XQueryPointer = lambda *a: (
-            a[8]._obj.__setattr__("value", 0) or 1)
-        self.assertFalse(gerenciador.focar_se_clique_na_filha(
-            JanelaRemota(555, 10, "rustdesk", "rustdesk")))
+        return gerenciador
+
+    def test_foco_volta_para_filha_com_ponteiro_dentro(self):
+        lib = LibX11Fake()
+        lib.foco_atual = 888  # topo do Maxcast, nao a filha
+        lib.ponteiro = (100, 100)
+        gerenciador = self._gerenciador_ponteiro(lib)
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        self.assertTrue(
+            gerenciador.focar_se_ponteiro_dentro(janela))
+        self.assertIn("focus", lib.chamadas)
+
+    def test_sem_foco_com_ponteiro_fora_ou_outro_app(self):
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        lib = LibX11Fake()
+        lib.foco_atual = 888
+        lib.ponteiro = (900, 100)  # fora da filha (800x600)
+        gerenciador = self._gerenciador_ponteiro(lib)
+        self.assertFalse(
+            gerenciador.focar_se_ponteiro_dentro(janela))
+        self.assertNotIn("focus", lib.chamadas)
+        # Foco em outro aplicativo: nunca roubar.
+        lib2 = LibX11Fake()
+        lib2.foco_atual = 4242
+        lib2.ponteiro = (100, 100)
+        gerenciador2 = self._gerenciador_ponteiro(lib2)
+        self.assertFalse(
+            gerenciador2.focar_se_ponteiro_dentro(janela))
+        self.assertNotIn("focus", lib2.chamadas)
+        # Ja focada: nao reaplica (sem churn a cada 250ms).
+        lib3 = LibX11Fake()
+        lib3.foco_atual = 555
+        lib3.ponteiro = (100, 100)
+        gerenciador3 = self._gerenciador_ponteiro(lib3)
+        self.assertFalse(
+            gerenciador3.focar_se_ponteiro_dentro(janela))
+        self.assertNotIn("focus", lib3.chamadas)
+
 
     def test_rodape_some_encaixada_para_tela_inteira(self):
         from PySide6.QtWidgets import QApplication
@@ -432,12 +453,12 @@ class TestFoto0101GeometriaMouseSaude(unittest.TestCase):
         pagina.deleteLater()
         app.processEvents()
 
+
 class TestCrashTentarEncaixar0101(unittest.TestCase):
     def test_toda_funcao_x_chamada_tem_assinatura(self):
-        # Crash real 01/01 23:37: XPending/XUngrabButton sem
-        # argtypes truncavam o Display* de 64 bits para c_int e
-        # a thread do vigia derrubava o processo inteiro logo
-        # apos o clique em Tentar encaixar.
+        # Crash real 01/01 23:37: funcao X sem argtypes truncava
+        # o Display* de 64 bits para c_int e derrubava o processo
+        # inteiro logo apos o clique em Tentar encaixar.
         import re
         from pathlib import Path
 
@@ -448,8 +469,7 @@ class TestCrashTentarEncaixar0101(unittest.TestCase):
         assinadas = set(re.findall(
             r"lib\.(X[A-Za-z]+)\.argtypes", fonte))
         self.assertEqual(chamadas - assinadas, set())
-        self.assertIn("XPending", assinadas)
-        self.assertIn("XUngrabButton", assinadas)
+        self.assertIn("XQueryPointer", assinadas)
         self.assertIn("XInitThreads", fonte)
 
     def test_liberar_apaga_hints_min_max(self):

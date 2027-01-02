@@ -217,8 +217,11 @@ class TestGeometriaEncaixe(unittest.TestCase):
         # Janela filha exatamente no tamanho da área, em 0,0.
         self.assertIn(("moveresize", 0, 0, 1620, 590),
                       lib.chamadas)
-        # Redesenho forçado após encaixar.
-        self.assertIn(("clear", 1620, 590), lib.chamadas)
+        # Sem expose forcado: ConfigureNotify repinta; clear
+        # congelava a pintura GL/gerava fantasma.
+        self.assertFalse(any(
+            isinstance(c, tuple) and c[0] == "clear"
+            for c in lib.chamadas))
         self.assertIn("raise", lib.chamadas)
 
     def test_ajustar_geometria_confere_tamanho_real(self):
@@ -323,3 +326,60 @@ class TestCliqueTecladoEncaixe(unittest.TestCase):
         pagina.deleteLater()
         area.deleteLater()
         app.processEvents()
+
+
+class TestFoto0101GeometriaMouseSaude(unittest.TestCase):
+    def test_tamanho_fisico_usa_escala_da_area(self):
+        class Area:
+            def width(self): return 1000
+            def height(self): return 500
+            def devicePixelRatioF(self): return 1.5
+        self.assertEqual(
+            GerenciadorJanelaRemota._tamanho_fisico_area(Area()),
+            (1500, 750))
+
+    def test_saude_ancestral_oculto_nao_e_falha(self):
+        gerenciador = GerenciadorJanelaRemota(
+            env={"XDG_SESSION_TYPE": "x11"})
+        lib = LibX11Fake()
+        lib.pai = 777
+        lib.XCloseDisplay = lambda display: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        gerenciador._atributos_x11 = lambda *_a: {
+            "x": 0, "y": 0, "largura": 800, "altura": 600,
+            "map_state": 1, "override_redirect": False}
+        class Area:
+            def winId(self): return 777
+            def width(self): return 800
+            def height(self): return 600
+            def devicePixelRatioF(self): return 1.0
+        saudavel, motivo = gerenciador.saude_encaixe_detalhada(
+            JanelaRemota(555, 10, "rustdesk", "rustdesk"), Area())
+        self.assertIsNone(saudavel)
+        self.assertIn("ancestral oculto", motivo)
+
+    def test_vigia_clique_assincrono_e_recriavel(self):
+        import time
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        lib.XCloseDisplay = lambda display: None
+        lib.XPending = lambda display: 0
+        grabs = []
+        lib.XGrabButton = lambda *args: grabs.append(args)
+        lib.XUngrabButton = lambda *args: grabs.append(("ungrab",) + args)
+        lib.XSelectInput = lambda *args: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        gerenciador._vigiar_cliques_x11(555)
+        time.sleep(0.1)
+        # owner_events=True e GrabModeAsync: clique nunca fica
+        # congelado esperando replay do vigia.
+        self.assertTrue(grabs)
+        self.assertEqual(grabs[0][4], True)
+        self.assertEqual(grabs[0][6], 1)
+        gerenciador._parar_vigia_cliques_x11(555)
+        # Re-encaixar logo apos liberar cria vigia novo.
+        gerenciador._vigiar_cliques_x11(555)
+        time.sleep(0.1)
+        self.assertIn(555, gerenciador._vigias_clique)
+        gerenciador._parar_vigia_cliques_x11(555)
+        time.sleep(0.15)

@@ -430,8 +430,11 @@ class GerenciadorJanelaRemota:
         self._env = env
         self._sistema = sistema
         self._erro_handler = None
-        self._vigias_clique = set()
-        self._vigias_parar = set()
+        # janela_id -> {"parar": Event, "thread": Thread}; o
+        # ciclo de vida importa: depois de liberar e re-encaixar,
+        # um vigia antigo ainda bloqueado nao pode impedir o novo
+        # (era uma causa provavel do mouse morto no re-encaixe).
+        self._vigias_clique = {}
         # Windows: estado original de cada janela encaixada
         # (estilo, estilo estendido, pai, retângulo), para
         # liberar devolvendo a janela como ela era.
@@ -599,6 +602,29 @@ class GerenciadorJanelaRemota:
                 return candidata
         return janela
 
+    @staticmethod
+    def _tamanho_fisico_area(area):
+        """Tamanho da area em pixels fisicos da janela nativa.
+
+        QWidget.width()/height() sao logicos; X11/Win32 enxergam
+        pixels fisicos. Com escala != 100%, usar o logico deixa
+        a filha menor que a area (margens/corte na foto real).
+        """
+        razao = 1.0
+        try:
+            razao = float(area.devicePixelRatioF())
+        except Exception:
+            try:
+                razao = float(area.devicePixelRatio())
+            except Exception:
+                razao = 1.0
+        if not razao or razao <= 0:
+            razao = 1.0
+        return (
+            max(int(round(int(area.width()) * razao)), 1),
+            max(int(round(int(area.height()) * razao)), 1),
+        )
+
     # -- encaixe -----------------------------------------------------
     def preparar_encaixe(self, janela, area):
         """Encaixa `janela` em `area`.
@@ -623,8 +649,10 @@ class GerenciadorJanelaRemota:
             # Aqui o encaixe só é dado como feito depois de
             # verificar no X11 que o pai da janela é a área.
             area_id = int(area.winId())
-            largura = max(int(area.width()), 320)
-            altura = max(int(area.height()), 240)
+            largura_fisica, altura_fisica = (
+                self._tamanho_fisico_area(area))
+            largura = max(largura_fisica, 320)
+            altura = max(altura_fisica, 240)
             lib, display = self._abrir_display()
             try:
                 ok = self._reparent_x11(
@@ -659,7 +687,7 @@ class GerenciadorJanelaRemota:
     def liberar(self, janela):
         """Devolve a janela para a área de trabalho (desencaixa)."""
         if janela is not None:
-            self._vigias_parar.add(int(janela.window_id))
+            self._parar_vigia_cliques_x11(int(janela.window_id))
         try:
             if self.ambiente() == "x11":
                 self._liberar_x11(janela)
@@ -668,14 +696,16 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
 
-    def saude_encaixe(self, janela, area):
-        """True/False/None: janela ainda filha mapeada da area?
+    def saude_encaixe_detalhada(self, janela, area):
+        """(saudavel|None, motivo) sem liberar por duvida.
 
-        None = nao da para afirmar (nao libera por duvida).
-        So leitura, sem expose/redesenho forcado.
+        map_state=1 (IsUnviewable) so diz que um ancestral esta
+        oculto (outra aba, minimizado): nao e falha do encaixe.
+        So map_state=0, pai diferente ou tamanho zero afirmam
+        problema. O motivo vai para o log de cada liberacao.
         """
         if janela is None or area is None:
-            return None
+            return None, "sem janela/area para conferir"
         try:
             if self.ambiente() == "x11":
                 lib, display = self._abrir_display()
@@ -687,26 +717,44 @@ class GerenciadorJanelaRemota:
                 finally:
                     lib.XCloseDisplay(display)
                 if pai is None or atributos is None:
-                    return None
-                return bool(
-                    pai == int(area.winId())
-                    and atributos.get("map_state") == 2
-                    and atributos.get("largura", 0) > 0
-                    and atributos.get("altura", 0) > 0
-                )
+                    return None, "X11 nao respondeu pai/atributos"
+                area_id = int(area.winId())
+                largura, altura = self._tamanho_fisico_area(area)
+                detalhe = (
+                    f"pai={pai} area={area_id} "
+                    f"map_state={atributos.get('map_state')} "
+                    f"filha={atributos.get('largura')}x"
+                    f"{atributos.get('altura')}"
+                    f"+{atributos.get('x')}+{atributos.get('y')} "
+                    f"area_tamanho={largura}x{altura}")
+                if pai != area_id:
+                    return False, f"pai diferente ({detalhe})"
+                if atributos.get("map_state") == 1:
+                    return None, f"ancestral oculto ({detalhe})"
+                if atributos.get("map_state") != 2:
+                    return False, f"desmapeada ({detalhe})"
+                if (atributos.get("largura", 0) <= 0
+                        or atributos.get("altura", 0) <= 0):
+                    return False, f"tamanho zero ({detalhe})"
+                return True, detalhe
             if self.ambiente() == "windows":
                 user32 = self._user32()
                 hwnd = int(janela.window_id)
                 if not user32.IsWindow(hwnd):
-                    return False
+                    return False, "hwnd nao existe mais"
                 pai = user32.GetParent(hwnd)
-                return bool(
-                    pai == int(area.winId())
-                    and user32.IsWindowVisible(hwnd)
-                )
-        except Exception:
-            return None
-        return None
+                detalhe = f"pai={pai} area={int(area.winId())}"
+                if pai != int(area.winId()):
+                    return False, f"pai diferente ({detalhe})"
+                if not user32.IsWindowVisible(hwnd):
+                    return None, f"nao visivel ({detalhe})"
+                return True, detalhe
+        except Exception as erro:
+            return None, f"erro ao conferir: {erro!r}"
+        return None, "ambiente sem conferencia de saude"
+
+    def saude_encaixe(self, janela, area):
+        return self.saude_encaixe_detalhada(janela, area)[0]
 
     def redimensionar(self, janela, area):
         if janela is None:
@@ -715,10 +763,10 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11":
                 lib, display = self._abrir_display()
                 try:
+                    largura, altura = self._tamanho_fisico_area(area)
                     self._ajustar_geometria_x11(
                         lib, display, int(janela.window_id),
-                        max(int(area.width()), 1),
-                        max(int(area.height()), 1),
+                        largura, altura,
                     )
                 finally:
                     lib.XCloseDisplay(display)
@@ -1337,6 +1385,9 @@ class GerenciadorJanelaRemota:
             oculto = lib.XInternAtom(
                 display, b"_NET_WM_STATE_HIDDEN", False
             )
+            focado = lib.XInternAtom(
+                display, b"_NET_WM_STATE_FOCUSED", False
+            )
             estados = [
                 estado
                 for estado in self._propriedade_lista_x11(
@@ -1344,6 +1395,12 @@ class GerenciadorJanelaRemota:
                 )
                 if int(estado) != int(oculto)
             ]
+            # Filha reparentada nao e mais gerenciada pelo WM:
+            # ninguem marca focada por ela, e o GTK/Flutter pode
+            # se considerar inativo e ignorar mouse/teclado.
+            if focado and int(focado) not in (
+                    int(e) for e in estados):
+                estados.append(int(focado))
             atomo_estado = lib.XInternAtom(
                 display, b"_NET_WM_STATE", False
             )
@@ -1397,90 +1454,106 @@ class GerenciadorJanelaRemota:
             inteiros[12] = 32           # format
             longs[7] = 0                # data.l[0] timestamp
             longs[8] = int(mensagem)    # data.l[1] mensagem
-            longs[9] = 0                # data.l[2] detalhe
-            longs[10] = int(area_id or 0)  # data.l[3] embedder
-            longs[11] = 0               # data.l[4] versão
+            # XEmbed: data.l[2]=detalhe (embedder no
+            # EMBEDDED_NOTIFY), data.l[3]=versao do protocolo.
+            longs[9] = int(area_id or 0) if mensagem == 0 else 0
+            longs[10] = 0               # versao
+            longs[11] = 0
             lib.XSendEvent(
                 display, int(janela_id), False, 0, evento
             )
 
-    def _vigiar_cliques_x11(self, janela_id):
-        """Devolve o foco à filha a cada clique nela.
+    def _parar_vigia_cliques_x11(self, janela_id):
+        registro = self._vigias_clique.get(int(janela_id))
+        if registro is not None:
+            registro["parar"].set()
 
-        Clique na janela filha não passa pelo Qt (é janela de
-        outro programa), então o Maxcast não fica sabendo para
-        focar — e o gerenciador só foca a janela principal do
-        Maxcast. ButtonPressMask é exclusivo no X11 (o
-        RustDesk já selecionou na janela dele; selecionar de
-        novo dá BadAccess), então, como um GtkSocket, usamos
-        um grab passivo de botão na filha: o clique chega
-        aqui, damos foco real e devolvemos o clique para ela
-        com ReplayPointer, como se o grab não existisse.
-        Sem isso, digitar a senha dentro da aba não funciona.
+    def _vigiar_cliques_x11(self, janela_id):
+        """Foco real na filha a cada clique, sem segurar o clique.
+
+        Antes: grab passivo SINCRONO + ReplayPointer. Se o vigia
+        morria/ficava preso (liberar -> re-encaixar reutilizava o
+        registro antigo), o clique ficava congelado ou sem foco:
+        mouse inutilizavel dentro do encaixe (foto 01/01).
+        Agora o grab e assincrono com owner_events=True: o clique
+        chega ao RustDesk normalmente, aconteca o que acontecer
+        com este vigia; ele so observa o ButtonPress e devolve o
+        foco X real a filha para o teclado seguinte.
         """
         janela_id = int(janela_id)
-        if janela_id in self._vigias_clique:
-            return
-        self._vigias_clique.add(janela_id)
-        self._vigias_parar.discard(janela_id)
+        registro = self._vigias_clique.get(janela_id)
+        if registro is not None:
+            if not registro["parar"].is_set():
+                return
+            # Vigia anterior encerrando: espera ele soltar o grab
+            # antes de criar outro (senao BadAccess/conflito).
+            registro["thread"].join(timeout=1.0)
+            if self._vigias_clique.get(janela_id) is registro:
+                self._vigias_clique.pop(janela_id, None)
+        parar = threading.Event()
+        registro = {"parar": parar, "thread": None}
+        self._vigias_clique[janela_id] = registro
 
         def vigiar():
             import ctypes
+            import time
 
             try:
                 lib, display = self._abrir_display()
             except Exception:
-                self._vigias_clique.discard(janela_id)
+                if self._vigias_clique.get(janela_id) is registro:
+                    self._vigias_clique.pop(janela_id, None)
                 return
             try:
-                # StructureNotifyMask (só para saber se a
-                # janela morreu) + grab passivo de qualquer
-                # botão/modificador, síncrono para dar tempo
-                # de focar antes de devolver o clique.
                 lib.XSelectInput(display, janela_id, 1 << 17)
+                # AnyButton/AnyModifier, owner_events=True,
+                # ButtonPressMask, GrabModeAsync/Async: nunca
+                # congela o ponteiro nem depende de replay.
                 lib.XGrabButton(
-                    display, 0, 1 << 15, janela_id, False,
-                    1 << 2, 0, 1, 0, 0,
+                    display, 0, 1 << 15, janela_id, True,
+                    1 << 2, 1, 1, 0, 0,
                 )
                 lib.XFlush(display)
                 evento = ctypes.create_string_buffer(192)
-                while janela_id not in self._vigias_parar:
+                while not parar.is_set():
+                    if not lib.XPending(display):
+                        time.sleep(0.05)
+                        continue
                     lib.XNextEvent(display, evento)
                     tipo = ctypes.cast(
                         evento, ctypes.POINTER(ctypes.c_int)
                     )[0]
                     if tipo == 17:  # DestroyNotify
                         break
-                    if tipo == 4:  # ButtonPress
+                    if tipo == 4 and not parar.is_set():
                         try:
-                            if janela_id not in self._vigias_parar:
-                                self._ativar_janela_x11(
-                                    lib, display, janela_id
-                                )
+                            self._ativar_janela_x11(
+                                lib, display, janela_id
+                            )
                         except Exception:
                             pass
-                        finally:
-                            # Devolve o clique para a janela
-                            # filha (ReplayPointer = 2): o
-                            # OK/Cancelar precisa receber.
-                            try:
-                                lib.XAllowEvents(display, 2, 0)
-                                lib.XFlush(display)
-                            except Exception:
-                                pass
             except Exception:
                 pass
             finally:
-                self._vigias_clique.discard(janela_id)
+                try:
+                    lib.XUngrabButton(
+                        display, 0, 1 << 15, janela_id)
+                    lib.XFlush(display)
+                except Exception:
+                    pass
+                if self._vigias_clique.get(janela_id) is registro:
+                    self._vigias_clique.pop(janela_id, None)
                 try:
                     lib.XCloseDisplay(display)
                 except Exception:
                     pass
 
-        threading.Thread(
+        thread = threading.Thread(
             target=vigiar, daemon=True,
             name=f"maxcast-vigia-clique-{janela_id}",
-        ).start()
+        )
+        registro["thread"] = thread
+        thread.start()
 
     def _enviar_take_focus_x11(self, lib, display, janela_id):
         """Envia WM_PROTOCOLS/WM_TAKE_FOCUS para a janela filha."""
@@ -1592,12 +1665,9 @@ class GerenciadorJanelaRemota:
             )
             lib.XMapWindow(display, janela_id)
             lib.XRaiseWindow(display, janela_id)
-            try:
-                lib.XClearArea(
-                    display, janela_id, 0, 0, largura, altura, True
-                )
-            except Exception:
-                pass
+            # Sem XClearArea/expose forcado: o ConfigureNotify do
+            # resize ja manda repintar; expose de tela cheia
+            # congelava a pintura GL e gerava fantasma.
             try:
                 lib.XSync(display, False)
             except Exception:
@@ -1606,10 +1676,14 @@ class GerenciadorJanelaRemota:
             if real == (largura, altura):
                 break
         if real != (largura, altura):
+            atributos = self._atributos_x11(
+                lib, display, janela_id) or {}
             _log(
                 f"geometria X11 divergente: área "
                 f"{largura}x{altura}, janela {janela_id} "
                 f"ficou {real[0]}x{real[1]}"
+                f"+{atributos.get('x')}+{atributos.get('y')} "
+                f"map_state={atributos.get('map_state')}"
             )
         return real
 

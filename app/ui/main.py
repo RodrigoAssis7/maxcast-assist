@@ -53,6 +53,9 @@ TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 # sozinho para separada, sem perder aba/atendimento/cronometro.
 ESTABILIZACAO_APOS_CONNECTED = timedelta(seconds=2)
 PRAZO_CONNECTED_APOS_ENCAIXE_FORCADO = timedelta(seconds=15)
+# Saude: so libera apos muitas falhas seguidas afirmadas (pai
+# errado/desmapeada), nunca por ancestral oculto/outra aba.
+FALHAS_SAUDE_PARA_LIBERAR = 10
 # Compatibilidade com testes/imports antigos: nao e mais espera
 # para encaixar aguardando; o encaixe automatico exige connected.
 ESPERA_CONNECTED_JANELA_UNICA = ESTABILIZACAO_APOS_CONNECTED
@@ -481,14 +484,19 @@ class MainWindow(QMainWindow):
     def _vigiar_sessoes_encaixadas(self):
         """Recuperacao automatica a cada tick de 1s.
 
-        1) Encaixe forcado antes do connected: se o connected nao
-           chegar no prazo, libera sozinho (era o travamento em
-           "Conectando..." do teste real).
-        2) Janela encaixada que o gerenciador reporta fora da
-           area/desmapeada por 3 ticks seguidos: libera sozinho.
-        Congelamento de imagem nao e detectavel com seguranca por
-        fora; para isso a aba encaixada tem o botao visivel
-        "Janela separada".
+        1) Encaixe forcado ANTES de qualquer confirmacao: se nem
+           IPC connected nem sessao conectada/atendimento
+           confirmarem no prazo, libera (travamento Conectando).
+           Sessao ja conectada (foto 01/01: cronometro rodando)
+           NUNCA e liberada so porque o evento IPC nao foi
+           registrado -- era o desencaixe sozinho apos ~15s.
+        2) Geometria: se a filha encolheu/deslocou sozinha
+           (RustDesk mantendo tamanho proprio), reaplica o
+           tamanho exato da area a cada tick enquanto a aba
+           esta na tela; ajuste exato e no-op, sem expose.
+        3) Saude afirmada ruim por muitos ticks seguidos libera,
+           com o motivo exato no log. Ancestral oculto (outra
+           aba/minimizado) nao conta como falha.
         """
         agora = datetime.now()
         for connection_id, sessao in list(
@@ -496,13 +504,26 @@ class MainWindow(QMainWindow):
         ):
             if not sessao.get("encaixada"):
                 continue
+            confirmada = bool(
+                sessao.get("ipc_connected_em") is not None
+                or sessao.get("estado_conexao") == "conectada"
+                or sessao.get("atendimento_iniciado")
+            )
             if (
                 sessao.get("encaixe_forcado_sem_connected")
-                and sessao.get("ipc_connected_em") is None
+                and not confirmada
                 and sessao.get("encaixada_em") is not None
                 and agora - sessao["encaixada_em"]
                 >= PRAZO_CONNECTED_APOS_ENCAIXE_FORCADO
             ):
+                _log_encaixe(
+                    f"sessao {connection_id} liberacao automatica: "
+                    "encaixe forcado sem nenhuma confirmacao de "
+                    f"conexao apos {PRAZO_CONNECTED_APOS_ENCAIXE_FORCADO} "
+                    f"(estado={sessao.get('estado_conexao')}, "
+                    f"ipc_connected={sessao.get('ipc_connected_em')}, "
+                    f"atendimento={sessao.get('atendimento_iniciado')})"
+                )
                 self.liberar_sessao_para_separada(
                     connection_id,
                     "A tela encaixada nao confirmou a conexao e "
@@ -512,22 +533,47 @@ class MainWindow(QMainWindow):
                     automatica=True,
                 )
                 continue
-            saude = getattr(
-                self.gerenciador_janela, "saude_encaixe", None
-            )
-            janela = sessao.get("janela")
             pagina = sessao.get("pagina")
-            if saude is None or janela is None or pagina is None:
+            janela = sessao.get("janela")
+            na_tela = bool(
+                pagina is not None
+                and (not hasattr(self, "pages")
+                     or self.pages.currentWidget() is pagina)
+            )
+            if na_tela and janela is not None:
+                # Filha que encolhe/desloca sozinha volta ao
+                # tamanho exato da area sem esperar resize da aba.
+                self._redimensionar_sessao(connection_id)
+            detalhada = getattr(
+                self.gerenciador_janela,
+                "saude_encaixe_detalhada", None)
+            if janela is None or pagina is None:
                 continue
             try:
-                saudavel = saude(janela, pagina.area_encaixe)
-            except Exception:
-                saudavel = True
+                if detalhada is not None:
+                    saudavel, motivo = detalhada(
+                        janela, pagina.area_encaixe)
+                else:
+                    saudavel = self.gerenciador_janela.saude_encaixe(
+                        janela, pagina.area_encaixe)
+                    motivo = f"saude={saudavel}"
+            except Exception as erro:
+                saudavel, motivo = None, f"erro: {erro!r}"
             if saudavel is False:
                 sessao["falhas_saude_encaixe"] = (
                     sessao.get("falhas_saude_encaixe", 0) + 1
                 )
-                if sessao["falhas_saude_encaixe"] >= 3:
+                _log_encaixe(
+                    f"sessao {connection_id} saude do encaixe "
+                    f"falha {sessao['falhas_saude_encaixe']}/"
+                    f"{FALHAS_SAUDE_PARA_LIBERAR}: {motivo}"
+                )
+                if (sessao["falhas_saude_encaixe"]
+                        >= FALHAS_SAUDE_PARA_LIBERAR):
+                    _log_encaixe(
+                        f"sessao {connection_id} liberacao "
+                        f"automatica por saude: {motivo}"
+                    )
                     self.liberar_sessao_para_separada(
                         connection_id,
                         "A tela encaixada saiu do lugar e foi "
@@ -536,8 +582,10 @@ class MainWindow(QMainWindow):
                         "cronometro continuam aqui.",
                         automatica=True,
                     )
-            else:
+            elif saudavel is True:
                 sessao["falhas_saude_encaixe"] = 0
+            # None = nao da para afirmar (ancestral oculto etc.):
+            # nao conta falha nem libera encaixe vivo do usuario.
 
     def _varrer_sessao(self, connection_id, forcar=False):
         """Uma varredura completa atrás da janela desta sessão.
@@ -1013,7 +1061,7 @@ class MainWindow(QMainWindow):
                 # Connected chegou com a janela já encaixada:
                 # reforça geometria/redesenho para o conteúdo
                 # sair do "Conectando..." para a tela remota.
-                for atraso in (0, 600):
+                for atraso in (0, 600, 2000):
                     QTimer.singleShot(
                         atraso,
                         lambda cid=existente:

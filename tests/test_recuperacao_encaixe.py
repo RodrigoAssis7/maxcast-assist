@@ -36,6 +36,8 @@ class GerenciadorFake:
         )
         self.liberadas = []
         self.saudavel = True
+        self.motivo_saude = "ok"
+        self.redimensionamentos = 0
 
     def ambiente(self):
         return "x11"
@@ -53,7 +55,7 @@ class GerenciadorFake:
         self.liberadas.append(janela.window_id)
 
     def redimensionar(self, janela, area):
-        pass
+        self.redimensionamentos += 1
 
     def focar(self, janela):
         return True
@@ -69,6 +71,9 @@ class GerenciadorFake:
 
     def saude_encaixe(self, janela, area):
         return self.saudavel
+
+    def saude_encaixe_detalhada(self, janela, area):
+        return self.saudavel, self.motivo_saude
 
 
 class TestRecuperacaoEncaixe(unittest.TestCase):
@@ -155,11 +160,82 @@ class TestRecuperacaoEncaixe(unittest.TestCase):
         _cid, sessao = self.encaixar_forcado()
         sessao["encaixe_forcado_sem_connected"] = False
         self.gerenciador.saudavel = False
-        for _ in range(3):
+        self.gerenciador.motivo_saude = "pai diferente (pai=1 area=2)"
+        for _ in range(9):
             self.window._vigiar_sessoes_encaixadas()
+        # Encaixe vivo pedido pelo usuario nao cai por poucas
+        # falhas: carencia longa antes de liberar.
+        self.assertTrue(sessao["encaixada"])
+        self.window._vigiar_sessoes_encaixadas()
         self.assertFalse(sessao["encaixada"])
         self.assertEqual(self.gerenciador.liberadas, [10])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFoto0101EncaixeManual(unittest.TestCase):
+    """Foto 01/01: manual encaixa, corta, mouse morto, desencaixa."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        pasta = Path(self.tempdir.name)
+        self.banco = BancoAtendimentos(pasta / "teste.db")
+        self.config = Configuracoes(pasta / "configuracoes.json")
+        self.gerenciador = GerenciadorFake()
+        with patch.object(MainWindow, "iniciar_servidor_ipc"):
+            self.window = MainWindow(
+                banco_atendimentos=self.banco,
+                configuracoes=self.config,
+                gerenciador_janela=self.gerenciador,
+            )
+
+    def tearDown(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.tempdir.cleanup()
+
+    def test_conectada_sem_ipc_nao_desencaixa_sozinha(self):
+        # Cronometro rodando e sessao conectada, mas sem
+        # ipc_connected_em registrado: nao liberar aos 15s.
+        with patch("app.ui.main.RustDesk.conectar"):
+            self.window.dashboard_codigo_input.setText("987654321")
+            self.assertTrue(self.window.conectar_pelo_dashboard())
+        self.gerenciador.janelas = [self.gerenciador._janela_sessao]
+        cid = next(iter(self.window.sessoes_ativas))
+        self.window._detectar_janelas_sessoes()
+        sessao = self.window.sessoes_ativas[cid]
+        sessao["estado_conexao"] = "conectada"
+        sessao["atendimento_iniciado"] = True
+        sessao["ipc_connected_em"] = None
+        sessao["pagina"].botao_tentar_encaixar.click()
+        self.assertTrue(sessao["encaixada"])
+        sessao["encaixada_em"] = datetime.now() - timedelta(minutes=5)
+        antes = self.gerenciador.redimensionamentos
+        self.window._vigiar_sessoes_encaixadas()
+        self.assertTrue(sessao["encaixada"])
+        self.assertEqual(self.gerenciador.liberadas, [])
+        # Vigia reaplica geometria da aba na tela a cada tick.
+        self.assertGreater(self.gerenciador.redimensionamentos, antes)
+
+    def test_saude_incerta_nao_conta_falha(self):
+        with patch("app.ui.main.RustDesk.conectar"):
+            self.window.dashboard_codigo_input.setText("987654321")
+            self.assertTrue(self.window.conectar_pelo_dashboard())
+        self.gerenciador.janelas = [self.gerenciador._janela_sessao]
+        cid = next(iter(self.window.sessoes_ativas))
+        self.window._detectar_janelas_sessoes()
+        sessao = self.window.sessoes_ativas[cid]
+        sessao["pagina"].botao_tentar_encaixar.click()
+        sessao["encaixe_forcado_sem_connected"] = False
+        self.gerenciador.saudavel = None
+        self.gerenciador.motivo_saude = "ancestral oculto"
+        for _ in range(15):
+            self.window._vigiar_sessoes_encaixadas()
+        self.assertTrue(sessao["encaixada"])
+        self.assertEqual(sessao["falhas_saude_encaixe"], 0)

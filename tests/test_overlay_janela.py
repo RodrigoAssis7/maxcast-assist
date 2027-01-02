@@ -193,29 +193,28 @@ class TestOverlay(unittest.TestCase):
             GerenciadorJanelaRemota._retangulo_global_area(area),
             (200, 100, 1600, 800))
 
-    def test_retangulo_overlay_casa_proporcao_sem_borda(self):
-        area = AreaFake(x=0, y=0, largura=1900, altura=880)
-        x, y, largura, altura = (
-            GerenciadorJanelaRemota._retangulo_overlay_area(area))
-        # Canvas interno (janela menos margens do RustDesk)
-        # em 16:9: imagem preenche sem letterbox e sem corte,
-        # maximizada encostando na altura da area.
-        self.assertAlmostEqual(
-            (largura - 12) / (altura - 40), 16 / 9, places=2)
-        self.assertLessEqual(largura, 1900)
-        self.assertEqual(altura, 880)
-        self.assertGreater(x, 0)  # sobra lateral = fundo Maxcast
+    def test_retangulo_overlay_ocupa_area_inteira(self):
+        # Pedido do Rodrigo (02/01): janela inteira dentro da
+        # tela do Maxcast, de ponta a ponta, sem sobra vazia
+        # em volta e sem centrar menor na proporcao remota.
+        area = AreaFake(x=10, y=20, largura=1900, altura=880)
+        self.assertEqual(
+            GerenciadorJanelaRemota._retangulo_overlay_area(area),
+            (10, 20, 1900, 880))
+        self.assertEqual(
+            GerenciadorJanelaRemota._retangulo_overlay_area(
+                area, 16 / 10),
+            (10, 20, 1900, 880))
 
     def test_sobrepor_sem_reparent_na_geometria_da_area(self):
         gerenciador, lib = gerenciador_com_fake()
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
         gerenciador.preparar_encaixe(janela, AreaFake())
         self.assertNotIn("reparent", lib.chamadas)
-        # Janela casada com a proporcao detectada da janela
-        # real 912x713 (canvas 900x673, perto de 4:3), centrada
-        # e maximizada na altura: sem faixa preta dentro dela.
+        # Janela inteira na area da aba (300,150,1600x700),
+        # de ponta a ponta, sem sobra em volta.
         self.assertIn(
-            ("moveresize", 654, 150, 892, 700), lib.chamadas)
+            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
         self.assertTrue(gerenciador.em_overlay(janela))
         saudavel, _motivo = gerenciador.saude_encaixe_detalhada(
             janela, AreaFake())
@@ -250,9 +249,9 @@ class TestOverlay(unittest.TestCase):
         gerenciador.redimensionar(
             janela, AreaFake(x=320, y=160, largura=1500,
                              altura=650))
-        # Segue o resize mantendo a proporcao detectada.
+        # Segue o resize ocupando a area nova inteira.
         self.assertIn(
-            ("moveresize", 657, 160, 825, 650), lib.chamadas)
+            ("moveresize", 320, 160, 1500, 650), lib.chamadas)
         gerenciador.liberar(janela)
         self.assertFalse(gerenciador.em_overlay(janela))
         self.assertNotIn("reparent", lib.chamadas)
@@ -260,7 +259,7 @@ class TestOverlay(unittest.TestCase):
         ultimo = [c for c in lib.chamadas
                   if isinstance(c, tuple)
                   and c[0] == "moveresize"][-1]
-        self.assertEqual(ultimo, ("moveresize", 697, 200, 825, 650))
+        self.assertEqual(ultimo, ("moveresize", 360, 200, 1200, 650))
         self.assertTrue(lib.mapeada)
 
 
@@ -298,7 +297,7 @@ class TestSemPiscada(unittest.TestCase):
         lib.chamadas.clear()
         gerenciador.redimensionar(janela, area)
         self.assertIn(
-            ("moveresize", 654, 150, 892, 700), lib.chamadas)
+            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
         self.assertNotIn("raise", lib.chamadas)
         self.assertNotIn("map", lib.chamadas)
 
@@ -356,56 +355,29 @@ class TestProporcoesRemotas(unittest.TestCase):
             GerenciadorJanelaRemota._retangulo_overlay_area(
                 area, proporcao))
 
-    def test_16_10_1440x900_cabe_completinha(self):
-        proporcao, (x, y, largura, altura) = self._retangulo(
-            1440, 900)
-        self.assertAlmostEqual(proporcao, 16 / 10, places=3)
-        self.assertAlmostEqual(
-            (largura - 12) / (altura - 40), 16 / 10, places=2)
-        self.assertLessEqual(largura, 1900)
-        self.assertLessEqual(altura, 880)
+    def test_qualquer_resolucao_ocupa_area_inteira(self):
+        # 1440x900 (16:10), 1280x720 (16:9), 4:3 e ultrawide:
+        # o overlay e sempre o retangulo inteiro da aba, sem
+        # centrar menor e sem sobra; quem cabe a imagem
+        # completinha nele e a escala adaptativa do RustDesk.
+        for remota in [(1440, 900), (1280, 720), (1024, 768),
+                       (1920, 1080), (2560, 1080), (800, 1280)]:
+            proporcao, retangulo = self._retangulo(*remota)
+            self.assertIsNotNone(proporcao)
+            self.assertEqual(retangulo, (0, 0, 1900, 880),
+                             remota)
 
-    def test_16_9_1280x720_cabe_completinha(self):
-        proporcao, (x, y, largura, altura) = self._retangulo(
-            1280, 720)
-        self.assertAlmostEqual(proporcao, 16 / 9, places=3)
-        self.assertAlmostEqual(
-            (largura - 12) / (altura - 40), 16 / 9, places=2)
-        self.assertLessEqual(altura, 880)
-
-    def test_4_3_1024x768_cabe_completinha(self):
-        proporcao, (x, y, largura, altura) = self._retangulo(
-            1024, 768)
-        self.assertAlmostEqual(proporcao, 4 / 3, places=3)
-        self.assertAlmostEqual(
-            (largura - 12) / (altura - 40), 4 / 3, places=2)
-        self.assertLessEqual(largura, 1900)
-        self.assertLessEqual(altura, 880)
-
-    def test_maximizada_em_qualquer_resolucao_e_area(self):
-        # Sem deformar e sem cortar: canvas sempre na
-        # proporcao remota, dentro da area e encostando num
-        # dos lados (maior tamanho possivel na aba).
-        for remota in [(1920, 1080), (1440, 900), (1280, 720),
-                       (1024, 768), (2560, 1080), (1366, 768),
-                       (800, 1280)]:
+    def test_ponta_a_ponta_em_qualquer_area(self):
+        for remota in [(1440, 900), (1280, 720), (1024, 768)]:
             proporcao, _ = self._retangulo(*remota)
             for area in [AreaFake(0, 0, 1900, 880),
-                         AreaFake(0, 0, 1200, 900),
+                         AreaFake(5, 7, 1200, 900),
                          AreaFake(0, 0, 800, 600)]:
-                x, y, largura, altura = (
+                self.assertEqual(
                     GerenciadorJanelaRemota
-                    ._retangulo_overlay_area(area, proporcao))
-                self.assertLessEqual(largura, area.width())
-                self.assertLessEqual(altura, area.height())
-                self.assertTrue(
-                    largura == area.width()
-                    or altura == area.height(),
-                    (remota, area.width(), area.height(),
-                     largura, altura))
-                self.assertAlmostEqual(
-                    (largura - 12) / (altura - 40),
-                    remota[0] / remota[1], places=2)
+                    ._retangulo_overlay_area(area, proporcao),
+                    (area._x, area._y,
+                     area.width(), area.height()))
 
     def test_janela_pequena_nao_detecta(self):
         self.assertIsNone(
@@ -418,10 +390,9 @@ class TestProporcoesRemotas(unittest.TestCase):
         lib.geometria = (100, 100, 1452, 940)
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
         gerenciador.preparar_encaixe(janela, AreaFake())
-        _x, _y, largura, altura = lib.geometria
-        self.assertAlmostEqual(
-            (largura - 12) / (altura - 40), 16 / 10, places=2)
-        self.assertLessEqual(altura, 700)
+        # Proporcao detectada segue no registro/log, mas a
+        # janela ocupa a area inteira da aba.
+        self.assertEqual(lib.geometria, (300, 150, 1600, 700))
 
 class TestMaximizadoNaAba(unittest.TestCase):
     """Escala so pega maximizado (diagnostico 02/01)."""
@@ -445,13 +416,10 @@ class TestMaximizadoNaAba(unittest.TestCase):
         gerenciador.preparar_encaixe(janela, AreaFake())
         pedidos = self._pedidos_estado(lib)
         self.assertTrue(any(c[2] == 1 for c in pedidos))
-        # Geometria final contida na area da aba (canvas na
-        # proporcao detectada + margens), nao na tela inteira:
-        # abas/barra do Maxcast seguem visiveis.
-        x, y, largura, altura = lib.geometria
-        self.assertGreaterEqual(x, 300)
-        self.assertLessEqual(x + largura, 1900)
-        self.assertLessEqual(y + altura, 850)
+        # Geometria final e a area inteira da aba, ponta a
+        # ponta, nao a tela inteira: abas/barra do Maxcast
+        # seguem visiveis.
+        self.assertEqual(lib.geometria, (300, 150, 1600, 700))
         # Nunca fullscreen (cobriria o Maxcast).
         fullscreen = lib.XInternAtom(
             1, b"_NET_WM_STATE_FULLSCREEN", False)

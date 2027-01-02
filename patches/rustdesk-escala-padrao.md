@@ -84,3 +84,23 @@ objetivo for preencher a área inteira, só no fork: em
 por razões independentes por eixo (stretch) ou pela maior
 razão (crop, corta conteúdo — não recomendado). Nada disto
 foi aplicado nem compilado no fork.
+
+## Atualização 02/01 (janela inteira na aba)
+
+Pedido do Rodrigo com foto do teste: a janela do RustDesk tem
+que abrir inteira dentro da tela do Maxcast, preenchendo a
+área da aba de ponta a ponta, sem sobra vazia em volta e sem
+cortar a tela do outro PC. Do lado do Maxcast, o overlay
+agora ocupa exatamente o retângulo inteiro da área da sessão
+(largura e altura totais), maximizado contido nele, sem
+centrar menor na proporção remota.
+
+Compromisso assumido: preencher de ponta a ponta sem cortar
+vem antes de não deformar. Se a proporção remota diferir da
+área, a escala adaptativa pode deixar faixa interna; fechar
+100% sem corte é o stretch no fork (razões independentes por
+eixo no `CanvasModel`, item 2 acima), que deforma levemente.
+Nada disto foi aplicado nem compilado no fork; o estado de
+hoje do lado Maxcast é overlay na área inteira +
+`view-style = 'adaptive'` + `collapse-toolbar = 'Y'`
+gravados antes de conectar.

@@ -679,23 +679,26 @@ class GerenciadorJanelaRemota:
             pass
         return (x, y, max(largura, 320), max(altura, 240))
 
-    # Overlay na area inteira (formato bem mais largo sem a
-    # sidebar) fazia o modo adaptativo manter a proporcao e
-    # sobrar faixa preta dos lados (relato 02/01: "so a janela
-    # do PC"). A janela do overlay e a MAIOR possivel dentro
-    # da aba cujo canvas interno tenha exatamente a proporcao
-    # remota: maximizada, sem deformar, sem cortar e sem
-    # letterbox preto dentro do RustDesk. A sobra inevitavel
-    # quando os formatos diferem e o fundo azul-marinho do
-    # Maxcast, nunca preto.
+    # Pedido do Rodrigo (02/01, foto do teste): a janela do
+    # RustDesk tem que abrir INTEIRA dentro da tela do Maxcast,
+    # preenchendo a area da aba de ponta a ponta, sem sobra
+    # vazia em volta. Dimensionar centrado na proporcao remota
+    # deixava faixa azul-marinho vazia e a tela do outro PC
+    # cortada. Entao o overlay ocupa exatamente o retangulo
+    # inteiro da area (largura e altura totais), maximizado
+    # contido nele, e a escala adaptativa do RustDesk cabe a
+    # imagem completinha nesse retangulo (ver
+    # patches/rustdesk-escala-padrao.md para o compromisso de
+    # esticar levemente no fork se a proporcao remota diferir
+    # da area: preencher sem cortar > nao deformar).
     #
     # Margens internas do canvas desktop do RustDesk no Linux
     # (CanvasModel.getSize): tab bar de 28px + borda de 1px +
     # area de arrastar/redimensionar de 5px em cada lado =
-    # 12px horizontais e 40px verticais fora do canvas. A
-    # conta antiga (so 36px verticais, nada horizontal)
-    # deixava o canvas fora da proporcao remota e o modo
-    # adaptativo devolvia faixa preta em cima/embaixo.
+    # 12px horizontais e 40px verticais fora do canvas. Elas
+    # seguem usadas so para detectar a proporcao remota a
+    # partir da janela real (log/diagnostico), nao para
+    # encolher o overlay.
     PROPORCAO_REMOTA = 16 / 9
     MARGENS_CANVAS_RUSTDESK = (12, 40)
     # Proporcoes reais de tela: a deteccao pela janela inicial
@@ -734,29 +737,14 @@ class GerenciadorJanelaRemota:
 
     @classmethod
     def _retangulo_overlay_area(cls, area, proporcao=None):
-        x, y, largura, altura = cls._retangulo_global_area(area)
-        margem_x, margem_y = cls.MARGENS_CANVAS_RUSTDESK
-        proporcao = proporcao or cls.PROPORCAO_REMOTA
-        # Maior canvas na proporcao remota que cabe na area;
-        # a janela e o canvas mais as margens internas. Um dos
-        # lados sempre encosta na area (maximizado na aba).
-        if (largura - margem_x) / max(altura - margem_y, 1) \
-                > proporcao:
-            # Altura limita: janela encosta em cima/embaixo.
-            altura_canvas = altura - margem_y
-            largura_canvas = int(altura_canvas * proporcao)
-        else:
-            # Largura limita: janela encosta dos lados.
-            largura_canvas = largura - margem_x
-            altura_canvas = int(largura_canvas / proporcao)
-        largura_janela = largura_canvas + margem_x
-        altura_janela = altura_canvas + margem_y
-        return (
-            x + max((largura - largura_janela) // 2, 0),
-            y + max((altura - altura_janela) // 2, 0),
-            max(largura_janela, 320),
-            max(altura_janela, 240),
-        )
+        """Retangulo inteiro da area da sessao, ponta a ponta.
+
+        Sem centrar menor na proporcao remota: a janela do
+        RustDesk ocupa largura e altura totais da aba. A
+        proporcao detectada segue registrada para log, mas nao
+        encolhe mais o overlay (pedido do Rodrigo, 02/01).
+        """
+        return cls._retangulo_global_area(area)
 
     def em_overlay(self, janela):
         return (

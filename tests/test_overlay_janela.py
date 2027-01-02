@@ -23,7 +23,12 @@ class LibOverlayFake:
         return 999
 
     def XInternAtom(self, display, nome, so_existente):
-        return abs(hash(nome)) % 10000 + 100
+        # Atomos estaveis por nome, para decodificar eventos.
+        if not hasattr(self, "_atomos"):
+            self._atomos = {}
+        if nome not in self._atomos:
+            self._atomos[nome] = 1000 + len(self._atomos)
+        return self._atomos[nome]
 
     def XChangeProperty(self, *args):
         self.chamadas.append("propriedade")
@@ -79,8 +84,15 @@ class LibOverlayFake:
     def XCloseDisplay(self, display):
         pass
 
-    def XSendEvent(self, *args):
-        self.chamadas.append("send_event")
+    def XSendEvent(self, display, destino, propagar, mascara,
+                   evento):
+        import ctypes
+
+        longs = ctypes.cast(evento, ctypes.POINTER(ctypes.c_ulong))
+        # (tipo da mensagem, acao/valor, atomo1, atomo2)
+        self.chamadas.append((
+            "send_event", int(longs[5]), int(longs[7]),
+            int(longs[8]), int(longs[9])))
         return 1
 
     def XSetInputFocus(self, *args):
@@ -246,7 +258,8 @@ class TestOverlay(unittest.TestCase):
         self.assertNotIn("reparent", lib.chamadas)
         # Deslocada da area, tamanho normal de janela.
         ultimo = [c for c in lib.chamadas
-                  if isinstance(c, tuple)][-1]
+                  if isinstance(c, tuple)
+                  and c[0] == "moveresize"][-1]
         self.assertEqual(ultimo, ("moveresize", 697, 200, 825, 650))
         self.assertTrue(lib.mapeada)
 
@@ -409,3 +422,81 @@ class TestProporcoesRemotas(unittest.TestCase):
         self.assertAlmostEqual(
             (largura - 12) / (altura - 40), 16 / 10, places=2)
         self.assertLessEqual(altura, 700)
+
+class TestMaximizadoNaAba(unittest.TestCase):
+    """Escala so pega maximizado (diagnostico 02/01)."""
+
+    def _pedidos_estado(self, lib):
+        atomo_estado = lib.XInternAtom(1, b"_NET_WM_STATE", False)
+        vert = lib.XInternAtom(
+            1, b"_NET_WM_STATE_MAXIMIZED_VERT", False)
+        horz = lib.XInternAtom(
+            1, b"_NET_WM_STATE_MAXIMIZED_HORZ", False)
+        return [
+            c for c in lib.chamadas
+            if isinstance(c, tuple) and c[0] == "send_event"
+            and c[1] == atomo_estado and c[3] == vert
+            and c[4] == horz
+        ]
+
+    def test_encaixar_pede_maximizado_contido_na_aba(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador.preparar_encaixe(janela, AreaFake())
+        pedidos = self._pedidos_estado(lib)
+        self.assertTrue(any(c[2] == 1 for c in pedidos))
+        # Geometria final contida na area da aba (canvas na
+        # proporcao detectada + margens), nao na tela inteira:
+        # abas/barra do Maxcast seguem visiveis.
+        x, y, largura, altura = lib.geometria
+        self.assertGreaterEqual(x, 300)
+        self.assertLessEqual(x + largura, 1900)
+        self.assertLessEqual(y + altura, 850)
+        # Nunca fullscreen (cobriria o Maxcast).
+        fullscreen = lib.XInternAtom(
+            1, b"_NET_WM_STATE_FULLSCREEN", False)
+        self.assertFalse(any(
+            isinstance(c, tuple) and c[0] == "send_event"
+            and fullscreen in (c[3], c[4])
+            for c in lib.chamadas))
+
+    def test_esconder_tira_maximizado_e_voltar_recoloca(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        geometria_aba = lib.geometria
+        lib.chamadas.clear()
+        gerenciador.mostrar_overlay(janela, area, False)
+        self.assertTrue(any(
+            c[2] == 0 for c in self._pedidos_estado(lib)))
+        self.assertNotIn("unmap", lib.chamadas)
+        self.assertNotIn("iconify", lib.chamadas)
+        self.assertTrue(lib.mapeada)
+        lib.chamadas.clear()
+        gerenciador.mostrar_overlay(janela, area, True)
+        self.assertTrue(any(
+            c[2] == 1 for c in self._pedidos_estado(lib)))
+        self.assertEqual(lib.geometria, geometria_aba)
+
+    def test_liberar_tira_maximizado_janela_normal(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador.preparar_encaixe(janela, AreaFake())
+        lib.chamadas.clear()
+        gerenciador.liberar(janela)
+        self.assertTrue(any(
+            c[2] == 0 for c in self._pedidos_estado(lib)))
+        self.assertFalse(gerenciador.em_overlay(janela))
+        self.assertTrue(lib.mapeada)
+
+    def test_tick_exato_nao_repede_maximizado(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        lib.chamadas.clear()
+        for _ in range(8):
+            gerenciador.redimensionar(janela, area)
+        self.assertEqual(self._pedidos_estado(lib), [])
+

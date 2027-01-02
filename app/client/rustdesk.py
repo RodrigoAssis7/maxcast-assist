@@ -138,9 +138,15 @@ class RustDesk:
         processo = cls._processo_host
         if processo is not None and processo.poll() is None:
             return processo
+        # Windows: --server sozinho nao mostra o pedido de
+        # aceite por clique nem captura direito sem servico
+        # instalado (sessao em branco no atendente, video
+        # 02/01); --tray sobe bandeja + host com o dialogo de
+        # aceite. Linux: --server, como sempre.
+        argumento = "--tray" if eh_windows() else "--server"
         try:
             cls._processo_host = subprocess.Popen(
-                [cls.EXECUTAVEL, "--server"],
+                [cls.EXECUTAVEL, argumento],
                 env=cls.ambiente(),
                 cwd=cls._diretorio_trabalho(),
                 stdout=subprocess.DEVNULL,
@@ -346,6 +352,16 @@ class RustDesk:
                 cls._definir_opcao_toml(
                     pasta / "peers" / f"{identificador}.toml",
                     chave, "Y", secao="options")
+            # Codec: estatisticas reais 02/01 mostraram AV1 com
+            # FPS 0 na sessao -- decodificacao AV1 por software
+            # no ThinkPad nao entrega quadro e a aba fica em
+            # branco. VP9 decodifica em qualquer maquina.
+            for caminho in (
+                    pasta / "RustDesk2.toml",
+                    pasta / "peers" / f"{identificador}.toml"):
+                cls._definir_opcao_toml(
+                    caminho, "codec-preference", "vp9",
+                    secao="options")
             try:
                 from app.client.log_diagnostico import registrar
 

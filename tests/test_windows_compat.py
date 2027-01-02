@@ -260,6 +260,33 @@ class TestProcessoPorSistema(unittest.TestCase):
             )
         )
 
+    def test_ambiente_linux_sem_pyinstaller_mei(self):
+        # Sessao em branco 02/01: atendente do pacote
+        # PyInstaller repassava _MEI ao RustDesk embutido.
+        ambiente = ambiente_rustdesk(
+            "/opt/maxcast-assist/rustdesk/rustdesk",
+            env={
+                "LD_LIBRARY_PATH": "/tmp/_MEI12345:/tmp/_MEI12345/PySide6",
+                "LD_LIBRARY_PATH_ORIG": "/usr/lib/orig",
+                "_MEIPASS": "/tmp/_MEI12345",
+                "_PYI_ARCHIVE_FILE": "/opt/app",
+            },
+            sistema="linux",
+        )
+        self.assertNotIn("_MEI", ambiente["LD_LIBRARY_PATH"])
+        self.assertIn("/usr/lib/orig", ambiente["LD_LIBRARY_PATH"])
+        self.assertNotIn("_MEIPASS", ambiente)
+        self.assertNotIn("LD_LIBRARY_PATH_ORIG", ambiente)
+
+    def test_ambiente_windows_sem_pyinstaller_mei(self):
+        ambiente = ambiente_rustdesk(
+            r"C:\MaxcastAssist\rustdesk\rustdesk.exe",
+            env={"PATH": r"C:\Users\x\AppData\Local\Temp\_MEI999;C:\Windows"},
+            sistema="win32",
+        )
+        self.assertNotIn("_MEI", ambiente["PATH"])
+        self.assertIn(r"C:\Windows", ambiente["PATH"])
+
     def test_opcoes_windows_sem_posix(self):
         opcoes = opcoes_processo_desanexado(sistema="win32")
         self.assertNotIn("start_new_session", opcoes)

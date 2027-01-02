@@ -135,29 +135,60 @@ def caminho_rustdesk_padrao(env=None, sistema=None, home=None,
         env=env, sistema=sistema, pasta_app=pasta_app)[0])
 
 
+def _sem_pastas_pyinstaller(caminhos, separador):
+    """Tira pastas temporarias do PyInstaller (_MEIxxxx).
+
+    Video 02/01: cliente Windows mostrando o codigo, atendente
+    no ThinkPad conectando e a sessao abrindo em branco
+    (retangulo branco na aba). O atendente agora roda do
+    pacote (PyInstaller), que injeta LD_LIBRARY_PATH/PATH com
+    a pasta temporaria _MEI dele; repassar isso ao RustDesk
+    embutido faz ele carregar biblioteca do pacote (Qt/ffmpeg
+    de outra versao) em vez das dele -- janela abre, sessao
+    nao pinta. Rodando via python -m nao havia _MEI e pintava.
+    """
+    return [
+        p for p in caminhos
+        if p and not any(
+            parte.startswith("_MEI")
+            for parte in p.replace("\\", "/").split("/"))
+    ]
+
+
 def ambiente_rustdesk(executavel, env=None, sistema=None):
     """Ambiente do processo RustDesk.
 
     Linux: ``LD_LIBRARY_PATH`` com a pasta do binário (como
     sempre). Windows: a pasta do ``.exe`` entra na frente do
     ``PATH`` (DLLs ao lado do executável) e ``LD_LIBRARY_PATH``
-    não é configurado nem repassado.
+    não é configurado nem repassado. Nos dois, o ambiente do
+    pacote PyInstaller (pastas _MEI, variaveis _PYI/_MEIPASS)
+    nunca vaza para o RustDesk: sessao em branco no teste real.
     """
     ambiente = dict(os.environ if env is None else env)
+    for chave in list(ambiente):
+        if chave.startswith("_PYI") or chave == "_MEIPASS":
+            ambiente.pop(chave, None)
     if eh_windows(sistema):
         diretorio = str(PureWindowsPath(str(executavel)).parent)
         ambiente.pop("LD_LIBRARY_PATH", None)
+        ambiente.pop("LD_LIBRARY_PATH_ORIG", None)
         atual = ambiente.get("PATH", "")
-        partes = [p for p in atual.split(os.pathsep) if p]
+        partes = _sem_pastas_pyinstaller(
+            atual.split(";"), ";")
         if diretorio not in partes:
             partes.insert(0, diretorio)
         ambiente["PATH"] = ";".join(partes)
         return ambiente
     diretorio = str(Path(str(executavel)).expanduser().resolve().parent)
-    bibliotecas = ambiente.get("LD_LIBRARY_PATH", "")
-    caminhos = [diretorio]
-    if bibliotecas:
-        caminhos.append(bibliotecas)
+    # PyInstaller guarda o LD_LIBRARY_PATH original aqui.
+    bibliotecas = ambiente.pop(
+        "LD_LIBRARY_PATH_ORIG",
+        ambiente.get("LD_LIBRARY_PATH", ""))
+    caminhos = [diretorio] + [
+        p for p in _sem_pastas_pyinstaller(
+            bibliotecas.split(os.pathsep), os.pathsep)
+        if p != diretorio]
     ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(caminhos)
     return ambiente
 

@@ -285,3 +285,40 @@ class TestClienteHostEmbutido(unittest.TestCase):
         self.assertLess(texto.index('chmod +x "$ORIGEM'),
                         texto.index('if [ ! -f "$ORIGEM'))
         self.assertNotIn('[ ! -x "$ORIGEM', texto)
+
+
+class TestSessaoEmBranco(unittest.TestCase):
+    """Video 02/01: sessao abre em branco no ThinkPad."""
+
+    def test_codec_vp9_gravado_global_e_peer(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        with TemporaryDirectory() as tmp:
+            with patch.object(RustDesk, "_pasta_config_rustdesk",
+                              return_value=Path(tmp)):
+                self.assertTrue(
+                    RustDesk.garantir_escala_adaptativa("123456789"))
+            global_ = (Path(tmp) / "RustDesk2.toml").read_text()
+            peer = (Path(tmp) / "peers" / "123456789.toml").read_text()
+        self.assertIn("codec-preference = 'vp9'", global_)
+        self.assertIn("codec-preference = 'vp9'", peer)
+
+    def test_host_windows_sobe_tray_para_aceite(self):
+        from unittest.mock import MagicMock, patch
+        from app.client.rustdesk import RustDesk
+        processo = MagicMock()
+        processo.poll.return_value = None
+        with patch.object(RustDesk, "garantir_permissao_execucao",
+                          return_value=True), \
+                patch.object(RustDesk, "validar_executavel",
+                             return_value=(True, "ok")), \
+                patch.object(RustDesk, "preparar_aceite_por_clique",
+                             return_value=True), \
+                patch("app.client.rustdesk.eh_windows",
+                      return_value=True), \
+                patch("app.client.rustdesk.subprocess.Popen",
+                      return_value=processo) as popen:
+            RustDesk._processo_host = None
+            RustDesk.garantir_host()
+        self.assertEqual(popen.call_args[0][0][1], "--tray")
+        RustDesk._processo_host = None

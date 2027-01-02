@@ -1029,9 +1029,50 @@ class GerenciadorJanelaRemota:
                             self._desmaximizar_overlay_x11(
                                 lib, display,
                                 int(janela.window_id))
-                        self._posicionar_overlay_x11(
-                            lib, display, int(janela.window_id),
-                            retangulo)
+                        proporcional = (
+                            self._largura_proporcional_aceita(
+                                esperado, atual))
+                        if proporcional is not None:
+                            # RustDesk encolheu a largura para
+                            # a proporcao remota (log 02/01:
+                            # 1908 -> 1109, altura igual).
+                            # Nao brigar reaplicando a largura
+                            # da aba: era a briga que cortava
+                            # a parte inferior. So centraliza
+                            # e reaplica a mascara da listra
+                            # na largura real.
+                            if atual[0] != proporcional[0]:
+                                lib.XMoveWindow(
+                                    display,
+                                    int(janela.window_id),
+                                    proporcional[0],
+                                    proporcional[1])
+                                lib.XFlush(display)
+                            self._recortar_listra_x11(
+                                lib, display,
+                                int(janela.window_id),
+                                proporcional[2],
+                                int(retangulo[3]))
+                            if registro.get(
+                                    "proporcional") != proporcional:
+                                registro["proporcional"] = (
+                                    proporcional)
+                                _log(
+                                    "overlay proporcional aceito: "
+                                    f"janela "
+                                    f"{int(janela.window_id)} "
+                                    f"{proporcional[2]}x"
+                                    f"{proporcional[3]}+"
+                                    f"{proporcional[0]}+"
+                                    f"{proporcional[1]} (largura "
+                                    "do RustDesk, altura cheia; "
+                                    "sem brigar com a aba)")
+                        else:
+                            registro.pop("proporcional", None)
+                            self._posicionar_overlay_x11(
+                                lib, display,
+                                int(janela.window_id),
+                                retangulo)
                     finally:
                         lib.XCloseDisplay(display)
             elif self.ambiente() == "x11":
@@ -2325,6 +2366,37 @@ class GerenciadorJanelaRemota:
         x, y, largura, altura = (int(v) for v in retangulo_area)
         listra = cls._ALTURA_LISTRA_RUSTDESK
         return (x, y - listra, largura, altura + listra)
+
+    @classmethod
+    def _largura_proporcional_aceita(cls, esperado, atual):
+        """Largura que o proprio RustDesk escolheu, se valida.
+
+        Log real 02/01: pedido 1908x868+6+120, obtido igual;
+        depois obtido 1109x868+68+120. Ou seja, a geometria
+        pedida E entregue -- quem muda e o RustDesk, que
+        encolhe a largura para a proporcao da tela remota na
+        altura cheia (1109x868 ~ canvas 4:3). O tick
+        reaplicava 1908 a cada 250ms e os dois brigavam: a
+        escala adaptativa era calculada para um tamanho e
+        pintada em outro, e a parte inferior (barra de
+        tarefas remota) ficava cortada mesmo com a geometria
+        "exata" no log. Parar a briga: altura e topo iguais
+        aos pedidos e largura menor = tamanho proporcional
+        do RustDesk; aceitar, centralizar na area e nao
+        redimensionar. A imagem cabe inteira na altura, com
+        a barra de tarefas visivel; preencher a largura
+        toda sem deformar nao existe (so esticando no fork).
+        """
+        if not atual or any(v is None for v in atual):
+            return None
+        ex, ey, elargura, ealtura = (int(v) for v in esperado)
+        _ax, ay, alargura, aaltura = (int(v) for v in atual)
+        if ay != ey or aaltura != ealtura:
+            return None
+        if not 600 <= alargura < elargura:
+            return None
+        x = ex + (elargura - alargura) // 2
+        return (x, ey, alargura, ealtura)
 
     def _recortar_listra_x11(self, lib, display, janela_id,
                              largura, altura_area, aplicar=True):

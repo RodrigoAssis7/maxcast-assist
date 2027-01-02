@@ -556,3 +556,39 @@ class TestListraBranca(unittest.TestCase):
         gerenciador.liberar(janela)
         # Janela separada volta inteira, com a barra dela.
         self.assertIn(("shape", 0), lib.chamadas)
+
+
+class TestLarguraProporcional(unittest.TestCase):
+    """Log real 02/01: pedido 1908x868+6+120 obtido igual,
+    depois o RustDesk encolheu para 1109x868+68+120. Brigar
+    reaplicando 1908 cortava a parte inferior."""
+
+    def test_numeros_do_log_real(self):
+        aceito = (
+            GerenciadorJanelaRemota
+            ._largura_proporcional_aceita(
+                (6, 120, 1908, 868), (68, 120, 1109, 868)))
+        # Altura cheia mantida, largura do RustDesk,
+        # centralizada na area: (1908-1109)//2 + 6 = 405.
+        self.assertEqual(aceito, (405, 120, 1109, 868))
+
+    def test_altura_diferente_nao_aceita(self):
+        self.assertIsNone(
+            GerenciadorJanelaRemota
+            ._largura_proporcional_aceita(
+                (6, 120, 1908, 868), (68, 120, 1109, 713)))
+
+    def test_tick_nao_briga_com_largura_do_rustdesk(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake(x=6, y=156, largura=1908, altura=880)
+        gerenciador.preparar_encaixe(janela, area)
+        # RustDesk encolheu a largura sozinho, altura igual.
+        lib.geometria = (68, 120, 1109, 868)
+        lib.chamadas.clear()
+        gerenciador.redimensionar(janela, area)
+        # Nada de reaplicar 1908: so centraliza (mover).
+        self.assertNotIn(
+            ("moveresize", 6, 120, 1908, 868), lib.chamadas)
+        self.assertIn(("mover", 405, 120), lib.chamadas)
+        self.assertEqual(lib.geometria, (405, 120, 1109, 868))

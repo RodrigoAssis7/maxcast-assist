@@ -679,53 +679,78 @@ class GerenciadorJanelaRemota:
             pass
         return (x, y, max(largura, 320), max(altura, 240))
 
-    # Tela remota tipica 16:9 + barra do RustDesk no topo.
     # Overlay na area inteira (formato bem mais largo sem a
     # sidebar) fazia o modo adaptativo manter a proporcao e
     # sobrar faixa preta dos lados (relato 02/01: "so a janela
-    # do PC"). Casando a janela com a proporcao remota, a
-    # imagem preenche a janela sem borda e sem corte; a sobra
-    # da area mostra o fundo azul-marinho do Maxcast.
-    # Padrao so quando nao da para detectar: cada cliente tem
-    # uma tela (1440x900=16:10, 1280x720=16:9, 1024x768=4:3) e
-    # ninguem deve mudar a resolucao do PC para caber na aba
-    # (relato 02/01). A proporcao real e detectada da janela
-    # do RustDesk ja conectada, antes de posicionar o overlay.
+    # do PC"). A janela do overlay e a MAIOR possivel dentro
+    # da aba cujo canvas interno tenha exatamente a proporcao
+    # remota: maximizada, sem deformar, sem cortar e sem
+    # letterbox preto dentro do RustDesk. A sobra inevitavel
+    # quando os formatos diferem e o fundo azul-marinho do
+    # Maxcast, nunca preto.
+    #
+    # Margens internas do canvas desktop do RustDesk no Linux
+    # (CanvasModel.getSize): tab bar de 28px + borda de 1px +
+    # area de arrastar/redimensionar de 5px em cada lado =
+    # 12px horizontais e 40px verticais fora do canvas. A
+    # conta antiga (so 36px verticais, nada horizontal)
+    # deixava o canvas fora da proporcao remota e o modo
+    # adaptativo devolvia faixa preta em cima/embaixo.
     PROPORCAO_REMOTA = 16 / 9
-    ALTURA_BARRA_RUSTDESK = 36
+    MARGENS_CANVAS_RUSTDESK = (12, 40)
+    # Proporcoes reais de tela: a deteccao pela janela inicial
+    # erra alguns pixels (decoracao, arredondamento, tamanho
+    # salvo); perto de uma proporcao conhecida, usa ela.
+    PROPORCOES_CONHECIDAS = (
+        4 / 3, 5 / 4, 3 / 2, 16 / 10, 16 / 9, 64 / 27,
+        43 / 18, 32 / 9, 9 / 16, 10 / 16, 3 / 4,
+    )
 
     @classmethod
     def _proporcao_da_janela(cls, largura, altura):
         """Proporcao do canvas remoto a partir da janela real.
 
         A janela conectada do RustDesk nasce no formato da tela
-        remota (+ barra no topo). Devolve None se o tamanho nao
-        e confiavel (janela auxiliar/pequena demais).
+        remota mais as margens internas do canvas. Devolve None
+        se o tamanho nao e confiavel (janela auxiliar/pequena).
         """
+        margem_x, margem_y = cls.MARGENS_CANVAS_RUSTDESK
         try:
-            largura = int(largura or 0)
-            altura_canvas = int(altura or 0) - cls.ALTURA_BARRA_RUSTDESK
+            largura_canvas = int(largura or 0) - margem_x
+            altura_canvas = int(altura or 0) - margem_y
         except (TypeError, ValueError):
             return None
-        if largura < 320 or altura_canvas < 200:
+        if largura_canvas < 320 or altura_canvas < 200:
             return None
-        proporcao = largura / altura_canvas
-        if not 0.6 <= proporcao <= 3.2:
+        proporcao = largura_canvas / altura_canvas
+        if not 0.5 <= proporcao <= 3.6:
             return None
+        conhecida = min(
+            cls.PROPORCOES_CONHECIDAS,
+            key=lambda p: abs(p - proporcao) / proporcao)
+        if abs(conhecida - proporcao) / proporcao <= 0.025:
+            return conhecida
         return proporcao
 
     @classmethod
     def _retangulo_overlay_area(cls, area, proporcao=None):
         x, y, largura, altura = cls._retangulo_global_area(area)
-        barra = cls.ALTURA_BARRA_RUSTDESK
+        margem_x, margem_y = cls.MARGENS_CANVAS_RUSTDESK
         proporcao = proporcao or cls.PROPORCAO_REMOTA
-        altura_janela = min(
-            altura, int(largura / proporcao) + barra)
-        largura_janela = int(
-            (altura_janela - barra) * proporcao)
-        if largura_janela > largura:
-            largura_janela = largura
-            altura_janela = int(largura / proporcao) + barra
+        # Maior canvas na proporcao remota que cabe na area;
+        # a janela e o canvas mais as margens internas. Um dos
+        # lados sempre encosta na area (maximizado na aba).
+        if (largura - margem_x) / max(altura - margem_y, 1) \
+                > proporcao:
+            # Altura limita: janela encosta em cima/embaixo.
+            altura_canvas = altura - margem_y
+            largura_canvas = int(altura_canvas * proporcao)
+        else:
+            # Largura limita: janela encosta dos lados.
+            largura_canvas = largura - margem_x
+            altura_canvas = int(largura_canvas / proporcao)
+        largura_janela = largura_canvas + margem_x
+        altura_janela = altura_canvas + margem_y
         return (
             x + max((largura - largura_janela) // 2, 0),
             y + max((altura - altura_janela) // 2, 0),
@@ -809,14 +834,14 @@ class GerenciadorJanelaRemota:
                 f"dentro da área {area_id} ({largura}x{altura})"
             )
             try:
-                self._vigiar_cliques_x11(int(janela.window_id))
+                self._registrar_sem_grab_x11(int(janela.window_id))
             except Exception:
                 # Vigia e acessorio (foco no clique): falhar aqui
                 # nao pode derrubar app nem desfazer o encaixe.
                 import traceback
 
                 _log(
-                    "vigia de cliques nao iniciou:\n"
+                    "registro sem grab nao iniciou:\n"
                     + traceback.format_exc()
                 )
             return None
@@ -830,7 +855,7 @@ class GerenciadorJanelaRemota:
     def liberar(self, janela):
         """Devolve a janela para a área de trabalho (desencaixa)."""
         if janela is not None:
-            self._parar_vigia_cliques_x11(int(janela.window_id))
+            self._limpar_registro_clique_x11(int(janela.window_id))
         try:
             if self.ambiente() == "x11" and self.em_overlay(janela):
                 self._liberar_overlay_x11(janela)
@@ -1131,25 +1156,12 @@ class GerenciadorJanelaRemota:
             ctypes.POINTER(ctypes.c_uint),
         ]
         lib.XQueryPointer.restype = ctypes.c_int
-        lib.XGrabButton.argtypes = [
-            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
-            ctypes.c_int, ctypes.c_uint, ctypes.c_int,
-            ctypes.c_int, ulong, ulong,
-        ]
-        lib.XAllowEvents.argtypes = [void_p, ctypes.c_int, ulong]
         # TODA funcao chamada precisa de assinatura: sem argtypes
         # o ctypes passa o Display* (int Python) como c_int de 32
-        # bits, truncando o ponteiro de 64 bits. XPending e
-        # XUngrabButton entraram sem assinatura no vigia de
-        # cliques assincrono (614f115): a thread do vigia chamava
-        # XPending(display_truncado) logo apos o Tentar encaixar
-        # e o processo inteiro caia (relato real 01/01 23:37).
+        # bits, truncando o ponteiro de 64 bits e derrubando o
+        # processo (relato real 01/01 23:37).
         lib.XPending.argtypes = [void_p]
         lib.XPending.restype = ctypes.c_int
-        lib.XUngrabButton.argtypes = [
-            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
-        ]
-        lib.XUngrabButton.restype = ctypes.c_int
         lib.XSetWindowBorderWidth.argtypes = [
             void_p, ulong, ctypes.c_uint,
         ]
@@ -1166,11 +1178,10 @@ class GerenciadorJanelaRemota:
             "XReparentWindow", "XSendEvent", "XFlush",
             "XDeleteProperty", "XClearArea", "XSync",
             "XSelectInput", "XNextEvent", "XGetInputFocus",
-            "XGrabButton", "XAllowEvents",
         ):
             getattr(lib, nome).restype = ctypes.c_int
         lib.XFree.restype = ctypes.c_int
-        # Varias threads usam Xlib (vigia de cliques + interface,
+        # Varias threads usam Xlib (sondagem + interface,
         # displays separados): sem XInitThreads antes do primeiro
         # uso, o Xlib nao e seguro entre threads e pode cair.
         if not GerenciadorJanelaRemota._xlib_threads_pronto:
@@ -1784,8 +1795,8 @@ class GerenciadorJanelaRemota:
                 display, int(janela_id), False, 0, evento
             )
 
-    def _parar_vigia_cliques_x11(self, janela_id):
-        # Sem vigia com grab desde 02/01 (ver _vigiar_cliques_x11):
+    def _limpar_registro_clique_x11(self, janela_id):
+        # Sem grab desde 02/01 (ver _registrar_sem_grab_x11):
         # so limpa registro antigo, se existir.
         registro = self._vigias_clique.pop(int(janela_id), None)
         if registro is not None:
@@ -1794,7 +1805,7 @@ class GerenciadorJanelaRemota:
             except Exception:
                 pass
 
-    def _vigiar_cliques_x11(self, janela_id):
+    def _registrar_sem_grab_x11(self, janela_id):
         """NAO instala grab nenhum na janela filha.
 
         Video real 01/01 a noite: encaixe automatico apos
@@ -1822,14 +1833,23 @@ class GerenciadorJanelaRemota:
         return None
 
     def focar_se_clique_na_filha(self, janela, area=None):
-        """Se o usuario esta clicando dentro da filha, foca nela.
+        """Clique dentro da filha devolve o foco de teclado."""
+        return self._focar_por_sondagem(
+            janela, area=area, exigir_botao=True)
 
-        Sondagem com XQueryPointer: nao instala grab, nao
-        intercepta nem atrasa evento nenhum do mouse. So
-        observa posicao/botoes e, havendo botao apertado com
-        o ponteiro sobre a filha e foco em outra janela,
-        devolve o foco X a filha para o teclado seguinte.
-        Devolve True quando focou agora.
+    def focar_se_ponteiro_dentro(self, janela, area=None):
+        """Ponteiro dentro da filha devolve o foco de teclado."""
+        return self._focar_por_sondagem(
+            janela, area=area, exigir_botao=False)
+
+    def _focar_por_sondagem(self, janela, area=None,
+                            exigir_botao=True):
+        """Sondagem XQueryPointer, sem grab nem interceptacao.
+
+        So observa posicao/botoes. Com o ponteiro sobre a filha
+        (e botao apertado, quando exigido) e o foco preso no
+        Maxcast, devolve o foco X a filha. Foco de outro
+        aplicativo nunca e roubado. True quando focou agora.
         """
         if janela is None or self.ambiente() != "x11":
             return False
@@ -1879,7 +1899,7 @@ class GerenciadorJanelaRemota:
                 return False
             # Button1..5Mask = bits 8..12.
             botoes = int(mascara.value) & 0x1F00
-            if not botoes:
+            if exigir_botao and not botoes:
                 return False
             atributos = self._atributos_x11(
                 lib, display, janela_id)
@@ -1895,10 +1915,34 @@ class GerenciadorJanelaRemota:
             )
             if not dentro:
                 return False
-            if self._foco_atual_x11(lib, display) == janela_id:
+            foco_atual = self._foco_atual_x11(lib, display)
+            if foco_atual == janela_id:
                 return False
             area_id = (
                 int(area.winId()) if area is not None else None)
+            # So devolve foco que ja esta no Maxcast (area, topo
+            # do app ou ancestral da filha). Foco em outro app:
+            # o usuario saiu por conta propria, nao roubar.
+            permitidos = {janela_id, area_id}
+            try:
+                topo = area.window() if area is not None else None
+                if topo is not None:
+                    permitidos.add(int(topo.winId()))
+            except Exception:
+                pass
+            try:
+                permitidos.update(
+                    self._ancestrais_x11(lib, display, janela_id))
+            except Exception:
+                pass
+            try:
+                # Raiz = nenhuma janela focada, nao outro app.
+                permitidos.add(
+                    int(lib.XDefaultRootWindow(display)))
+            except Exception:
+                pass
+            if foco_atual and int(foco_atual) not in permitidos:
+                return False
             if janela_id in self._overlays:
                 focou = self._focar_overlay_x11(
                     lib, display, janela_id)
@@ -1906,7 +1950,7 @@ class GerenciadorJanelaRemota:
                 focou = self._ativar_janela_x11(
                     lib, display, janela_id, area_id=area_id)
             _log(
-                "clique dentro da filha detectado sem grab "
+                "ponteiro dentro da filha detectado sem grab "
                 f"(botoes={botoes:#x} pos={janela_x.value},"
                 f"{janela_y.value}); foco devolvido: {focou}"
             )

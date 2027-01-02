@@ -511,3 +511,20 @@ class TestServicoWindowsCodigo(unittest.TestCase):
         self.assertIn("RUNNING", bat)
         self.assertIn("Executar como administrador", bat)
         self.assertNotIn("taskkill /", bat.lower())
+
+
+def test_obter_id_com_espera_tem_prazo_total(monkeypatch):
+    import time as _t
+    from app.client.rustdesk import RustDesk
+    monkeypatch.setattr(RustDesk, "obter_id",
+                        classmethod(lambda cls: (_ for _ in ()).throw(
+                            RuntimeError("sem id"))))
+    monkeypatch.setattr(RustDesk, "diagnostico_host",
+                        classmethod(lambda cls: "diag"))
+    inicio = _t.monotonic()
+    try:
+        RustDesk.obter_id_com_espera(prazo=1, intervalo=0.2)
+        raise AssertionError("devia falhar")
+    except RuntimeError as erro:
+        assert "não apareceu" in str(erro)
+    assert _t.monotonic() - inicio < 5

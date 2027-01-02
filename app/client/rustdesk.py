@@ -52,6 +52,8 @@ class RustDesk:
         return diretorio_trabalho_rustdesk(cls.EXECUTAVEL)
 
     TIMEOUT = 10
+    TIMEOUT_CONSULTA = 3
+    _cache_servico = (0.0, None)
     _processo_host = None
     _processo_tray = None
     # Aviso visivel na tela do Cliente quando o codigo aparece
@@ -265,18 +267,22 @@ class RustDesk:
         """
         if not eh_windows():
             return None
+        agora = time.monotonic()
+        quando, valor = cls._cache_servico
+        if valor is not None and agora - quando < 5:
+            return valor
         try:
             resultado = subprocess.run(
                 ["sc.exe", "query", "RustDesk"],
                 capture_output=True, text=True,
-                timeout=cls.TIMEOUT, check=False)
+                timeout=cls.TIMEOUT_CONSULTA, check=False)
         except Exception:
             return "desconhecido"
         estado = re.search(r"STATE\s*:\s*\d+\s+(\w+)",
                            resultado.stdout or "")
-        if estado:
-            return estado.group(1).upper()
-        return "nao_instalado"
+        valor = estado.group(1).upper() if estado else "nao_instalado"
+        cls._cache_servico = (agora, valor)
+        return valor
 
     @classmethod
     def host_rodando(cls):
@@ -476,18 +482,28 @@ class RustDesk:
 
     @classmethod
     def obter_id_com_espera(cls, tentativas=15, intervalo=2,
-                            dormir=time.sleep):
-        """Espera o host gerar o código na primeira abertura."""
+                            dormir=time.sleep, prazo=20):
+        """Espera o host gerar o código, com prazo total curto.
+
+        Antes: 15 tentativas x (sc + dois --get-id de 10s) =
+        minutos em "Preparando..." sem codigo nem erro (print
+        Windows 02/01). Agora prazo total: codigo ou erro
+        claro com diagnostico em segundos.
+        """
+        limite = time.monotonic() + prazo
         ultimo = None
         for tentativa in range(max(1, tentativas)):
             try:
                 return cls.obter_id()
-            except RuntimeError as erro:
+            except Exception as erro:
                 ultimo = erro
-                if tentativa + 1 < tentativas:
-                    dormir(intervalo)
+                restante = limite - time.monotonic()
+                if restante <= 0 or tentativa + 1 >= tentativas:
+                    break
+                dormir(min(intervalo, restante))
         raise RuntimeError(
-            "O código não apareceu. Feche e abra o Maxcast "
+            "O código não apareceu em "
+            f"{prazo} segundos. Feche e abra o Maxcast "
             "Assist de novo; se continuar, rode o instalador "
             "uma vez como administrador (botão direito) e "
             f"abra de novo. ({ultimo})\nDiagnóstico:\n"
@@ -512,9 +528,12 @@ class RustDesk:
             [str(executavel), "--get-id"],
             cwd=diretorio_trabalho_rustdesk(str(executavel)),
             capture_output=True, text=True,
-            timeout=cls.TIMEOUT, check=False,
+            timeout=cls.TIMEOUT_CONSULTA, check=False,
             env=cls.ambiente())
-        identificador = (resultado.stdout or "").strip()
+        # --get-id pode imprimir avisos junto do numero.
+        achado = re.search(r"\b(\d{6,12})\b",
+                           resultado.stdout or "")
+        identificador = achado.group(1) if achado else ""
         if resultado.returncode == 0 and cls.validar_id(
                 identificador):
             return identificador
@@ -541,12 +560,20 @@ class RustDesk:
         """
         cls.garantir_permissao_execucao()
         erros = []
-        if eh_windows() and \
-                cls.servico_windows_estado() == "RUNNING":
-            for pasta in reversed(cls.pastas_config_rustdesk()):
+        if eh_windows():
+            # Config primeiro: leitura de arquivo, sem travar
+            # em --get-id encaminhado ao servico (timeout a
+            # cada tentativa = preparando infinito). Servico
+            # rodando: codigo dele (ultima pasta) primeiro.
+            pastas = cls.pastas_config_rustdesk()
+            if cls.servico_windows_estado() == "RUNNING":
+                pastas = list(reversed(pastas))
+            for pasta in pastas:
                 identificador = cls._id_da_config(pasta)
                 if identificador:
                     return identificador
+        if eh_windows() and \
+                cls.servico_windows_estado() == "RUNNING":
             for candidato in (
                     Path(os.environ.get(
                         "ProgramFiles", r"C:\Program Files"))

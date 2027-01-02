@@ -23,5 +23,5 @@ class ConsultaIDThread(QThread):
                 self.sucesso.emit(RustDesk.obter_id_com_espera())
             else:
                 self.sucesso.emit(RustDesk.obter_id())
-        except RuntimeError as erro:
+        except Exception as erro:  # nunca morrer em silencio: tela ficava em Preparando para sempre
             self.falha.emit(str(erro))

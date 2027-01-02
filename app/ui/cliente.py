@@ -725,8 +725,28 @@ class JanelaCliente(QMainWindow):
             lambda: self.refresh_button.setEnabled(True)
         )
         self.consulta_id_thread.start()
+        # Vigia: preparando nunca pode ser infinito. Se a
+        # consulta travar (host/servico), erro claro e botao
+        # liberado em 30s, mesmo com a thread ainda viva.
+        geracao = getattr(self, "_consulta_geracao", 0) + 1
+        self._consulta_geracao = geracao
+        QTimer.singleShot(
+            30000, lambda: self._consulta_expirou(geracao))
+
+    def _consulta_expirou(self, geracao):
+        if geracao != getattr(self, "_consulta_geracao", None):
+            return
+        if self.status_estado != "consultando":
+            return
+        self.falha_codigo(
+            "A preparação demorou demais neste computador. "
+            "Feche o RustDesk (ícone perto do relógio), "
+            "abra o Maxcast Assist de novo e, se continuar, "
+            "rode o instalador uma vez como administrador "
+            "(botão direito).")
 
     def atualizar_codigo(self, identificador):
+        self._consulta_geracao = getattr(self, "_consulta_geracao", 0) + 1
         self.codigo_atual = identificador
         self.codigo_label.setText(identificador)
         self.status_estado = "pronto"

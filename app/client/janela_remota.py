@@ -686,21 +686,46 @@ class GerenciadorJanelaRemota:
     # do PC"). Casando a janela com a proporcao remota, a
     # imagem preenche a janela sem borda e sem corte; a sobra
     # da area mostra o fundo azul-marinho do Maxcast.
+    # Padrao so quando nao da para detectar: cada cliente tem
+    # uma tela (1440x900=16:10, 1280x720=16:9, 1024x768=4:3) e
+    # ninguem deve mudar a resolucao do PC para caber na aba
+    # (relato 02/01). A proporcao real e detectada da janela
+    # do RustDesk ja conectada, antes de posicionar o overlay.
     PROPORCAO_REMOTA = 16 / 9
     ALTURA_BARRA_RUSTDESK = 36
 
     @classmethod
-    def _retangulo_overlay_area(cls, area):
+    def _proporcao_da_janela(cls, largura, altura):
+        """Proporcao do canvas remoto a partir da janela real.
+
+        A janela conectada do RustDesk nasce no formato da tela
+        remota (+ barra no topo). Devolve None se o tamanho nao
+        e confiavel (janela auxiliar/pequena demais).
+        """
+        try:
+            largura = int(largura or 0)
+            altura_canvas = int(altura or 0) - cls.ALTURA_BARRA_RUSTDESK
+        except (TypeError, ValueError):
+            return None
+        if largura < 320 or altura_canvas < 200:
+            return None
+        proporcao = largura / altura_canvas
+        if not 0.6 <= proporcao <= 3.2:
+            return None
+        return proporcao
+
+    @classmethod
+    def _retangulo_overlay_area(cls, area, proporcao=None):
         x, y, largura, altura = cls._retangulo_global_area(area)
         barra = cls.ALTURA_BARRA_RUSTDESK
+        proporcao = proporcao or cls.PROPORCAO_REMOTA
         altura_janela = min(
-            altura, int(largura / cls.PROPORCAO_REMOTA) + barra)
+            altura, int(largura / proporcao) + barra)
         largura_janela = int(
-            (altura_janela - barra) * cls.PROPORCAO_REMOTA)
+            (altura_janela - barra) * proporcao)
         if largura_janela > largura:
             largura_janela = largura
-            altura_janela = int(
-                largura / cls.PROPORCAO_REMOTA) + barra
+            altura_janela = int(largura / proporcao) + barra
         return (
             x + max((largura - largura_janela) // 2, 0),
             y + max((altura - altura_janela) // 2, 0),
@@ -913,7 +938,8 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11" and self.em_overlay(janela):
                 registro = self._overlays[int(janela.window_id)]
                 if registro.get("visivel"):
-                    retangulo = self._retangulo_overlay_area(area)
+                    retangulo = self._retangulo_overlay_area(
+                        area, registro.get("proporcao"))
                     registro["retangulo"] = retangulo
                     lib, display = self._abrir_display()
                     try:
@@ -1061,6 +1087,12 @@ class GerenciadorJanelaRemota:
             void_p, ulong, ctypes.c_int, ctypes.c_int,
             ctypes.c_uint, ctypes.c_uint,
         ]
+        lib.XMoveWindow.argtypes = [
+            void_p, ulong, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.XMoveWindow.restype = ctypes.c_int
+        lib.XLowerWindow.argtypes = [void_p, ulong]
+        lib.XLowerWindow.restype = ctypes.c_int
         lib.XChangeProperty.argtypes = [
             void_p, ulong, ulong, ulong, ctypes.c_int,
             ctypes.c_int, void_p, ctypes.c_int,
@@ -2288,13 +2320,30 @@ class GerenciadorJanelaRemota:
     def _sobrepor_x11(self, janela, area):
         """Posiciona a janela gerenciada sobre a area da aba."""
         janela_id = int(janela.window_id)
-        retangulo = self._retangulo_overlay_area(area)
         lib, display = self._abrir_display()
         try:
-            if self._atributos_x11(
-                    lib, display, janela_id) is None:
+            atributos_iniciais = self._atributos_x11(
+                lib, display, janela_id)
+            if atributos_iniciais is None:
                 raise ErroEncaixe(
                     "A janela da sessão sumiu antes do encaixe.")
+            # Proporcao real da tela do cliente, detectada da
+            # janela ja conectada (atributos atuais; reserva:
+            # tamanho da identificacao). Sem assumir 16:9.
+            proporcao = self._proporcao_da_janela(
+                atributos_iniciais.get("largura"),
+                atributos_iniciais.get("altura")) or (
+                self._proporcao_da_janela(
+                    getattr(janela, "largura", 0),
+                    getattr(janela, "altura", 0)))
+            retangulo = self._retangulo_overlay_area(
+                area, proporcao)
+            _log(
+                f"overlay X11: janela {janela_id} tamanho "
+                f"inicial {atributos_iniciais.get('largura')}x"
+                f"{atributos_iniciais.get('altura')}, proporcao "
+                f"remota detectada="
+                f"{proporcao if proporcao else 'padrao 16:9'}")
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=True)
             # SEM _NET_WM_STATE_ABOVE e SEM transient-for:
@@ -2327,7 +2376,8 @@ class GerenciadorJanelaRemota:
         finally:
             lib.XCloseDisplay(display)
         self._overlays[janela_id] = {
-            "retangulo": retangulo, "visivel": True}
+            "retangulo": retangulo, "visivel": True,
+            "proporcao": proporcao}
         _log(
             f"overlay X11 ok: janela {janela_id} gerenciada "
             f"sobre a area {retangulo[2]}x{retangulo[3]}"
@@ -2352,14 +2402,15 @@ class GerenciadorJanelaRemota:
     def mostrar_overlay(self, janela, area, visivel, focar=False):
         """Esconde/mostra o overlay conforme a aba na tela.
 
-        Esconder e MINIMIZAR de verdade (XIconifyWindow, o
-        mesmo que o botao minimizar da janela): relato 02/01,
-        XUnmapWindow direto fazia o RustDesk FECHAR a janela
-        da sessao ao abrir outro app/clicar fora do Maxcast
-        (janela Flutter desmapeada por fora = encerramento).
-        Minimizada pelo WM a sessao continua viva, como no
-        modo janela; ao voltar, XMapWindow restaura sobre a
-        area. Devolve False se nao esta em overlay.
+        Esconder e MOVER PARA FORA DA TELA, sem mudar estado
+        nenhum no WM: relato 02/01, XUnmapWindow fechava a
+        sessao e minimizar (XIconifyWindow) TAMBEM continuou
+        fechando ao clicar fora/abrir outro app -- janela
+        Flutter do fork trata desmapear/minimizar por fora
+        como encerramento. Fora da tela ela continua mapeada,
+        pintando e viva, igual ao modo janela; ao voltar,
+        reposiciona sobre a area. Devolve False se nao esta
+        em overlay.
         """
         if janela is None or self.ambiente() != "x11":
             return False
@@ -2376,14 +2427,16 @@ class GerenciadorJanelaRemota:
             # preta no teste real (02/01). Quem confere se o
             # RustDesk encolheu sozinho e o redimensionar().
             if (not focar and tuple(registro.get("retangulo") or ())
-                    == tuple(self._retangulo_overlay_area(area))):
+                    == tuple(self._retangulo_overlay_area(
+                        area, registro.get("proporcao")))):
                 return True
         try:
             lib, display = self._abrir_display()
             try:
                 if visivel:
                     retangulo = (
-                        self._retangulo_overlay_area(area)
+                        self._retangulo_overlay_area(
+                            area, registro.get("proporcao"))
                         if area is not None
                         else registro["retangulo"])
                     registro["retangulo"] = retangulo
@@ -2391,17 +2444,27 @@ class GerenciadorJanelaRemota:
                         lib, display, janela_id, retangulo,
                         focar=focar, levantar=True)
                 else:
-                    # NUNCA XUnmapWindow: desmapear por fora
-                    # fechava a sessao do RustDesk (02/01).
-                    # Iconify = minimizar pelo WM, sessao viva.
-                    lib.XIconifyWindow(
+                    # NUNCA XUnmapWindow nem XIconifyWindow:
+                    # os dois fecharam a sessao no teste real
+                    # (02/01). Mover para fora da tela + baixar
+                    # nao muda estado no WM: continua mapeada
+                    # e viva. Se o WM prender a janela na tela,
+                    # o baixar deixa ela atras dos outros apps.
+                    _x, y, largura, _a = registro.get(
+                        "retangulo", (0, 0, 1100, 700))
+                    lib.XMoveWindow(
                         display, janela_id,
-                        int(lib.XDefaultScreen(display)))
+                        -int(largura) - 200, int(y))
+                    try:
+                        lib.XLowerWindow(display, janela_id)
+                    except Exception:
+                        pass
                     lib.XFlush(display)
                     _log(
                         f"overlay X11: janela {janela_id} "
-                        "minimizada (outra aba/app; sessao "
-                        "continua viva)")
+                        "movida para fora da tela (outra "
+                        "aba/app; sessao continua viva, sem "
+                        "minimizar nem desmapear)")
             finally:
                 lib.XCloseDisplay(display)
         except Exception:

@@ -56,6 +56,14 @@ class LibOverlayFake:
         self.mapeada = False
         return 1
 
+    def XMoveWindow(self, display, janela, x, y):
+        self.chamadas.append(("mover", x, y))
+        _x, _y, w, h = self.geometria
+        self.geometria = (x, y, w, h)
+
+    def XLowerWindow(self, display, janela):
+        self.chamadas.append("lower")
+
     def XDefaultScreen(self, display):
         return 0
 
@@ -190,10 +198,11 @@ class TestOverlay(unittest.TestCase):
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
         gerenciador.preparar_encaixe(janela, AreaFake())
         self.assertNotIn("reparent", lib.chamadas)
-        # Janela casada com a proporcao remota 16:9 (+barra),
-        # centrada: sem faixa preta dentro dela.
+        # Janela casada com a proporcao detectada da janela
+        # real 912x713 (canvas 912x677), centrada: sem faixa
+        # preta dentro dela e sem assumir 16:9.
         self.assertIn(
-            ("moveresize", 510, 150, 1180, 700), lib.chamadas)
+            ("moveresize", 653, 150, 894, 700), lib.chamadas)
         self.assertTrue(gerenciador.em_overlay(janela))
         saudavel, _motivo = gerenciador.saude_encaixe_detalhada(
             janela, AreaFake())
@@ -206,10 +215,14 @@ class TestOverlay(unittest.TestCase):
         gerenciador.preparar_encaixe(janela, area)
         self.assertTrue(
             gerenciador.mostrar_overlay(janela, area, False))
-        # Esconder = minimizar pelo WM; XUnmapWindow direto
-        # fechava a sessao do RustDesk (relato 02/01).
-        self.assertIn("iconify", lib.chamadas)
+        # Esconder = mover para fora da tela: unmap E
+        # iconify fecharam a sessao no teste real (02/01).
+        self.assertNotIn("iconify", lib.chamadas)
         self.assertNotIn("unmap", lib.chamadas)
+        self.assertTrue(any(
+            isinstance(c, tuple) and c[0] == "mover" and c[1] < 0
+            for c in lib.chamadas))
+        self.assertTrue(lib.mapeada)  # continua viva/mapeada
         saudavel, _ = gerenciador.saude_encaixe_detalhada(
             janela, area)
         self.assertIsNone(saudavel)  # escondido nao e falha
@@ -224,16 +237,16 @@ class TestOverlay(unittest.TestCase):
         gerenciador.redimensionar(
             janela, AreaFake(x=320, y=160, largura=1500,
                              altura=650))
-        # Segue o resize mantendo a proporcao remota.
+        # Segue o resize mantendo a proporcao detectada.
         self.assertIn(
-            ("moveresize", 524, 160, 1091, 650), lib.chamadas)
+            ("moveresize", 656, 160, 827, 650), lib.chamadas)
         gerenciador.liberar(janela)
         self.assertFalse(gerenciador.em_overlay(janela))
         self.assertNotIn("reparent", lib.chamadas)
         # Deslocada da area, tamanho normal de janela.
         ultimo = [c for c in lib.chamadas
                   if isinstance(c, tuple)][-1]
-        self.assertEqual(ultimo, ("moveresize", 564, 200, 1091, 650))
+        self.assertEqual(ultimo, ("moveresize", 696, 200, 827, 650))
         self.assertTrue(lib.mapeada)
 
 
@@ -270,10 +283,8 @@ class TestSemPiscada(unittest.TestCase):
         lib.geometria = (300, 150, 912, 713)  # encolheu
         lib.chamadas.clear()
         gerenciador.redimensionar(janela, area)
-        # Janela casada com a proporcao remota 16:9 (+barra),
-        # centrada: sem faixa preta dentro dela.
         self.assertIn(
-            ("moveresize", 510, 150, 1180, 700), lib.chamadas)
+            ("moveresize", 653, 150, 894, 700), lib.chamadas)
         self.assertNotIn("raise", lib.chamadas)
         self.assertNotIn("map", lib.chamadas)
 
@@ -318,3 +329,57 @@ class TestSemPiscada(unittest.TestCase):
         gerenciador.redimensionar(janela, area)
         self.assertNotIn("raise", lib.chamadas)
         self.assertNotIn("map", lib.chamadas)
+
+
+class TestProporcoesRemotas(unittest.TestCase):
+    """Cada cliente tem uma tela: caber sem mudar resolucao."""
+
+    def _retangulo(self, largura_remota, altura_remota):
+        proporcao = GerenciadorJanelaRemota._proporcao_da_janela(
+            largura_remota, altura_remota + 36)
+        area = AreaFake(x=0, y=0, largura=1900, altura=880)
+        return proporcao, (
+            GerenciadorJanelaRemota._retangulo_overlay_area(
+                area, proporcao))
+
+    def test_16_10_1440x900_cabe_completinha(self):
+        proporcao, (x, y, largura, altura) = self._retangulo(
+            1440, 900)
+        self.assertAlmostEqual(proporcao, 16 / 10, places=3)
+        self.assertAlmostEqual(
+            largura / (altura - 36), 16 / 10, places=2)
+        self.assertLessEqual(largura, 1900)
+        self.assertLessEqual(altura, 880)
+
+    def test_16_9_1280x720_cabe_completinha(self):
+        proporcao, (x, y, largura, altura) = self._retangulo(
+            1280, 720)
+        self.assertAlmostEqual(proporcao, 16 / 9, places=3)
+        self.assertAlmostEqual(
+            largura / (altura - 36), 16 / 9, places=2)
+        self.assertLessEqual(altura, 880)
+
+    def test_4_3_1024x768_cabe_completinha(self):
+        proporcao, (x, y, largura, altura) = self._retangulo(
+            1024, 768)
+        self.assertAlmostEqual(proporcao, 4 / 3, places=3)
+        self.assertAlmostEqual(
+            largura / (altura - 36), 4 / 3, places=2)
+        self.assertLessEqual(largura, 1900)
+        self.assertLessEqual(altura, 880)
+
+    def test_janela_pequena_nao_detecta(self):
+        self.assertIsNone(
+            GerenciadorJanelaRemota._proporcao_da_janela(10, 10))
+
+    def test_sobrepor_detecta_proporcao_da_janela_real(self):
+        gerenciador, lib = gerenciador_com_fake()
+        # Janela conectada de um cliente 1440x900 (16:10),
+        # escalada pelo RustDesk + barra.
+        lib.geometria = (100, 100, 1440, 936)
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador.preparar_encaixe(janela, AreaFake())
+        _x, _y, largura, altura = lib.geometria
+        self.assertAlmostEqual(
+            largura / (altura - 36), 16 / 10, places=2)
+        self.assertLessEqual(altura, 700)

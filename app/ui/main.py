@@ -1177,6 +1177,10 @@ class MainWindow(QMainWindow):
                 )
 
         elif evento.event == "disconnected":
+            _log_encaixe(
+                f"sessao {evento.connection_id} encerrada: "
+                "motivo=IPC disconnected (desconexao real do "
+                "outro lado)")
             self._sessoes_pendentes.pop(evento.connection_id, None)
             existente = self._encontrar_sessao(
                 evento.connection_id, evento.peer_id
@@ -1754,6 +1758,9 @@ class MainWindow(QMainWindow):
         sessao = self.sessoes_ativas.get(connection_id)
         if sessao is None:
             return False
+        _log_encaixe(
+            f"sessao {connection_id} encerrada: "
+            "motivo=botao Encerrar do tecnico")
         if (
             sessao.get("estado_conexao") == "aguardando"
             and not sessao.get("teste")
@@ -1921,6 +1928,15 @@ class MainWindow(QMainWindow):
                 janela_visivel = False
         elif estava_fora:
             janela_visivel = False
+        elif ativa is None and any(
+                sessao.get("encaixada")
+                for sessao in list(getattr(
+                    self, "sessoes_ativas", {}).values())):
+            # Sem janela ativa = clique fora (area de
+            # trabalho): esconde o overlay (fora da tela, sem
+            # encerrar) ate o tecnico voltar ao Maxcast.
+            self._usuario_em_outro_app = True
+            janela_visivel = False
         for sessao in list(
                 getattr(self, "sessoes_ativas", {}).values()):
             if not sessao.get("encaixada"):
@@ -2045,6 +2061,26 @@ class MainWindow(QMainWindow):
                 continue
             if existe:
                 sessao["janela_sumida_ticks"] = 0
+            elif (
+                getattr(self, "_usuario_em_outro_app", False)
+                or (
+                    sessao.get("encaixada")
+                    and not getattr(
+                        self.gerenciador_janela,
+                        "overlay_visivel", lambda _j: True)(janela)
+                )
+            ):
+                # Clicar fora/trocar de app NUNCA encerra: com o
+                # overlay escondido de proposito ou o tecnico
+                # em outro app, janela nao respondendo nao conta
+                # como sumida (relato 02/01).
+                if sessao.get("janela_sumida_ticks"):
+                    _log_encaixe(
+                        f"sessao {connection_id} janela nao "
+                        "respondendo com overlay escondido/"
+                        "outro app: ignorado, sessao mantida")
+                sessao["janela_sumida_ticks"] = 0
+                continue
             else:
                 # Relato 02/01: abrir outro app/clicar fora
                 # fechava a janela do RustDesk. Minimizada ou
@@ -2060,16 +2096,12 @@ class MainWindow(QMainWindow):
                     f"{sessao['janela_sumida_ticks']}/3 "
                     f"(outro_app="
                     f"{bool(getattr(self, '_usuario_em_outro_app', False))})")
-                if (
-                    sessao["janela_sumida_ticks"] < 3
-                    or getattr(
-                        self, "_usuario_em_outro_app", False)
-                ):
+                if sessao["janela_sumida_ticks"] < 3:
                     continue
                 _log_encaixe(
-                    f"sessao {connection_id} janela sumiu de "
-                    "vez (confirmado): encerrando aba e "
-                    "atendimento")
+                    f"sessao {connection_id} encerrada: "
+                    "motivo=janela sumiu de vez (confirmado "
+                    "em 3 ticks com a aba na tela)")
                 if sessao.get("atendimento_iniciado"):
                     self.banco_atendimentos.finalizar_atendimento(
                         connection_id

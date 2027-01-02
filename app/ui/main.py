@@ -67,9 +67,59 @@ FALHAS_SAUDE_PARA_LIBERAR = 10
 # para encaixar aguardando; o encaixe automatico exige connected.
 ESPERA_CONNECTED_JANELA_UNICA = ESTABILIZACAO_APOS_CONNECTED
 
+
+def amostra_pintando(imagem):
+    """True se a amostra tem conteudo, False se e so branco.
+
+    Foto 02/01: sessao toda branca dentro da aba, cronometro
+    contando, e no PC do cliente nada para aceitar. Aquilo era
+    a pagina de espera do RustDesk (host nao aceitou), mas a
+    janela mapeada/estavel confirmava a sessao como conectada.
+    Janela de espera e branca uniforme; tela remota de verdade
+    tem conteudo. Amostra vazia/invalida devolve None (nao
+    bloqueia: sem prova, vale o comportamento antigo).
+    """
+    try:
+        largura = imagem.width()
+        altura = imagem.height()
+    except Exception:
+        return None
+    if largura < 50 or altura < 50:
+        return None
+    total = 0
+    conteudo = 0
+    for y in range(altura // 10, altura, max(1, altura // 20)):
+        for x in range(largura // 10, largura,
+                       max(1, largura // 20)):
+            cor = imagem.pixelColor(x, y)
+            total += 1
+            if cor.red() < 245 or cor.green() < 245 \
+                    or cor.blue() < 245:
+                conteudo += 1
+    if not total:
+        return None
+    return conteudo / total > 0.02
+
+
+def janela_sessao_pintando(janela):
+    """Amostra os pixels da janela da sessao (X11/Windows)."""
+    try:
+        tela = QGuiApplication.primaryScreen()
+        if tela is None:
+            return None
+        foto = tela.grabWindow(int(janela.window_id))
+        if foto.isNull():
+            return None
+        return amostra_pintando(foto.toImage())
+    except Exception:
+        return None
+
+
 from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, Signal, QLockFile, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import (
+    QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -944,6 +994,20 @@ class MainWindow(QMainWindow):
             return False
         if agora - desde < CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC:
             return False
+        # Janela estavel mas toda branca = pagina de espera do
+        # RustDesk, host ainda nao aceitou (foto 02/01). Nao
+        # confirma, nao encaixa o retangulo branco e nao registra
+        # atendimento: segue aguardando o aceite pintar a tela.
+        if janela_sessao_pintando(janela) is False:
+            if not sessao.get("avisou_janela_branca"):
+                sessao["avisou_janela_branca"] = True
+                _log_encaixe(
+                    f"sessao {connection_id} janela toda branca "
+                    "(pagina de espera do RustDesk): nao confirmo "
+                    "nem encaixo; aguardando aceite no PC do "
+                    "cliente pintar a tela")
+            self._avisar_aguardando(connection_id)
+            return False
         self._confirmar_sessao(
             connection_id, janela, selecionar=False,
             via_janela_estavel=True,
@@ -1045,10 +1109,11 @@ class MainWindow(QMainWindow):
         pagina = sessao.get("pagina")
         if pagina is not None:
             pagina.mostrar_aguardando(
-                "Ainda não localizei a janela desta sessão. "
-                "Confira se o cliente autorizou e se a tela dele "
-                "abriu no RustDesk; assim que ela aparecer, entra "
-                "aqui dentro do Maxcast."
+                "Aguardando o cliente aceitar no PC dele. Se não "
+                "chegou nenhum pedido para aceitar lá, feche e "
+                "abra o Maxcast Assist (Cliente) de novo no PC "
+                "dele e confira o código. Assim que ele aceitar, "
+                "a tela entra aqui dentro do Maxcast."
             )
             pagina.definir_pode_encerrar(True)
 

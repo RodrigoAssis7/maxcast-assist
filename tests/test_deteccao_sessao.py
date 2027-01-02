@@ -254,7 +254,7 @@ class TestDeteccaoSemIPC(unittest.TestCase):
         self.window._detectar_janelas_sessoes()
         pagina = sessao["pagina"]
         self.assertIn(
-            "Ainda não localizei a janela",
+            "Aguardando o cliente aceitar",
             pagina.fallback_mensagem.text(),
         )
         self.assertTrue(pagina.botao_encerrar.isEnabled())

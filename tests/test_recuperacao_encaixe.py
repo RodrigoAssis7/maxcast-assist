@@ -290,3 +290,18 @@ class TestCrashTentarEncaixarBlindagem(TestRecuperacaoEncaixe):
         self.assertGreater(
             self.gerenciador.redimensionamentos, antes)
         self.assertTrue(sessao["encaixada"])
+
+
+class TestJanelaBrancaNaoConfirma(unittest.TestCase):
+    """Foto 02/01: retangulo branco nao e sessao conectada."""
+
+    def test_amostra_branca_e_conteudo(self):
+        from PySide6.QtGui import QColor, QImage
+        from app.ui.main import amostra_pintando
+        branca = QImage(400, 300, QImage.Format_RGB32)
+        branca.fill(QColor(255, 255, 255))
+        self.assertFalse(amostra_pintando(branca))
+        tela = QImage(400, 300, QImage.Format_RGB32)
+        tela.fill(QColor(30, 60, 90))
+        self.assertTrue(amostra_pintando(tela))
+        self.assertIsNone(amostra_pintando(QImage()))

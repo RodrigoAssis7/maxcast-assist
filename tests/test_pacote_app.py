@@ -221,8 +221,9 @@ class TestClienteHostEmbutido(unittest.TestCase):
             # Segunda vez reaproveita, não sobe outro host.
             self.assertIs(RustDesk.garantir_host(), processo)
         aceite.assert_called()
-        self.assertEqual(popen.call_count, 1)
-        self.assertEqual(popen.call_args[0][0][1], "--server")
+        # 1 host + 1 --option ao vivo (run usa Popen por dentro)
+        self.assertGreaterEqual(popen.call_count, 1)
+        self.assertEqual(popen.call_args_list[0][0][0][1], "--server")
         RustDesk._processo_host = None
 
     def test_host_sem_embutido_erro_claro(self):
@@ -320,5 +321,63 @@ class TestSessaoEmBranco(unittest.TestCase):
                       return_value=processo) as popen:
             RustDesk._processo_host = None
             RustDesk.garantir_host()
-        self.assertEqual(popen.call_args[0][0][1], "--tray")
+        self.assertEqual(popen.call_args_list[0][0][0][1], "--tray")
         RustDesk._processo_host = None
+
+
+class TestHostNaoAceita(unittest.TestCase):
+    """02/01: codigo na tela, nada para aceitar no outro PC."""
+
+    def _host(self, poll, ao_vivo):
+        from unittest.mock import MagicMock, patch
+        from app.client.rustdesk import RustDesk
+        processo = MagicMock()
+        processo.poll.return_value = poll
+        patches = [
+            patch.object(RustDesk, "garantir_permissao_execucao",
+                         return_value=True),
+            patch.object(RustDesk, "validar_executavel",
+                         return_value=(True, "ok")),
+            patch.object(RustDesk, "preparar_aceite_por_clique",
+                         return_value=True),
+            patch.object(RustDesk, "aplicar_opcao_ao_vivo",
+                         return_value=ao_vivo),
+            patch("app.client.rustdesk.subprocess.Popen",
+                  return_value=processo),
+        ]
+        mocks = [p.start() for p in patches]
+        vivo = mocks[3]
+        self.addCleanup(lambda: [p.stop() for p in patches])
+        RustDesk._processo_host = None
+        self.addCleanup(
+            lambda: setattr(RustDesk, "_processo_host", None))
+        return RustDesk, processo, vivo
+
+    def test_host_existente_recebe_aceite_ao_vivo(self):
+        # Processo novo sai rapido = ja havia host rodando com
+        # config antiga; aceite aplicado ao vivo nele.
+        RustDesk, _processo, vivo = self._host(poll=0, ao_vivo=True)
+        RustDesk.garantir_host(espera=0, dormir=lambda _: None)
+        vivo.assert_called_with("approve-mode", "click")
+
+    def test_host_existente_sem_aceite_erro_claro(self):
+        RustDesk, _processo, _vivo = self._host(
+            poll=0, ao_vivo=False)
+        with self.assertRaises(RuntimeError) as ctx:
+            RustDesk.garantir_host(espera=0, dormir=lambda _: None)
+        self.assertIn("aceite por clique", str(ctx.exception))
+
+    def test_aceite_grava_config_usuario_e_servico(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        with TemporaryDirectory() as tmp:
+            usuario = Path(tmp) / "usuario"
+            servico = Path(tmp) / "servico"
+            with patch.object(
+                    RustDesk, "pastas_config_rustdesk",
+                    return_value=[usuario, servico]):
+                self.assertTrue(
+                    RustDesk.preparar_aceite_por_clique())
+            for pasta in (usuario, servico):
+                texto = (pasta / "RustDesk2.toml").read_text()
+                self.assertIn("approve-mode = 'click'", texto)

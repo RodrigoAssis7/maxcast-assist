@@ -103,19 +103,70 @@ class RustDesk:
         return os.access(arquivo, os.X_OK)
 
     @classmethod
+    def pastas_config_rustdesk(cls):
+        """Pastas de config que o host pode estar lendo.
+
+        Windows instalado como servico roda como LocalService e
+        le ``C:\\Windows\\ServiceProfiles\\LocalService\\AppData\\
+        Roaming\\RustDesk\\config`` -- NAO o %APPDATA% do usuario.
+        Gravar approve-mode so no usuario era o bug do teste
+        02/01: codigo aparecia, mas no outro PC nao chegava nada
+        para aceitar (o servico seguia pedindo senha na config
+        dele) e o atendente ficava na janela branca de espera.
+        """
+        pastas = [cls._pasta_config_rustdesk()]
+        if eh_windows():
+            servico = Path(
+                os.environ.get("SystemRoot", r"C:\Windows")
+            ) / "ServiceProfiles" / "LocalService" / "AppData" \
+                / "Roaming" / "RustDesk" / "config"
+            if servico.parent.parent.is_dir():
+                pastas.append(servico)
+        return pastas
+
+    @classmethod
     def preparar_aceite_por_clique(cls):
-        """Cliente aceita a conexão clicando, sem senha digitada."""
+        """Cliente aceita a conexão clicando, sem senha digitada.
+
+        Grava em TODAS as pastas de config possiveis (usuario e
+        servico do Windows). Pasta sem permissao e ignorada aqui;
+        quem garante o aceite no host ja rodando e
+        aplicar_opcao_ao_vivo().
+        """
+        gravou = False
+        for pasta in cls.pastas_config_rustdesk():
+            try:
+                cls._definir_opcao_toml(
+                    pasta / "RustDesk2.toml", "approve-mode",
+                    "click", secao="options")
+                gravou = True
+            except Exception:
+                continue
+        return gravou
+
+    @classmethod
+    def aplicar_opcao_ao_vivo(cls, chave, valor):
+        """Aplica opcao no host JA rodando, via IPC do RustDesk.
+
+        Host desanexado de um teste anterior continua vivo com a
+        config antiga em memoria: gravar o arquivo nao muda o
+        comportamento dele, e subir outro processo so encaminha
+        para o existente. ``--option chave valor`` fala com o
+        servidor rodando e aplica na hora.
+        """
         try:
-            pasta = cls._pasta_config_rustdesk()
-            cls._definir_opcao_toml(
-                pasta / "RustDesk2.toml", "approve-mode",
-                "click", secao="options")
-            return True
+            resultado = subprocess.run(
+                [cls.EXECUTAVEL, "--option", chave, valor],
+                cwd=cls._diretorio_trabalho(),
+                capture_output=True, text=True,
+                timeout=cls.TIMEOUT, check=False,
+                env=cls.ambiente())
+            return resultado.returncode == 0
         except Exception:
             return False
 
     @classmethod
-    def garantir_host(cls):
+    def garantir_host(cls, espera=1.2, dormir=time.sleep):
         """Sobe o host do RustDesk embutido para receber conexão.
 
         Sem isso o app do cliente só consultava o código e
@@ -160,6 +211,26 @@ class RustDesk:
         except OSError as erro:
             raise RuntimeError(
                 f"Erro ao preparar a conexão: {erro}")
+        # Codigo na tela nao prova host aceitavel: --get-id le o
+        # arquivo de config mesmo com host morto/velho. Espera o
+        # processo recem-subido: se ele sai rapido, ja havia um
+        # host rodando (servico oficial ou resto de teste
+        # anterior) com a config antiga em memoria -- aplica o
+        # aceite por clique AO VIVO nele. Se nem isso der, erro
+        # claro em vez de mostrar codigo que ninguem aceita.
+        dormir(espera)
+        if cls._processo_host.poll() is not None:
+            cls._processo_host = None
+            if not cls.aplicar_opcao_ao_vivo(
+                    "approve-mode", "click"):
+                raise RuntimeError(
+                    "Já havia um RustDesk rodando neste computador "
+                    "e não consegui deixar o aceite por clique "
+                    "pronto nele. Feche o RustDesk (ícone perto do "
+                    "relógio) e abra o Maxcast Assist de novo; se "
+                    "continuar, reinicie o computador.")
+        else:
+            cls.aplicar_opcao_ao_vivo("approve-mode", "click")
         return cls._processo_host
 
     @classmethod

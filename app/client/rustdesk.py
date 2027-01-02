@@ -1,7 +1,6 @@
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 from app.client.plataforma import (
@@ -145,137 +144,6 @@ class RustDesk:
         except OSError as erro:
             raise RuntimeError(f"Erro ao iniciar RustDesk: {erro}")
 
-    # -- lado cliente: receber conexão ------------------------------
-    @classmethod
-    def _host_rodando(cls):
-        """True se algum processo RustDesk já está de pé.
-
-        Serviço instalado, ``--server`` ou a janela principal:
-        qualquer um deles registra este computador e aceita a
-        conexão do técnico. Melhor esforço: se a consulta falhar,
-        devolve False e quem chama tenta subir o host.
-        """
-        try:
-            if eh_windows():
-                resultado = subprocess.run(
-                    ["tasklist", "/FI",
-                     "IMAGENAME eq rustdesk.exe", "/NH"],
-                    capture_output=True, text=True, timeout=5,
-                    check=False,
-                )
-                return "rustdesk.exe" in resultado.stdout.lower()
-            resultado = subprocess.run(
-                ["pgrep", "-a", "-f", "rustdesk"],
-                capture_output=True, text=True, timeout=5,
-                check=False,
-            )
-            nome = Path(cls.EXECUTAVEL).name.lower()
-            for linha in resultado.stdout.splitlines():
-                partes = linha.split(None, 1)
-                comando = partes[1].lower() if len(partes) > 1 else ""
-                # Ignora a própria consulta e comandos que só
-                # citam a palavra (editor, grep, etc.).
-                if "pgrep" in comando:
-                    continue
-                if nome in comando and (
-                    "--server" in comando
-                    or "--service" in comando
-                    or comando.rstrip().endswith(nome)
-                    or f"{nome} " in comando
-                ):
-                    return True
-            return False
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-
-    @classmethod
-    def garantir_aceite_por_clique(cls):
-        """Cliente aceita a sessão clicando, sem senha para passar.
-
-        Só grava ``approve-mode = 'click'`` se a opção ainda não
-        existir na configuração do RustDesk: uma escolha já feita
-        (ex.: só senha) é respeitada. Falha aqui não bloqueia;
-        devolve True se gravou, False se já existia ou falhou.
-        """
-        try:
-            arquivo = cls._pasta_config_rustdesk() / "RustDesk2.toml"
-            try:
-                texto = arquivo.read_text(
-                    encoding="utf-8", errors="replace")
-            except OSError:
-                texto = ""
-            if re.search(r"^\s*approve-mode\s*=", texto, re.M):
-                return False
-            return cls._definir_opcao_toml(
-                arquivo, "approve-mode", "click", secao="options")
-        except Exception:
-            return False
-
-    @classmethod
-    def garantir_host(cls, espera=1.5):
-        """Deixa este computador pronto para receber o técnico.
-
-        Mostrar o código não basta: sem um processo RustDesk de
-        pé, o computador não se registra e a conexão do técnico
-        não chega. Se já houver host rodando, não mexe. Senão
-        sobe ``rustdesk --server`` (sem janela); se ele sair na
-        hora e nada ficar de pé, abre o RustDesk normal como
-        reserva honesta. Devolve como ficou: ``ja-rodando``,
-        ``server`` ou ``janela``. Levanta RuntimeError se o
-        executável não existir ou nada subir.
-        """
-        if not os.path.isfile(cls.EXECUTAVEL):
-            raise RuntimeError(
-                "RustDesk não está instalado ou não foi encontrado "
-                f"neste computador ({cls.EXECUTAVEL})."
-            )
-        if not os.access(cls.EXECUTAVEL, os.X_OK):
-            raise RuntimeError(
-                "O RustDesk deste computador não tem permissão "
-                "de execução."
-            )
-
-        cls.garantir_aceite_por_clique()
-
-        if cls._host_rodando():
-            return "ja-rodando"
-
-        try:
-            processo = subprocess.Popen(
-                [cls.EXECUTAVEL, "--server"],
-                env=cls.ambiente(),
-                cwd=cls._diretorio_trabalho(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **opcoes_processo_desanexado()
-            )
-        except (PermissionError, OSError) as erro:
-            raise RuntimeError(
-                f"Não foi possível preparar a conexão: {erro}")
-
-        if espera:
-            time.sleep(espera)
-        if processo.poll() is None or cls._host_rodando():
-            return "server"
-
-        # --server saiu e nada ficou de pé (ex.: instalação que
-        # exige a janela principal): abre o RustDesk normal.
-        try:
-            cls.iniciar()
-        except RuntimeError:
-            raise RuntimeError(
-                "Não foi possível deixar este computador pronto "
-                "para receber o suporte."
-            )
-        if espera:
-            time.sleep(espera)
-        if cls._host_rodando():
-            return "janela"
-        raise RuntimeError(
-            "Não foi possível deixar este computador pronto "
-            "para receber o suporte."
-        )
-
     @staticmethod
     def _pasta_config_rustdesk():
         if eh_windows():
@@ -350,13 +218,18 @@ class RustDesk:
                 pasta / "peers" / f"{identificador}.toml",
                 "view-style", "adaptive", secao="options")
             # Barra da sessao recolhida: menos altura roubada
-            # da imagem e menos faixa de proporcao.
-            cls._definir_opcao_toml(
-                pasta / "RustDesk2.toml", "collapse-toolbar",
-                "Y", secao="options")
-            cls._definir_opcao_toml(
-                pasta / "peers" / f"{identificador}.toml",
-                "collapse-toolbar", "Y", secao="options")
+            # da imagem. A chave que o Flutter le e
+            # collapse_toolbar (com sublinhado, opcao padrao do
+            # usuario); a forma com hifen e a do cliente
+            # customizado. Gravar as duas, global e peer --
+            # so o hifen nao recolhia nada (foto 02/01).
+            for chave in ("collapse_toolbar", "collapse-toolbar"):
+                cls._definir_opcao_toml(
+                    pasta / "RustDesk2.toml", chave,
+                    "Y", secao="options")
+                cls._definir_opcao_toml(
+                    pasta / "peers" / f"{identificador}.toml",
+                    chave, "Y", secao="options")
             try:
                 from app.client.log_diagnostico import registrar
 

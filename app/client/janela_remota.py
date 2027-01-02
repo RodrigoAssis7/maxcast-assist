@@ -2260,6 +2260,63 @@ class GerenciadorJanelaRemota:
         "_NET_WM_STATE_MAXIMIZED_HORZ",
     )
 
+    # Listra branca (relato/foto 02/01): e a barra de abas
+    # INTERNA do RustDesk Flutter (logo, codigo da sessao,
+    # minimizar/maximizar/fechar), 28px logicos, que so some
+    # no fullscreen dele -- nao e decoracao do Mint, entao
+    # _MOTIF_WM_HINTS nao tira. Recorte: a janela sobe essa
+    # altura e ganha ela a mais, e uma mascara XShape deixa
+    # visivel so o retangulo da aba. A tela do outro PC cai
+    # exatamente na area, ponta a ponta, sem listra e sem
+    # cortar embaixo. Janela separada limpa a mascara.
+    _ALTURA_LISTRA_RUSTDESK = 36
+
+    @classmethod
+    def _retangulo_janela_overlay(cls, retangulo_area):
+        x, y, largura, altura = (int(v) for v in retangulo_area)
+        listra = cls._ALTURA_LISTRA_RUSTDESK
+        return (x, y - listra, largura, altura + listra)
+
+    def _recortar_listra_x11(self, lib, display, janela_id,
+                             largura, altura_area, aplicar=True):
+        """Mascara XShape: some a listra, fica a tela do PC."""
+        import ctypes
+
+        try:
+            funcao = getattr(lib, "XShapeCombineRectangles", None)
+            if funcao is None:
+                if not isinstance(lib, ctypes.CDLL):
+                    return False
+                xext = ctypes.CDLL("libXext.so.6")
+                funcao = xext.XShapeCombineRectangles
+                funcao.argtypes = [
+                    ctypes.c_void_p, ctypes.c_ulong,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_void_p, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int]
+                funcao.restype = ctypes.c_int
+            if aplicar:
+                class Retangulo(ctypes.Structure):
+                    _fields_ = [("x", ctypes.c_short),
+                                ("y", ctypes.c_short),
+                                ("width", ctypes.c_ushort),
+                                ("height", ctypes.c_ushort)]
+
+                ret = Retangulo(
+                    0, self._ALTURA_LISTRA_RUSTDESK,
+                    int(largura), int(altura_area))
+                # ShapeBounding=0, ShapeSet=0, YXBanded=0.
+                funcao(display, int(janela_id), 0, 0, 0,
+                       ctypes.byref(ret), 1, 0, 0)
+            else:
+                # Sem retangulos: volta a janela inteira.
+                funcao(display, int(janela_id), 0, 0, 0,
+                       None, 0, 0, 0)
+            lib.XFlush(display)
+            return True
+        except Exception:
+            return False
+
     def _pedir_estado_wm_x11(self, lib, display, janela_id,
                              adicionar, nomes):
         """ClientMessage _NET_WM_STATE para a raiz (EWMH).
@@ -2320,7 +2377,8 @@ class GerenciadorJanelaRemota:
         area de trabalho inteira, as abas do Maxcast sumiriam
         atras. Loga pedido x obtido (estado e geometria).
         """
-        x, y, largura, altura = (int(v) for v in retangulo)
+        x, y, largura, altura = self._retangulo_janela_overlay(
+            retangulo)
         try:
             self._pedir_estado_wm_x11(
                 lib, display, janela_id, True,
@@ -2337,6 +2395,8 @@ class GerenciadorJanelaRemota:
             atributos = (
                 self._atributos_x11(lib, display, janela_id)
                 or atributos)
+        self._recortar_listra_x11(
+            lib, display, janela_id, largura, int(retangulo[3]))
         estados = self._estados_wm_x11(lib, display, janela_id)
         _log(
             f"overlay maximizado X11: janela {janela_id} pedido "
@@ -2405,7 +2465,11 @@ class GerenciadorJanelaRemota:
     def _posicionar_overlay_x11(self, lib, display, janela_id,
                                 retangulo, focar=False,
                                 levantar=False):
-        x, y, largura, altura = (int(v) for v in retangulo)
+        # retangulo e a AREA da aba; a janela vai deslocada
+        # para cima pela listra branca interna do RustDesk,
+        # recortada pela mascara (ver _ALTURA_LISTRA_RUSTDESK).
+        x, y, largura, altura = self._retangulo_janela_overlay(
+            retangulo)
         atributos = self._atributos_x11(lib, display, janela_id)
         exato = (
             atributos is not None
@@ -2451,6 +2515,9 @@ class GerenciadorJanelaRemota:
                         lib, display, janela_id) or atributos
                 except Exception:
                     pass
+            self._recortar_listra_x11(
+                lib, display, janela_id, largura,
+                int(retangulo[3]))
             _log(
                 f"overlay X11: pedido {largura}x{altura}+{x}+{y}, "
                 f"janela {janela_id} obtido "
@@ -2680,6 +2747,9 @@ class GerenciadorJanelaRemota:
                          "_NET_WM_STATE_HIDDEN"))
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=False)
+            # Janela separada volta inteira, com a barra dela.
+            self._recortar_listra_x11(
+                lib, display, janela_id, 0, 0, aplicar=False)
             try:
                 lib.XDeleteProperty(
                     display, janela_id,

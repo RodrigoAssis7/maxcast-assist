@@ -104,3 +104,32 @@ Nada disto foi aplicado nem compilado no fork; o estado de
 hoje do lado Maxcast é overlay na área inteira +
 `view-style = 'adaptive'` + `collapse-toolbar = 'Y'`
 gravados antes de conectar.
+
+## Atualização 02/01 (listra branca no topo)
+
+Foto do teste: a listra branca com logo, código da sessão e
+minimizar/maximizar/fechar continua visível. Ela é a barra de
+abas INTERNA do RustDesk Flutter (`DesktopTabBar`,
+`kDesktopRemoteTabBarHeight = 28` em `flutter/lib/consts.dart`),
+não decoração do Mint — `_MOTIF_WM_HINTS` não tira. No código
+do RustDesk ela só some em fullscreen
+(`tabBarHeight: fullscreen ? 0 : kDesktopRemoteTabBarHeight` em
+`flutter/lib/desktop/pages/remote_tab_page.dart`).
+
+Do lado do Maxcast (feito): a janela do overlay sobe a altura
+da listra, ganha essa altura a mais e uma máscara XShape deixa
+visível só o retângulo da aba — a tela do outro PC cai
+exatamente na área, sem listra e sem cortar embaixo. Janela
+separada limpa a máscara e volta inteira. E a chave de
+recolher a barra da sessão agora é gravada também na forma
+que o Flutter lê, `collapse_toolbar = 'Y'` (sublinhado), além
+de `collapse-toolbar`.
+
+Patch exato no fork (definitivo, sem recorte): em
+`flutter/lib/desktop/pages/remote_tab_page.dart`, tratar a
+sessão lançada pelo Maxcast como fullscreen só para a barra:
+`tabBarHeight: 0` e não renderizar o `DesktopTabBar` quando a
+variável de ambiente do Maxcast estiver presente (ex.:
+`MAXCAST_ASSIST_SOCKET`/`MAXCAST_ASSIST_IPC_ADDR`), mantendo o
+comportamento normal fora do Maxcast. Nada disto foi aplicado
+nem compilado no fork.

@@ -250,6 +250,9 @@ class TestEscalaAdaptativa(unittest.TestCase):
             self.assertIn("foo = 'bar'", peer)
             self.assertIn("collapse-toolbar = 'Y'", global_)
             self.assertIn("collapse-toolbar = 'Y'", peer)
+            # Forma que o Flutter le (sublinhado).
+            self.assertIn("collapse_toolbar = 'Y'", global_)
+            self.assertIn("collapse_toolbar = 'Y'", peer)
 
     def test_cria_arquivos_quando_nao_existem(self):
         import tempfile

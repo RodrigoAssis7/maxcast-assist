@@ -44,6 +44,12 @@ class LibOverlayFake:
     def XSetWindowBorderWidth(self, *args):
         return 1
 
+    def XShapeCombineRectangles(self, display, janela, kind,
+                                x, y, retangulos, n, op,
+                                ordering):
+        self.chamadas.append(("shape", n))
+        return 1
+
     def XMoveResizeWindow(self, display, janela, x, y, w, h):
         self.chamadas.append(("moveresize", x, y, w, h))
         self.geometria = (x, y, w, h)
@@ -212,9 +218,11 @@ class TestOverlay(unittest.TestCase):
         gerenciador.preparar_encaixe(janela, AreaFake())
         self.assertNotIn("reparent", lib.chamadas)
         # Janela inteira na area da aba (300,150,1600x700),
-        # de ponta a ponta, sem sobra em volta.
+        # deslocada para cima pela listra branca interna do
+        # RustDesk (36px), recortada pela mascara XShape: a
+        # tela do PC cai exatamente na area, sem listra.
         self.assertIn(
-            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
+            ("moveresize", 300, 114, 1600, 736), lib.chamadas)
         self.assertTrue(gerenciador.em_overlay(janela))
         saudavel, _motivo = gerenciador.saude_encaixe_detalhada(
             janela, AreaFake())
@@ -251,7 +259,7 @@ class TestOverlay(unittest.TestCase):
                              altura=650))
         # Segue o resize ocupando a area nova inteira.
         self.assertIn(
-            ("moveresize", 320, 160, 1500, 650), lib.chamadas)
+            ("moveresize", 320, 124, 1500, 686), lib.chamadas)
         gerenciador.liberar(janela)
         self.assertFalse(gerenciador.em_overlay(janela))
         self.assertNotIn("reparent", lib.chamadas)
@@ -293,11 +301,11 @@ class TestSemPiscada(unittest.TestCase):
         janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
         area = AreaFake()
         gerenciador.preparar_encaixe(janela, area)
-        lib.geometria = (300, 150, 912, 713)  # encolheu
+        lib.geometria = (300, 114, 912, 713)  # encolheu
         lib.chamadas.clear()
         gerenciador.redimensionar(janela, area)
         self.assertIn(
-            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
+            ("moveresize", 300, 114, 1600, 736), lib.chamadas)
         self.assertNotIn("raise", lib.chamadas)
         self.assertNotIn("map", lib.chamadas)
 
@@ -392,7 +400,7 @@ class TestProporcoesRemotas(unittest.TestCase):
         gerenciador.preparar_encaixe(janela, AreaFake())
         # Proporcao detectada segue no registro/log, mas a
         # janela ocupa a area inteira da aba.
-        self.assertEqual(lib.geometria, (300, 150, 1600, 700))
+        self.assertEqual(lib.geometria, (300, 114, 1600, 736))
 
 class TestMaximizadoNaAba(unittest.TestCase):
     """Escala so pega maximizado (diagnostico 02/01)."""
@@ -419,7 +427,7 @@ class TestMaximizadoNaAba(unittest.TestCase):
         # Geometria final e a area inteira da aba, ponta a
         # ponta, nao a tela inteira: abas/barra do Maxcast
         # seguem visiveis.
-        self.assertEqual(lib.geometria, (300, 150, 1600, 700))
+        self.assertEqual(lib.geometria, (300, 114, 1600, 736))
         # Nunca fullscreen (cobriria o Maxcast).
         fullscreen = lib.XInternAtom(
             1, b"_NET_WM_STATE_FULLSCREEN", False)
@@ -468,3 +476,23 @@ class TestMaximizadoNaAba(unittest.TestCase):
             gerenciador.redimensionar(janela, area)
         self.assertEqual(self._pedidos_estado(lib), [])
 
+
+
+class TestListraBranca(unittest.TestCase):
+    """Listra branca interna do RustDesk recortada (02/01)."""
+
+    def test_retangulo_janela_deslocado_pela_listra(self):
+        self.assertEqual(
+            GerenciadorJanelaRemota._retangulo_janela_overlay(
+                (300, 150, 1600, 700)),
+            (300, 114, 1600, 736))
+
+    def test_encaixar_recorta_e_liberar_limpa_mascara(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador.preparar_encaixe(janela, AreaFake())
+        self.assertIn(("shape", 1), lib.chamadas)
+        lib.chamadas.clear()
+        gerenciador.liberar(janela)
+        # Janela separada volta inteira, com a barra dela.
+        self.assertIn(("shape", 0), lib.chamadas)

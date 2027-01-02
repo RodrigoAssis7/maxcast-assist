@@ -304,7 +304,9 @@ class TestSessaoEmBranco(unittest.TestCase):
         self.assertIn("codec-preference = 'vp9'", global_)
         self.assertIn("codec-preference = 'vp9'", peer)
 
-    def test_host_windows_sobe_tray_para_aceite(self):
+    def test_host_windows_sobe_server_e_tray(self):
+        # --tray sozinho NAO sobe host (core_main: start_tray
+        # e retorna); Windows precisa --server + --tray.
         from unittest.mock import MagicMock, patch
         from app.client.rustdesk import RustDesk
         processo = MagicMock()
@@ -321,14 +323,16 @@ class TestSessaoEmBranco(unittest.TestCase):
                       return_value=processo) as popen:
             RustDesk._processo_host = None
             RustDesk.garantir_host()
-        self.assertEqual(popen.call_args_list[0][0][0][1], "--tray")
+        argumentos = [c[0][0][1] for c in popen.call_args_list]
+        self.assertEqual(argumentos[:2], ["--server", "--tray"])
         RustDesk._processo_host = None
+        RustDesk._processo_tray = None
 
 
 class TestHostNaoAceita(unittest.TestCase):
     """02/01: codigo na tela, nada para aceitar no outro PC."""
 
-    def _host(self, poll, ao_vivo):
+    def _host(self, poll, ao_vivo, rodando=True):
         from unittest.mock import MagicMock, patch
         from app.client.rustdesk import RustDesk
         processo = MagicMock()
@@ -342,6 +346,10 @@ class TestHostNaoAceita(unittest.TestCase):
                          return_value=True),
             patch.object(RustDesk, "aplicar_opcao_ao_vivo",
                          return_value=ao_vivo),
+            patch.object(RustDesk, "host_rodando",
+                         return_value=rodando),
+            patch.object(RustDesk, "diagnostico_host",
+                         return_value="host_rodando=False"),
             patch("app.client.rustdesk.subprocess.Popen",
                   return_value=processo),
         ]
@@ -360,12 +368,40 @@ class TestHostNaoAceita(unittest.TestCase):
         RustDesk.garantir_host(espera=0, dormir=lambda _: None)
         vivo.assert_called_with("approve-mode", "click")
 
-    def test_host_existente_sem_aceite_erro_claro(self):
+    def test_host_morto_erro_claro_com_diagnostico(self):
         RustDesk, _processo, _vivo = self._host(
-            poll=0, ao_vivo=False)
+            poll=0, ao_vivo=False, rodando=False)
         with self.assertRaises(RuntimeError) as ctx:
             RustDesk.garantir_host(espera=0, dormir=lambda _: None)
-        self.assertIn("aceite por clique", str(ctx.exception))
+        self.assertIn("não ficou rodando", str(ctx.exception))
+        self.assertIn("host_rodando=False", str(ctx.exception))
+
+    def test_option_sem_admin_nao_e_sucesso(self):
+        # --option sem instalado+admin imprime o aviso e sai 0.
+        from unittest.mock import MagicMock, patch
+        from app.client.rustdesk import RustDesk
+        resultado = MagicMock(
+            returncode=0,
+            stdout="Installation and administrative "
+                   "privileges required!",
+            stderr="")
+        with patch("app.client.rustdesk.subprocess.run",
+                   return_value=resultado):
+            self.assertFalse(RustDesk.aplicar_opcao_ao_vivo(
+                "approve-mode", "click"))
+
+    def test_instaladores_troca_segura_sem_cp_por_cima(self):
+        sh = (RAIZ / "empacotamento"
+              / "instalar-maxcast-assist.sh").read_text()
+        bat = (RAIZ / "empacotamento"
+               / "Instalar-Maxcast-Assist.bat").read_text()
+        self.assertNotIn('cp -a "$ORIGEM/." "$DESTINO/"', sh)
+        self.assertIn('mv "$DESTINO" "$ANTIGO"', sh)
+        self.assertIn('mv "$NOVO" "$DESTINO"', sh)
+        self.assertIn("fechar o app antigo", sh.lower())
+        self.assertNotIn('robocopy "%ORIGEM%." "%DESTINO%"', bat)
+        self.assertIn('ren "%DESTINO%"', bat)
+        self.assertIn('ren "%NOVO%"', bat)
 
     def test_aceite_grava_config_usuario_e_servico(self):
         from unittest.mock import patch

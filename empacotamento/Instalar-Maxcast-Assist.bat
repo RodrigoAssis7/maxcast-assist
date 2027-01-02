@@ -21,12 +21,45 @@ if not exist "%ORIGEM%rustdesk\rustdesk.exe" (
   exit /b 1
 )
 
-robocopy "%ORIGEM%." "%DESTINO%" /E /NFL /NDL /NJH /NJS >nul
+rem Troca segura: nunca copiar por cima de .exe rodando (a
+rem atualizacao ficava pela metade e a versao velha seguia
+rem rodando). Copia para pasta nova ao lado, renomeia a antiga
+rem e so entao poe a nova no lugar; se falhar, a antiga volta.
+tasklist /FI "IMAGENAME eq MaxcastAssist-Atendente.exe" 2>nul | find /I "MaxcastAssist" >nul
+if not errorlevel 1 (
+  echo AVISO: o Maxcast Assist antigo esta aberto.
+  echo A versao nova entra no lugar agora, mas so vale ao
+  echo fechar o app antigo por completo e abrir de novo.
+)
+set "NOVO=%DESTINO%-novo"
+set "ANTIGO=%DESTINO%-antigo"
+if exist "%NOVO%" rmdir /s /q "%NOVO%"
+if exist "%ANTIGO%" rmdir /s /q "%ANTIGO%"
+robocopy "%ORIGEM%." "%NOVO%" /E /NFL /NDL /NJH /NJS >nul
 if errorlevel 8 (
-  echo ERRO ao copiar os arquivos.
+  echo ERRO ao copiar os arquivos; instalacao antiga intacta.
+  if exist "%NOVO%" rmdir /s /q "%NOVO%"
   pause
   exit /b 1
 )
+if exist "%DESTINO%" (
+  ren "%DESTINO%" "MaxcastAssist-antigo"
+  if errorlevel 1 (
+    echo ERRO: nao consegui trocar a pasta antiga.
+    echo Feche o Maxcast Assist e o RustDesk e rode de novo.
+    rmdir /s /q "%NOVO%"
+    pause
+    exit /b 1
+  )
+)
+ren "%NOVO%" "MaxcastAssist"
+if errorlevel 1 (
+  echo ERRO ao por a versao nova no lugar; voltando a antiga.
+  if exist "%ANTIGO%" ren "%ANTIGO%" "MaxcastAssist"
+  pause
+  exit /b 1
+)
+if exist "%ANTIGO%" rmdir /s /q "%ANTIGO%" 2>nul
 
 rem Atalhos na Area de Trabalho e no Menu Iniciar.
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^

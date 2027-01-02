@@ -301,6 +301,17 @@ class TestJanelaBrancaNaoConfirma(unittest.TestCase):
         branca = QImage(400, 300, QImage.Format_RGB32)
         branca.fill(QColor(255, 255, 255))
         self.assertFalse(amostra_pintando(branca))
+        # Pagina de espera branca COM listra superior escura
+        # e texto no meio: nao pode contar como pintura.
+        espera = QImage(800, 600, QImage.Format_RGB32)
+        espera.fill(QColor(255, 255, 255))
+        for y in range(0, 40):
+            for x in range(800):
+                espera.setPixelColor(x, y, QColor(20, 20, 20))
+        for y in range(280, 320):
+            for x in range(350, 450):
+                espera.setPixelColor(x, y, QColor(80, 80, 80))
+        self.assertFalse(amostra_pintando(espera))
         tela = QImage(400, 300, QImage.Format_RGB32)
         tela.fill(QColor(30, 60, 90))
         self.assertTrue(amostra_pintando(tela))

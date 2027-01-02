@@ -53,6 +53,7 @@ class RustDesk:
 
     TIMEOUT = 10
     _processo_host = None
+    _processo_tray = None
 
     @classmethod
     def ambiente(cls):
@@ -136,9 +137,19 @@ class RustDesk:
         gravou = False
         for pasta in cls.pastas_config_rustdesk():
             try:
-                cls._definir_opcao_toml(
-                    pasta / "RustDesk2.toml", "approve-mode",
-                    "click", secao="options")
+                # approve-mode=click sozinho nao basta se o
+                # servico foi parado na interface do RustDesk
+                # (stop-service=Y: host nunca registra no
+                # rendezvous, nada chega para aceitar) ou se a
+                # verificacao ficou restrita. Limpa os tres.
+                for chave, valor in (
+                        ("approve-mode", "click"),
+                        ("verification-method",
+                         "use-both-passwords"),
+                        ("stop-service", "")):
+                    cls._definir_opcao_toml(
+                        pasta / "RustDesk2.toml", chave,
+                        valor, secao="options")
                 gravou = True
             except Exception:
                 continue
@@ -161,9 +172,156 @@ class RustDesk:
                 capture_output=True, text=True,
                 timeout=cls.TIMEOUT, check=False,
                 env=cls.ambiente())
+            # --option exige RustDesk INSTALADO + administrador
+            # (core_main.rs); no embutido/portatil sem admin ele
+            # imprime "Installation and administrative
+            # privileges required!" e sai com codigo 0. Tratar
+            # isso como sucesso era falso positivo: nada era
+            # aplicado ao host rodando.
+            saida = (resultado.stdout or "") + (
+                resultado.stderr or "")
+            if "administrative privileges" in saida \
+                    or "Installation and" in saida:
+                return False
             return resultado.returncode == 0
         except Exception:
             return False
+
+    @classmethod
+    def processos_rustdesk(cls):
+        """Processos rustdesk vivos: [{pid, args, caminho}].
+
+        Windows via PowerShell/CIM (wmic foi removido); Linux
+        via /proc. Sem permissao para ler cmdline de processo
+        de outro usuario/servico, args vem vazio -- o pid e o
+        caminho ainda provam que existe host.
+        """
+        processos = []
+        try:
+            if eh_windows():
+                comando = (
+                    "Get-CimInstance Win32_Process "
+                    "-Filter \"Name='rustdesk.exe'\" | "
+                    "ForEach-Object { \"$($_.ProcessId)|"
+                    "$($_.SessionId)|$($_.ExecutablePath)|"
+                    "$($_.CommandLine)\" }")
+                resultado = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     comando],
+                    capture_output=True, text=True,
+                    timeout=cls.TIMEOUT, check=False)
+                for linha in (resultado.stdout or "").splitlines():
+                    partes = linha.strip().split("|", 3)
+                    if len(partes) == 4 and partes[0].isdigit():
+                        processos.append({
+                            "pid": int(partes[0]),
+                            "sessao": partes[1],
+                            "caminho": partes[2],
+                            "args": partes[3],
+                        })
+            else:
+                for entrada in Path("/proc").iterdir():
+                    if not entrada.name.isdigit():
+                        continue
+                    try:
+                        bruto = (entrada / "cmdline").read_bytes()
+                    except OSError:
+                        continue
+                    args = bruto.replace(
+                        b"\x00", b" ").decode(
+                        "utf-8", "replace").strip()
+                    if "rustdesk" in args.lower():
+                        processos.append({
+                            "pid": int(entrada.name),
+                            "sessao": "",
+                            "caminho": args.split(" ")[0],
+                            "args": args,
+                        })
+        except Exception:
+            pass
+        return processos
+
+    @classmethod
+    def host_rodando(cls):
+        """True se ha processo host (--server/--service) vivo.
+
+        --tray sozinho NAO e host: no core_main.rs ele so
+        chama start_tray() e retorna, sem start_server. Era
+        esse o bug: Windows subia so o icone, nenhum host
+        registrava no rendezvous e nada chegava para aceitar.
+        """
+        processo = cls._processo_host
+        if processo is not None and processo.poll() is None:
+            return True
+        for proc in cls.processos_rustdesk():
+            args = proc.get("args") or ""
+            if "--server" in args or "--service" in args:
+                return True
+        return False
+
+    @classmethod
+    def _ler_opcoes_config(cls, pasta):
+        opcoes = {}
+        try:
+            texto = (pasta / "RustDesk2.toml").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            return opcoes
+        for chave in ("approve-mode", "verification-method",
+                      "stop-service",
+                      "custom-rendezvous-server",
+                      "relay-server", "api-server"):
+            achado = re.search(
+                rf"^\s*{re.escape(chave)}\s*=\s*'([^']*)'",
+                texto, re.M)
+            if achado:
+                opcoes[chave] = achado.group(1)
+        return opcoes
+
+    @classmethod
+    def diagnostico_host(cls):
+        """Texto de diagnostico para colar (sem codigo inteiro)."""
+        linhas = [
+            f"sistema={'windows' if eh_windows() else 'linux'}",
+            f"executavel={cls.EXECUTAVEL}",
+            "executavel_existe="
+            f"{Path(cls.EXECUTAVEL).expanduser().is_file()}",
+            f"host_rodando={cls.host_rodando()}",
+        ]
+        for proc in cls.processos_rustdesk():
+            args = re.sub(r"\b\d{6,12}\b", "***",
+                          proc.get("args") or "")
+            linhas.append(
+                f"processo pid={proc['pid']} "
+                f"sessao={proc.get('sessao') or '-'} "
+                f"caminho={proc.get('caminho') or '-'} "
+                f"args={args or '(sem permissao)'}")
+        if eh_windows():
+            try:
+                servico = subprocess.run(
+                    ["sc.exe", "query", "RustDesk"],
+                    capture_output=True, text=True,
+                    timeout=cls.TIMEOUT, check=False)
+                estado = re.search(
+                    r"STATE\s*:\s*\d+\s+(\w+)",
+                    servico.stdout or "")
+                linhas.append(
+                    "servico_windows="
+                    + (estado.group(1) if estado
+                       else "nao_instalado"))
+            except Exception:
+                linhas.append("servico_windows=?")
+        for pasta in cls.pastas_config_rustdesk():
+            opcoes = cls._ler_opcoes_config(pasta)
+            linhas.append(
+                f"config={pasta} existe={pasta.is_dir()} "
+                f"approve-mode={opcoes.get('approve-mode', '-')}"
+                " verification-method="
+                f"{opcoes.get('verification-method', '-')}"
+                f" stop-service={opcoes.get('stop-service', '-')}"
+                " rendezvous_proprio="
+                f"{bool(opcoes.get('custom-rendezvous-server'))}")
+        return "\n".join(linhas)
 
     @classmethod
     def garantir_host(cls, espera=1.2, dormir=time.sleep):
@@ -189,21 +347,35 @@ class RustDesk:
         processo = cls._processo_host
         if processo is not None and processo.poll() is None:
             return processo
-        # Windows: --server sozinho nao mostra o pedido de
-        # aceite por clique nem captura direito sem servico
-        # instalado (sessao em branco no atendente, video
-        # 02/01); --tray sobe bandeja + host com o dialogo de
-        # aceite. Linux: --server, como sempre.
-        argumento = "--tray" if eh_windows() else "--server"
+        # --server e o HOST (start_server: rendezvous, aceite,
+        # captura) nos dois sistemas. --tray sozinho NAO sobe
+        # host nenhum (core_main.rs: start_tray e retorna) --
+        # subir so --tray no Windows era o bug de 02/01: icone
+        # na bandeja, codigo na tela, mas nada registrava e
+        # nenhum pedido chegava para aceitar. No Windows sobe
+        # --server E --tray (icone); o dialogo de aceite e do
+        # processo de conexao que o --server abre.
         try:
             cls._processo_host = subprocess.Popen(
-                [cls.EXECUTAVEL, argumento],
+                [cls.EXECUTAVEL, "--server"],
                 env=cls.ambiente(),
                 cwd=cls._diretorio_trabalho(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **opcoes_processo_desanexado()
             )
+            if eh_windows():
+                try:
+                    cls._processo_tray = subprocess.Popen(
+                        [cls.EXECUTAVEL, "--tray"],
+                        env=cls.ambiente(),
+                        cwd=cls._diretorio_trabalho(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        **opcoes_processo_desanexado()
+                    )
+                except OSError:
+                    cls._processo_tray = None
         except PermissionError:
             raise RuntimeError(
                 "Sem permissão para iniciar a conexão deste "
@@ -221,16 +393,32 @@ class RustDesk:
         dormir(espera)
         if cls._processo_host.poll() is not None:
             cls._processo_host = None
-            if not cls.aplicar_opcao_ao_vivo(
-                    "approve-mode", "click"):
+            # Saiu rapido: ou ja havia host (servico/resto de
+            # teste) ou morreu. So vale se um host de verdade
+            # (--server/--service) estiver vivo; --option ao
+            # vivo sem admin nao aplica nada (ver
+            # aplicar_opcao_ao_vivo), entao nao fingir sucesso:
+            # a config gravada nas pastas e o que vale, e host
+            # antigo com config velha em memoria precisa ser
+            # fechado -- erro claro com diagnostico.
+            if not cls.host_rodando():
                 raise RuntimeError(
-                    "Já havia um RustDesk rodando neste computador "
-                    "e não consegui deixar o aceite por clique "
-                    "pronto nele. Feche o RustDesk (ícone perto do "
-                    "relógio) e abra o Maxcast Assist de novo; se "
-                    "continuar, reinicie o computador.")
+                    "O programa de conexão não ficou rodando "
+                    "neste computador, então nenhum pedido "
+                    "chegaria para aceitar. Feche o RustDesk "
+                    "(ícone perto do relógio), abra o Maxcast "
+                    "Assist de novo e, se continuar, reinicie o "
+                    "computador. Diagnóstico:\n"
+                    + cls.diagnostico_host())
+            cls.aplicar_opcao_ao_vivo("approve-mode", "click")
         else:
             cls.aplicar_opcao_ao_vivo("approve-mode", "click")
+        if not cls.host_rodando():
+            raise RuntimeError(
+                "Não consegui confirmar a conexão pronta neste "
+                "computador. Feche e abra o Maxcast Assist de "
+                "novo. Diagnóstico:\n"
+                + cls.diagnostico_host())
         return cls._processo_host
 
     @classmethod

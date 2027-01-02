@@ -28,13 +28,47 @@ if [ ! -f "$ORIGEM/rustdesk/rustdesk" ]; then
 fi
 
 echo "Instalando o Maxcast Assist em $DESTINO..."
-mkdir -p "$DESTINO" "$APLICATIVOS"
-cp -a "$ORIGEM/." "$DESTINO/"
-chmod +x "$DESTINO/MaxcastAssist-Atendente" \
-         "$DESTINO/MaxcastAssist-Cliente" \
-         "$DESTINO/rustdesk/rustdesk" \
-         "$DESTINO/instalar-maxcast-assist.sh"
-chmod +x "$DESTINO"/rustdesk/*.so* 2>/dev/null || true
+mkdir -p "$(dirname "$DESTINO")" "$APLICATIVOS"
+# Troca segura/atômica: NUNCA copiar por cima de binário
+# rodando (cp falhava "Área de texto ocupada" no
+# rustdesk/rustdesk e a atualização ficava pela metade, com
+# a versão velha continuando a rodar). Copia para pasta nova
+# ao lado, renomeia a antiga e só então põe a nova no lugar;
+# se algo falhar, a antiga volta intacta.
+if pgrep -f "$DESTINO/" >/dev/null 2>&1; then
+  echo "AVISO: o Maxcast Assist/RustDesk antigo está aberto."
+  echo "A versão nova entra no lugar agora, mas só vale ao"
+  echo "fechar o app antigo por completo e abrir de novo."
+fi
+NOVO="$DESTINO.novo.$$"
+ANTIGO="$DESTINO.antigo.$$"
+rm -rf "$NOVO" "$ANTIGO"
+mkdir -p "$NOVO"
+if ! cp -a "$ORIGEM/." "$NOVO/"; then
+  echo "ERRO ao copiar os arquivos; instalação antiga intacta."
+  rm -rf "$NOVO"
+  exit 1
+fi
+chmod +x "$NOVO/MaxcastAssist-Atendente" \
+         "$NOVO/MaxcastAssist-Cliente" \
+         "$NOVO/rustdesk/rustdesk" \
+         "$NOVO/instalar-maxcast-assist.sh"
+chmod +x "$NOVO"/rustdesk/*.so* 2>/dev/null || true
+if [ -d "$DESTINO" ]; then
+  if ! mv "$DESTINO" "$ANTIGO"; then
+    echo "ERRO: não consegui trocar a pasta antiga."
+    echo "Feche o Maxcast Assist e o RustDesk e rode de novo."
+    rm -rf "$NOVO"
+    exit 1
+  fi
+fi
+if ! mv "$NOVO" "$DESTINO"; then
+  echo "ERRO ao pôr a versão nova no lugar; voltando a antiga."
+  [ -d "$ANTIGO" ] && mv "$ANTIGO" "$DESTINO"
+  rm -rf "$NOVO"
+  exit 1
+fi
+rm -rf "$ANTIGO" 2>/dev/null || true
 
 criar_atalho() {
   # $1 arquivo, $2 nome, $3 executável, $4 comentário

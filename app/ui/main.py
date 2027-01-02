@@ -88,17 +88,22 @@ def amostra_pintando(imagem):
         return None
     total = 0
     conteudo = 0
-    for y in range(altura // 10, altura, max(1, altura // 20)):
-        for x in range(largura // 10, largura,
+    # Exclui a listra/barra superior do RustDesk: pagina de
+    # espera branca COM listra e icones passava no limiar
+    # antigo (2%) e confirmava sessao branca com cronometro
+    # (reteste 02/01). Tela remota de verdade tem conteudo
+    # espalhado (area de trabalho, barra de tarefas, janelas).
+    for y in range(altura // 8, altura, max(1, altura // 20)):
+        for x in range(largura // 20, largura,
                        max(1, largura // 20)):
             cor = imagem.pixelColor(x, y)
             total += 1
-            if cor.red() < 245 or cor.green() < 245 \
-                    or cor.blue() < 245:
+            if cor.red() < 240 or cor.green() < 240 \
+                    or cor.blue() < 240:
                 conteudo += 1
     if not total:
         return None
-    return conteudo / total > 0.02
+    return conteudo / total > 0.10
 
 
 def janela_sessao_pintando(janela):
@@ -1006,7 +1011,7 @@ class MainWindow(QMainWindow):
                     "(pagina de espera do RustDesk): nao confirmo "
                     "nem encaixo; aguardando aceite no PC do "
                     "cliente pintar a tela")
-            self._avisar_aguardando(connection_id)
+            self._avisar_aguardando(connection_id, forcar=True)
             return False
         self._confirmar_sessao(
             connection_id, janela, selecionar=False,
@@ -1096,24 +1101,28 @@ class MainWindow(QMainWindow):
                 # localizada: tentar mostra o fallback honesto.
                 self.tentar_encaixar_sessao(connection_id)
 
-    def _avisar_aguardando(self, connection_id):
+    def _avisar_aguardando(self, connection_id, forcar=False):
         sessao = self.sessoes_ativas.get(connection_id)
         if sessao is None or sessao.get("avisou_aguardando"):
             return
         decorridos = (
             datetime.now() - sessao["inicio"]
         ).total_seconds()
-        if decorridos < 20:
+        # Janela branca provada (forcar): avisa na hora dentro
+        # da aba, sem deixar retangulo branco sem explicacao
+        # por 20s. Sem janela ainda, espera os 20s de sempre.
+        if decorridos < 20 and not forcar:
             return
         sessao["avisou_aguardando"] = True
         pagina = sessao.get("pagina")
         if pagina is not None:
             pagina.mostrar_aguardando(
-                "Aguardando o cliente aceitar no PC dele. Se não "
-                "chegou nenhum pedido para aceitar lá, feche e "
-                "abra o Maxcast Assist (Cliente) de novo no PC "
-                "dele e confira o código. Assim que ele aceitar, "
-                "a tela entra aqui dentro do Maxcast."
+                "Aguardando o cliente aceitar no PC dele — a "
+                "tela ainda não conectou. Se não chegou nenhum "
+                "pedido para aceitar lá, feche e abra o "
+                "Maxcast Assist (Cliente) de novo no PC dele e "
+                "confira o código. Assim que ele aceitar, a "
+                "tela entra aqui dentro do Maxcast."
             )
             pagina.definir_pode_encerrar(True)
 

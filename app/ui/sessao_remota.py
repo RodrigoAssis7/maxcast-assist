@@ -49,6 +49,10 @@ class AreaRemota(QWidget):
         super().__init__(parent)
         self.ao_redimensionar = ao_redimensionar
         self.ao_clicar = None
+        # Fundo azul-marinho do padrao, nunca preto: a sobra
+        # de proporcao ao redor da janela do PC tem que sumir
+        # dentro da aba (relato 02/01, bordas pretas).
+        self.cor_fundo = QColor("#101827")
         self.setObjectName("remoteArea")
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.setAttribute(
@@ -63,8 +67,12 @@ class AreaRemota(QWidget):
 
     def paintEvent(self, evento):
         pintor = QPainter(self)
-        pintor.fillRect(self.rect(), QColor("#000000"))
+        pintor.fillRect(self.rect(), self.cor_fundo)
         pintor.end()
+
+    def definir_fundo(self, cor):
+        self.cor_fundo = QColor(cor)
+        self.update()
 
     def resizeEvent(self, evento):
         super().resizeEvent(evento)
@@ -89,6 +97,7 @@ class PaginaSessaoRemota(QWidget):
 
     tentar_encaixar_solicitado = Signal(object)
     trazer_frente_solicitado = Signal(object)
+    liberar_solicitado = Signal(object)
     encerrar_solicitado = Signal(object)
 
     def __init__(self, connection_id, nome="", peer_id="",
@@ -107,7 +116,7 @@ class PaginaSessaoRemota(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(4)
 
         # -- barra fina da sessão -----------------------------------
         barra = QHBoxLayout()
@@ -130,6 +139,26 @@ class PaginaSessaoRemota(QWidget):
         self.cronometro_label.setObjectName("sessionPageTimer")
         barra.addWidget(self.cronometro_label)
         barra.addStretch()
+
+        # Escape visivel enquanto encaixada: se a imagem
+        # congelar, um clique devolve a tela para a janela
+        # separada sem encerrar nada.
+        self.botao_liberar = QPushButton("Janela separada")
+        self.botao_liberar.setObjectName("sessionPageButton")
+        self.botao_liberar.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.botao_liberar.setToolTip(
+            "Abrir a tela em janela separada sem encerrar a "
+            "conexao (use se a imagem travar/congelar)"
+        )
+        self.botao_liberar.clicked.connect(
+            lambda: self.liberar_solicitado.emit(
+                self.connection_id
+            )
+        )
+        self.botao_liberar.setVisible(False)
+        barra.addWidget(self.botao_liberar)
 
         self.botao_encerrar = QPushButton("Encerrar")
         self.botao_encerrar.setObjectName("sessionPageClose")
@@ -246,6 +275,7 @@ class PaginaSessaoRemota(QWidget):
     def mostrar_aguardando(self, mensagem=""):
         """Conexão iniciada, janela da sessão ainda não localizada."""
         self.estado = "aguardando"
+        self.botao_liberar.setVisible(False)
         self.fallback_titulo.setText(
             "Aguardando a janela da sessão…"
         )
@@ -259,6 +289,7 @@ class PaginaSessaoRemota(QWidget):
             "A janela desta sessão ainda não foi localizada."
         )
         self.pilha.setCurrentWidget(self.fallback)
+        self.rodape_label.setVisible(True)
         self.rodape_label.setText(
             "Aguardando autorização do cliente e a abertura da "
             "tela dele."
@@ -275,14 +306,24 @@ class PaginaSessaoRemota(QWidget):
             container.setParent(self.area_encaixe)
             self._encaixe_layout.addWidget(container)
         self.estado = "encaixada"
+        self.botao_liberar.setVisible(True)
         self.pilha.setCurrentWidget(self.area_encaixe)
-        self.rodape_label.setText(
-            "Conectado • tela dentro do app. Clique numa aba para "
-            "trocar de cliente — nenhuma conexão é encerrada."
+        # Tela remota usa o maximo vertical da aba: rodape
+        # some enquanto encaixada (cada linha conta contra o
+        # corte inferior relatado). A orientacao de escala
+        # fica no tooltip do botao Janela separada.
+        self.rodape_label.setVisible(False)
+        self.botao_liberar.setToolTip(
+            "Abrir a tela em janela separada sem encerrar a "
+            "conexao (use se a imagem travar/congelar). "
+            "Margem preta ou corte dentro do encaixe? Na "
+            "barra do RustDesk, troque o modo de exibicao "
+            "para ajustar/escalar a tela remota."
         )
 
     def mostrar_separada(self, mensagem="", pode_trazer=False):
         self.estado = "separada"
+        self.botao_liberar.setVisible(False)
         self.fallback_titulo.setText(
             "Tela aberta em janela separada"
         )
@@ -294,6 +335,7 @@ class PaginaSessaoRemota(QWidget):
             "A janela desta sessão ainda não foi localizada."
         )
         self.pilha.setCurrentWidget(self.fallback)
+        self.rodape_label.setVisible(True)
         self.rodape_label.setText(
             "Clique numa aba para trocar de cliente — nenhuma "
             "conexão é encerrada."
@@ -368,7 +410,7 @@ class PaginaSessaoRemota(QWidget):
                 background-color: {c.get('surface_alt', c['surface'])};
                 color: {c['text']};
                 border: 1px solid {c['border']};
-                border-radius: 8px; padding: 10px 18px;
+                border-radius: 8px; padding: 6px 14px;
                 font-weight: 650;
             }}
             #sessionPageButton:hover {{ border-color: {c['orange']}; }}
@@ -376,7 +418,7 @@ class PaginaSessaoRemota(QWidget):
             #sessionPageClose {{
                 background: transparent; color: #F87171;
                 border: 1px solid #7F1D1D;
-                border-radius: 8px; padding: 9px 18px;
+                border-radius: 8px; padding: 6px 14px;
                 font-weight: 700;
             }}
             #sessionPageClose:hover {{ border-color: #F87171; }}
@@ -401,5 +443,6 @@ class PaginaSessaoRemota(QWidget):
                 font-size: 11px;
             }}
         """)
+        self.area_encaixe.definir_fundo(c["window"])
         self.icone.atualizar_tema(c)
         self.icone_fallback.atualizar_tema(c)

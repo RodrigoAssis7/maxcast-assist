@@ -1,110 +1,70 @@
 # Roadmap — Maxcast Assist
 
+_Atualizado em 2027-01-01, a partir do estado real do repositório no GitHub._
+
 ## Objetivo
 
-Desenvolver um aplicativo próprio de suporte remoto com identidade visual Maxcast, usando o RustDesk OSS como mecanismo de acesso remoto. O projeto prioriza ferramentas gratuitas e open source, sem custos pessoais obrigatórios ou dependência de serviços pagos.
+Aplicativo próprio de suporte remoto com identidade visual Maxcast, usando o RustDesk OSS modificado como mecanismo de acesso remoto. Dois aplicativos: o completo, só para administradores/funcionários da Max (dashboard, conexão remota, atendimentos em abas, histórico, configurações, sobre), e o simples do cliente (só o código dele, configurações limitadas e ajuda), pensado para clientes mais velhos. O técnico conecta pelo código e controla mouse/teclado do computador pessoal do cliente. Ferramentas gratuitas/open source, sem serviços pagos.
 
-## Fase 1 — Prova de conceito
+## Estado salvo no GitHub (2027-01-01)
 
-- [x] Instalar e executar o RustDesk no Linux Mint.
-- [x] Instalar o RustDesk no Windows 10.
-- [x] Validar conexão entre os dois computadores.
-- [x] Confirmar compartilhamento de tela e controle remoto em uma sessão autorizada.
-- [x] Confirmar que o usuário do computador remoto precisa aceitar a conexão de teste.
-- [ ] Formalizar o teste de encerramento da sessão pelo usuário remoto.
-- [ ] Avaliar estabilidade da conexão em uso prolongado.
+- **`main` em `e1b8fd6`** — PR #1 (tela do cliente) e PR #2 (atividade recente, histórico, atendimentos com abas, configurações reais, sobre, pacote visual, configurações limitadas do cliente) mergeados. 152 testes nessa base.
+- **PR #3 aberto, sem merge** — branch `feat/pacote-funcionarios`, head `057e820`: sobre dos funcionários com diagnóstico, Conexão Remota v3, barra de código no Acesso rápido do Dashboard, recuperação segura do socket IPC e a tentativa de conexão dentro do app. O head é uma **reversão para a árvore exata do commit `472db4e`** (233 testes), feita a pedido do Rodrigo depois dos testes reais de 2026-12-25. **A integração da janela está pausada nessa versão.**
+- **PR #4 aberto, sem merge** — branch `feat/windows-compatibilidade`, base na branch do PR #3 (head inicial `d502c1f`, depois roadmap `25ea198` e recuperação do encaixe): compatibilidade Windows 10/11 no lado Python (IPC TCP local autenticado, caminhos `%LOCALAPPDATA%`, `rustdesk.exe`, janela via APIs nativas com fallback), `patches/rustdesk-windows-ipc.patch` para o fork, `docs/WINDOWS.md` e `requirements.txt`. 259 testes Linux passando após a recuperação do encaixe. **Nada foi compilado nem executado em Windows real ainda.**
+- Fork do RustDesk: fica só na máquina do Rodrigo (`~/Documentos/rustdesk-source/rustdesk`, branch `maxcast-assist-integration`, último commit confirmado `95ceafd`). O patch de IPC Windows **ainda não foi aplicado** lá (em 2027-01-01 uma vírgula antes do `cd` impediu baixar a branch nova, então o arquivo do patch ainda não existia na máquina dele). Arquivos não rastreados do fork (`.pkgconfig/`, `return,`, `src/server/connection.rs.maxcast-bak`, `{}`) e `app/ui/main.py.bak` são intocáveis.
 
-**Status:** prova de conceito multiplataforma realizada. Uma conexão real iniciada pela interface do Maxcast Assist também foi utilizada para visualizar e controlar o computador remoto após a aceitação do usuário. O teste prolongado e a validação formal do encerramento pelo lado atendido continuam pendentes.
+## O que funciona de verdade (confirmado em conexão real)
 
-## Fase 2 — Pesquisa e integração com o RustDesk
+- IPC entre RustDesk modificado e Maxcast no Linux: socket Unix com permissões restritas, eventos `authorization_pending`/`connected`/`disconnected` com `peer_id`/`peer_name`, dispositivo aparece em Atendimentos e o cronômetro conta. Confirmado em conexão real (documentação de 2026-12-25 e testes reais).
+- Aba da sessão aparece ao conectar, com nome/código e cronômetro; alternar entre abas não desconecta.
+- Dashboard, Conexão Remota, Atendimentos, Histórico (busca/filtros), Configurações reais (tema, caminho do RustDesk, nome do técnico gravado no atendimento, retenção com opções prontas, exportar CSV, bandeja, iniciar com o sistema), Sobre dos funcionários e do cliente, temas claro/escuro no padrão visual aprovado.
+- Atendimentos persistidos em SQLite com início/fim/duração/status e recuperação de interrompidos.
+- Fechar o Maxcast Assist com a sessão encaixada travada devolve a janela do RustDesk para janela separada, onde a conexão funciona normalmente — a conexão em si está viva; a trava é estar encaixada durante a conexão/autorização.
 
-- [x] Investigar os parâmetros de linha de comando do RustDesk.
-- [x] Implementar consulta do ID local com `--get-id`.
-- [x] Implementar abertura de conexão com `--connect` pela classe Python.
-- [x] Implementar validação do ID remoto e tratamento de erros básicos de execução.
-- [x] Integrar a inicialização do RustDesk à aplicação, incluindo diretório de trabalho e ambiente de bibliotecas.
-- [x] Implementar no código-fonte do RustDesk o envio dos eventos `connected` e `disconnected` por socket Unix.
-- [x] Incluir `peer_id`, `peer_name` e `peer_platform` no evento `connected`.
-- [x] Compilar o binário RustDesk modificado para Linux.
-- [x] Implementar o servidor IPC local no Maxcast Assist, com validação de mensagens e permissões restritas do socket.
-- [x] Criar testes automatizados para o protocolo IPC e seu servidor.
-- [ ] Confirmar em uma conexão real que o binário modificado emite os eventos automaticamente e que os dados do dispositivo remoto chegam corretamente.
-- [ ] Avaliar a necessidade de servidor próprio e comparar alternativas de infraestrutura.
-- [ ] Revisar licenciamento, redistribuição e custos da solução.
+## Problema central aberto: janela remota dentro do app
 
-**Status:** integração de linha de comando, código-fonte dos eventos, compilação Linux e recepção IPC implementados. Os testes automatizados cobrem o protocolo e o servidor com eventos controlados; a emissão automática pelo binário modificado durante uma conexão real ainda precisa ser confirmada.
+Destino aprovado: uma aba por aparelho com a tela remota **dentro** da janela do Maxcast, alternando entre conexões sem desconectar. Hoje o encaixe (reparent X11 via `XReparentWindow`) **nunca ficou utilizável estável** em teste real:
 
-## Fase 3 — Definição tecnológica
+- Descoberta de 2026-12-25: localmente existe **uma única janela grande do RustDesk** — a própria janela da sessão. A janela "Seu Computador" vista nas fotos era o RustDesk dentro da área remota, não uma segunda janela local.
+- Encaixar cedo (durante senha/autorização): cliques voltaram na versão `472db4e`, mas a conexão trava em "Conectando..." mesmo aceitando no outro PC, e a desconexão externa não atualiza a aba.
+- Encaixar tarde (depois do `connected`): conecta, mas imagem e mouse congelam, com fantasma/duplicação.
+- Tentativas posteriores (`e423e15`, `274461f`) pioraram ou repetiram o sintoma e foram revertidas para `472db4e` via `057e820`. Não iterar nisso sem mudar uma coisa por vez e validar no teste real.
+- Alternativas registradas: corrigir o reparent (Rota A, atual), integração nativa no fork desenhando na área entregue pelo Maxcast (Rota B, destino recomendado se o reparent for frágil demais — ver `docs/INTEGRACAO_RUSTDESK.md`), ou janela separada administrada pelas abas como plano B funcional.
 
-- [x] Escolher Python e PySide6 para a interface desktop inicial.
-- [x] Definir o RustDesk OSS modificado como mecanismo remoto.
-- [x] Definir IPC por socket Unix e mensagens JSON para o protótipo Linux.
-- [ ] Definir e implementar mecanismo equivalente de IPC no Windows.
-- [ ] Definir configuração portátil dos caminhos do executável e das bibliotecas do RustDesk.
-- [ ] Definir estratégia de instalação, atualização e distribuição para Linux e Windows.
+## Prazo imediato — teste de 2027-01-02
 
-**Status:** arquitetura inicial do protótipo Linux definida e implementada. A portabilidade para Windows e a estratégia de distribuição continuam em aberto.
+Só há até **amanhã, 2027-01-02**, para fechar a integração: um rapaz vem olhar o PC do Rodrigo e depois ele fica sem o outro computador para testar. A integração precisa estar funcionando nesse teste real. Ordem prática:
 
-## Fase 4 — MVP
+1. Baixar a branch `feat/windows-compatibilidade` e aplicar `patches/rustdesk-windows-ipc.patch` no fork (esperar `PATCH-OK`); conferir com `grep -n MAXCAST_ASSIST src/server/connection.rs` (só dois pontos: linhas ~2029 e ~7379).
+2. Abrir o Maxcast no Linux (fechar o antigo por completo antes — instância única) e conferir que nada regrediu: Dashboard, abas, código, configurações.
+3. Testar a conexão real com o outro PC: conectar pelo código, aceitar no outro lado, observar aba/cronômetro, mouse/teclado em tempo real, sem fantasma, encerrar e ver a aba sumir e o atendimento finalizar. Guardar o log de encaixe (`~/.local/share/maxcast-assist/encaixe.log`) e os eventos IPC com horário.
+4. Se o encaixe falhar, plano B no mesmo teste: janela separada administrada pelas abas (aba, cronômetro, atendimento e histórico funcionando, tela na janela do RustDesk) — integração utilizável mesmo sem encaixe.
 
-- [x] Criar a estrutura da interface com identidade visual Maxcast.
-- [x] Implementar navegação entre as páginas principais da aplicação.
-- [x] Implementar consulta e apresentação do ID local do RustDesk.
-- [x] Integrar o fluxo de conexão remota à interface.
-- [x] Implementar estrutura de abas para múltiplas sessões simultâneas.
-- [x] Implementar tratamento dos eventos IPC `connected` e `disconnected` na interface.
-- [x] Implementar feedback visual do estado das sessões.
-- [x] Testar criação, duplicidade e remoção independente de abas com eventos simulados.
-- [x] Testar bloqueio de conexão com o próprio ID e validação do ID remoto.
-- [ ] Validar múltiplas conexões remotas reais simultâneas.
-- [ ] Confirmar o recebimento dos eventos reais do binário modificado e associá-los às abas corretas.
-- [x] Implementar persistência local dos atendimentos com SQLite.
-- [x] Exibir atendimentos em andamento e histórico persistente.
-- [ ] Registrar início, fim, duração, identificação do dispositivo remoto e técnico responsável.
-- [ ] Implementar tratamento de sessões interrompidas por falha ou encerramento inesperado.
-- [ ] Refinar o fluxo de autorização explícita e a opção de encerramento pelo usuário atendido.
-- [ ] Definir se a visualização remota permanecerá na janela do RustDesk ou será incorporada ao Maxcast Assist.
+## Recuperação do encaixe preparada para o teste (2027-01-01, noite)
 
-**Status:** interface desktop funcional, conexão remota integrada, gerenciamento visual de múltiplas sessões e persistência SQLite implementados. As páginas Atendimentos e Histórico exibem os registros persistidos, incluindo o sistema operacional do dispositivo remoto. Os testes automatizados cobrem o banco, o IPC e a interface. A confirmação automática dos eventos em uma conexão RustDesk real e o teste de múltiplas sessões reais continuam pendentes.
+- Encaixe automático **só depois do IPC `connected` + 2s de estabilização**. Antes disso (senha/autorização) a janela fica separada e utilizável, com a aba explicando — encaixar nessa fase era o travamento em "Conectando..." do teste real.
+- Encaixe forçado pelo botão antes do `connected`: se ele não chegar em 15s, o app **libera sozinho** para janela separada, sem perder aba/atendimento/cronômetro, e não re-encaixa sozinho.
+- Aba encaixada tem botão visível **Janela separada** (escape se a imagem congelar) e vigia de saúde do encaixe (pai errado/desmapeada por 3 ticks libera sozinho).
+- Sem IPC `connected` por 45s com janela identificada: confirma o atendimento mantendo janela separada, sem encaixe automático.
+- Roteiro em `docs/TESTE_INTEGRACAO_2027-01-02.md`. **Nada disso está provado em teste real ainda** — a prova é o teste de 2027-01-02.
 
-## Fase 5 — Segurança e testes
+## O que falta (depois do teste de amanhã)
 
-- [x] Restringir as permissões do socket IPC local no Linux.
-- [x] Validar formato, tamanho e tipos básicos das mensagens IPC.
-- [x] Criar testes automatizados para IPC, integração de linha de comando e gerenciamento de sessões na interface.
-- [ ] Testar permissões, consentimento e autorização explícita do usuário atendido em diferentes cenários.
-- [ ] Garantir que não exista acesso remoto oculto ou persistente sem autorização.
-- [ ] Verificar proteção de credenciais e dados de conexão.
-- [ ] Testar falhas de comunicação IPC e encerramento inesperado dos processos.
-- [ ] Testar várias sessões simultâneas reais, incluindo desconexões independentes.
-- [ ] Revisar logs, privacidade e retenção de informações.
-- [ ] Validar compatibilidade e comportamento no Windows.
-- [ ] Executar testes de ponta a ponta em Linux e Windows.
+- [ ] Janela remota dentro do app utilizável estável (mouse/teclado em tempo real, sem travar em "Conectando...", sem fantasma, foco e redimensionamento corretos).
+- [ ] Múltiplas sessões reais simultâneas: alternar sem desconectar, encerrar uma sem afetar as outras, desconexão externa fecha a aba e para o cronômetro, reconexão e recuperação de falhas.
+- [ ] Windows de verdade: compilar o `rustdesk.exe` modificado com o patch, abrir o Maxcast no Windows 10/11, IPC autenticado real, encaixe ou fallback explícito, duas sessões. Checklist no fim de `docs/WINDOWS.md`.
+- [ ] App do cliente: garantir o RustDesk host pronto para receber conexão ao abrir; instalação sem Python manual.
+- [ ] Segurança: autenticação de quem conecta no socket Linux, revisão de logs/privacidade/retenção (LGPD), nenhuma conexão sem autorização.
+- [ ] Distribuição: executáveis/instaladores Linux e Windows incluindo o RustDesk, instalação limpa em outro computador, desinstalação.
+- [ ] Reprodutibilidade: patches/scripts de build do fork versionados, licença definida (AGPL), README/ARCHITECTURE refletindo o estado real, avaliar CI.
+- [ ] Servidor de atualizações (o botão hoje avisa honestamente que não existe).
+- [ ] Merge dos PRs #3 e #4 somente com aprovação explícita do Rodrigo, depois de validados em teste real.
 
-**Status:** controles básicos e testes automatizados implementados no protótipo Linux. A validação de segurança completa e os testes de ponta a ponta ainda estão pendentes.
+**Definição de conclusão** (checklist de 2026-12-27): demonstração completa instalada em outro computador, com duas sessões reais independentes — abrir, digitar o código, aba correta, controlar, mais de uma simultaneamente, encerrar uma sem interferir na outra, registros corretos, cliente instalando sem Python nem configuração manual e recuperação de falhas.
 
-## Fase 6 — Infraestrutura e distribuição
+## Regras
 
-- [ ] Definir a infraestrutura de conexão adequada ao cenário de uso.
-- [ ] Avaliar alternativas gratuitas e open source antes de qualquer contratação.
-- [ ] Configurar servidores próprios somente se forem necessários e aprovados.
-- [ ] Preparar pacote/instalador para Windows.
-- [ ] Preparar distribuição para Linux.
-- [ ] Testar instalação, atualização e desinstalação.
-- [ ] Realizar revisão final de segurança, licenciamento e custos.
-
-**Status:** não iniciada. Nenhum serviço pago ou servidor próprio é requisito aprovado nesta etapa.
-
-## Próximas tarefas
-
-1. Confirmar em uma conexão RustDesk real o envio automático dos eventos `connected` e `disconnected` pelo socket IPC.
-2. Validar se `peer_id`, `peer_name` e `peer_platform` chegam corretamente e são persistidos no atendimento.
-3. Testar múltiplas conexões reais simultâneas e desconexões independentes.
-4. Validar persistência dos registros após reiniciar a aplicação e recuperação de atendimentos interrompidos.
-5. Completar os testes de encerramento pelo usuário remoto, duração do atendimento e identificação do técnico.
-
-## Regra de desenvolvimento
-
-Nenhuma fase será considerada concluída sem os testes correspondentes. Testes simulados validam apenas o componente simulado e não substituem testes reais de ponta a ponta. O status de cada item deve refletir o que foi efetivamente implementado e verificado.
-
-A implementação não deverá permitir acesso remoto oculto ou sem autorização explícita do usuário atendido. O projeto deve priorizar ferramentas gratuitas e open source, sem exigir investimento pessoal ou serviços pagos obrigatórios.
+- Nenhuma fase é concluída só por código/testes automatizados: comportamento que depende da máquina real só vale com teste real.
+- Sem acesso remoto oculto ou sem autorização explícita do usuário atendido.
+- Merge e exclusão de branch só com autorização explícita; commit/push na branch de trabalho autorizados.
+- Não tocar nos arquivos protegidos listados acima; sem códigos/senhas reais em commits, logs ou documentos.

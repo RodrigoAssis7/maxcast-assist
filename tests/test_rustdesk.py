@@ -190,3 +190,80 @@ class TestRustDesk(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVariavelIPCNoFilho(unittest.TestCase):
+    def test_socket_ipc_chega_ao_processo_filho_linux(self):
+        # Prova real: ambiente do conectar carrega
+        # MAXCAST_ASSIST_SOCKET e um filho de verdade o recebe.
+        import os
+        import subprocess
+        import sys
+        from unittest.mock import patch, MagicMock
+
+        caminho = "/run/user/1000/maxcast-assist.sock"
+        with patch.dict(os.environ, {"MAXCAST_ASSIST_SOCKET": caminho}):
+            ambiente = RustDesk.ambiente()
+            self.assertEqual(
+                ambiente.get("MAXCAST_ASSIST_SOCKET"), caminho)
+            with patch(
+                    "app.client.rustdesk.subprocess.Popen") as popen:
+                popen.return_value = MagicMock(pid=1)
+                RustDesk.conectar("123456789")
+                env_filho = popen.call_args.kwargs["env"]
+            self.assertEqual(
+                env_filho.get("MAXCAST_ASSIST_SOCKET"), caminho)
+            saida = subprocess.run(
+                [sys.executable, "-c",
+                 "import os;print(os.environ.get("
+                 "'MAXCAST_ASSIST_SOCKET',''))"],
+                env=ambiente, capture_output=True, text=True,
+                timeout=10)
+            self.assertEqual(saida.stdout.strip(), caminho)
+
+
+class TestEscalaAdaptativa(unittest.TestCase):
+    def test_grava_adaptive_preservando_resto(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as pasta:
+            base = Path(pasta)
+            (base / "RustDesk2.toml").write_text(
+                "[options]\ntheme = 'dark'\n"
+                "view-style = 'original'\n", encoding="utf-8")
+            (base / "peers").mkdir()
+            (base / "peers" / "123456789.toml").write_text(
+                "username = 'pc'\nview_style = 'original'\n"
+                "[options]\nfoo = 'bar'\n", encoding="utf-8")
+            with patch.object(
+                    RustDesk, "_pasta_config_rustdesk",
+                    return_value=base):
+                self.assertTrue(
+                    RustDesk.garantir_escala_adaptativa(
+                        "123456789"))
+            global_ = (base / "RustDesk2.toml").read_text()
+            self.assertIn("view-style = 'adaptive'", global_)
+            self.assertIn("theme = 'dark'", global_)
+            peer = (base / "peers" / "123456789.toml").read_text()
+            self.assertIn("view_style = 'adaptive'", peer)
+            self.assertIn("view-style = 'adaptive'", peer)
+            self.assertIn("username = 'pc'", peer)
+            self.assertIn("foo = 'bar'", peer)
+            self.assertIn("collapse-toolbar = 'Y'", global_)
+            self.assertIn("collapse-toolbar = 'Y'", peer)
+
+    def test_cria_arquivos_quando_nao_existem(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as pasta:
+            base = Path(pasta) / "rustdesk"
+            with patch.object(
+                    RustDesk, "_pasta_config_rustdesk",
+                    return_value=base):
+                self.assertTrue(
+                    RustDesk.garantir_escala_adaptativa(
+                        "123456789"))
+            self.assertIn(
+                "adaptive",
+                (base / "RustDesk2.toml").read_text())
+            self.assertIn(
+                "adaptive",
+                (base / "peers" / "123456789.toml").read_text())

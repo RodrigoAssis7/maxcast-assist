@@ -21,12 +21,9 @@ def caminho_log(env=None):
     personalizado = str(env.get("MAXCAST_ASSIST_LOG") or "").strip()
     if personalizado:
         return Path(personalizado)
-    base = str(env.get("XDG_DATA_HOME") or "").strip()
-    pasta = (
-        Path(base) if base
-        else Path.home() / ".local" / "share"
-    ) / "maxcast-assist"
-    return pasta / "encaixe.log"
+    from app.client.plataforma import diretorio_dados_padrao
+
+    return diretorio_dados_padrao(env=env) / "encaixe.log"
 
 
 def mascarar(texto):

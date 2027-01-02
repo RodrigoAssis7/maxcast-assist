@@ -88,7 +88,8 @@ class LibX11Fake:
 
     def XQueryTree(self, display, janela, raiz, pai, filhos,
                    quantidade):
-        pai._obj.value = self.pai
+        pais = getattr(self, "pais", {})
+        pai._obj.value = pais.get(int(janela), self.pai)
         quantidade._obj.value = 0
         return 1
 
@@ -100,6 +101,12 @@ class LibX11Fake:
 
     def XChangeProperty(self, *args):
         self.chamadas.append("hints")
+        self.propriedades = getattr(self, "propriedades", [])
+        self.propriedades.append(args)
+        return 1
+
+    def XSetWindowBorderWidth(self, display, janela, largura):
+        self.chamadas.append(("borda", largura))
         return 1
 
     def XUnmapWindow(self, display, janela):
@@ -134,12 +141,13 @@ class LibX11Fake:
         # XWindowAttributes: x,y,width,height nos primeiros ints.
         import ctypes
 
-        valores = (ctypes.c_int * 4).from_address(
+        valores = (ctypes.c_int * 64).from_address(
             ctypes.addressof(atributos)
         )
         largura, altura = getattr(self, "tamanho", (0, 0))
         valores[0], valores[1] = 0, 0
         valores[2], valores[3] = largura, altura
+        valores[23] = getattr(self, "map_state", 2)
         return 1
 
     def XFlush(self, display):
@@ -147,14 +155,23 @@ class LibX11Fake:
 
     def XSetInputFocus(self, display, janela, revert, tempo):
         self.chamadas.append("focus")
+        self.foco_atual = int(janela)
 
     def XSendEvent(self, display, janela, propagar, mascara, evento):
+        self.chamadas.append(("send_event", int(janela), int(mascara)))
         self.chamadas.append("take_focus")
         return 1
 
     def XGetInputFocus(self, display, foco, reversao):
-        foco._obj.value = 555
+        foco._obj.value = getattr(self, "foco_atual", 555)
         reversao._obj.value = 2
+        return 1
+
+    def XQueryPointer(self, display, janela, raiz, filha,
+                      raiz_x, raiz_y, win_x, win_y, mascara):
+        x, y = getattr(self, "ponteiro", (10, 10))
+        win_x._obj.value = x
+        win_y._obj.value = y
         return 1
 
 
@@ -213,12 +230,24 @@ class TestGeometriaEncaixe(unittest.TestCase):
             lib.chamadas.index("hints"),
             lib.chamadas.index(("reparent", 777)),
         )
-        self.assertIn("apagar_hints", lib.chamadas)
+        # Hints min=max=area escritos (apagar nao bastava: o
+        # RustDesk encolhia a janela e a tela abria cortada).
+        self.assertNotIn("apagar_hints", lib.chamadas)
+        valores = None
+        for args in lib.propriedades:
+            if len(args) >= 8 and args[7] == 18:
+                valores = list(args[6])
+        self.assertIsNotNone(valores)
+        self.assertEqual(valores[5:9], [1620, 590, 1620, 590])
+        self.assertIn(("borda", 0), lib.chamadas)
         # Janela filha exatamente no tamanho da área, em 0,0.
         self.assertIn(("moveresize", 0, 0, 1620, 590),
                       lib.chamadas)
-        # Redesenho forçado após encaixar.
-        self.assertIn(("clear", 1620, 590), lib.chamadas)
+        # Sem expose forcado: ConfigureNotify repinta; clear
+        # congelava a pintura GL/gerava fantasma.
+        self.assertFalse(any(
+            isinstance(c, tuple) and c[0] == "clear"
+            for c in lib.chamadas))
         self.assertIn("raise", lib.chamadas)
 
     def test_ajustar_geometria_confere_tamanho_real(self):
@@ -323,3 +352,155 @@ class TestCliqueTecladoEncaixe(unittest.TestCase):
         pagina.deleteLater()
         area.deleteLater()
         app.processEvents()
+
+
+class TestFoto0101GeometriaMouseSaude(unittest.TestCase):
+    def test_tamanho_fisico_usa_escala_da_area(self):
+        class Area:
+            def width(self): return 1000
+            def height(self): return 500
+            def devicePixelRatioF(self): return 1.5
+        self.assertEqual(
+            GerenciadorJanelaRemota._tamanho_fisico_area(Area()),
+            (1500, 750))
+
+    def test_saude_ancestral_oculto_nao_e_falha(self):
+        gerenciador = GerenciadorJanelaRemota(
+            env={"XDG_SESSION_TYPE": "x11"})
+        lib = LibX11Fake()
+        lib.pai = 777
+        lib.XCloseDisplay = lambda display: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        gerenciador._atributos_x11 = lambda *_a: {
+            "x": 0, "y": 0, "largura": 800, "altura": 600,
+            "map_state": 1, "override_redirect": False}
+        class Area:
+            def winId(self): return 777
+            def width(self): return 800
+            def height(self): return 600
+            def devicePixelRatioF(self): return 1.0
+        saudavel, motivo = gerenciador.saude_encaixe_detalhada(
+            JanelaRemota(555, 10, "rustdesk", "rustdesk"), Area())
+        self.assertIsNone(saudavel)
+        self.assertIn("ancestral oculto", motivo)
+
+    def test_sem_grab_de_clique_na_janela_encaixada(self):
+        # Provado em Xvfb (01/01): XGrabButton passivo na janela
+        # do RustDesk roubava ButtonPress/Release e o arrasto da
+        # view do Flutter, mesmo assincrono com owner_events --
+        # era o mouse morto dentro do encaixe. Nada de grab.
+        fonte = Path(
+            "app/client/janela_remota.py").read_text(
+                encoding="utf-8")
+        self.assertNotIn("lib.XGrabButton(", fonte)
+        self.assertNotIn("_vigiar_cliques", fonte)
+
+    def _gerenciador_ponteiro(self, lib):
+        gerenciador = GerenciadorJanelaRemota(
+            env={"XDG_SESSION_TYPE": "x11"})
+        lib.XCloseDisplay = lambda display: None
+        lib.pais = {555: 777, 777: 888, 888: 999}
+        lib.tamanho = (800, 600)
+        gerenciador._abrir_display = lambda: (lib, 1)
+        return gerenciador
+
+    def test_foco_volta_para_filha_com_ponteiro_dentro(self):
+        lib = LibX11Fake()
+        lib.foco_atual = 888  # topo do Maxcast, nao a filha
+        lib.ponteiro = (100, 100)
+        gerenciador = self._gerenciador_ponteiro(lib)
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        self.assertTrue(
+            gerenciador.focar_se_ponteiro_dentro(janela))
+        self.assertIn("focus", lib.chamadas)
+
+    def test_sem_foco_com_ponteiro_fora_ou_outro_app(self):
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        lib = LibX11Fake()
+        lib.foco_atual = 888
+        lib.ponteiro = (900, 100)  # fora da filha (800x600)
+        gerenciador = self._gerenciador_ponteiro(lib)
+        self.assertFalse(
+            gerenciador.focar_se_ponteiro_dentro(janela))
+        self.assertNotIn("focus", lib.chamadas)
+        # Foco em outro aplicativo: nunca roubar.
+        lib2 = LibX11Fake()
+        lib2.foco_atual = 4242
+        lib2.ponteiro = (100, 100)
+        gerenciador2 = self._gerenciador_ponteiro(lib2)
+        self.assertFalse(
+            gerenciador2.focar_se_ponteiro_dentro(janela))
+        self.assertNotIn("focus", lib2.chamadas)
+        # Ja focada: nao reaplica (sem churn a cada 250ms).
+        lib3 = LibX11Fake()
+        lib3.foco_atual = 555
+        lib3.ponteiro = (100, 100)
+        gerenciador3 = self._gerenciador_ponteiro(lib3)
+        self.assertFalse(
+            gerenciador3.focar_se_ponteiro_dentro(janela))
+        self.assertNotIn("focus", lib3.chamadas)
+
+
+    def test_rodape_some_encaixada_para_tela_inteira(self):
+        from PySide6.QtWidgets import QApplication
+        from app.ui.sessao_remota import PaginaSessaoRemota
+        app = QApplication.instance() or QApplication([])
+        pagina = PaginaSessaoRemota("teste", nome="Cliente")
+        pagina.mostrar_encaixe(None)
+        self.assertTrue(pagina.rodape_label.isHidden())
+        pagina.mostrar_separada("separada", pode_trazer=True)
+        self.assertFalse(pagina.rodape_label.isHidden())
+        pagina.deleteLater()
+        app.processEvents()
+
+
+class TestCrashTentarEncaixar0101(unittest.TestCase):
+    def test_toda_funcao_x_chamada_tem_assinatura(self):
+        # Crash real 01/01 23:37: funcao X sem argtypes truncava
+        # o Display* de 64 bits para c_int e derrubava o processo
+        # inteiro logo apos o clique em Tentar encaixar.
+        import re
+        from pathlib import Path
+
+        fonte = Path(
+            "app/client/janela_remota.py").read_text(
+                encoding="utf-8")
+        chamadas = set(re.findall(r"lib\.(X[A-Za-z]+)\(", fonte))
+        assinadas = set(re.findall(
+            r"lib\.(X[A-Za-z]+)\.argtypes", fonte))
+        self.assertEqual(chamadas - assinadas, set())
+        self.assertIn("XQueryPointer", assinadas)
+        self.assertIn("XInitThreads", fonte)
+
+    def test_liberar_apaga_hints_min_max(self):
+        gerenciador = GerenciadorJanelaRemota(
+            env={"XDG_SESSION_TYPE": "x11"})
+        lib = LibX11Fake()
+        lib.pai = 777
+        lib.XCloseDisplay = lambda display: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        gerenciador._liberar_x11(
+            JanelaRemota(555, 10, "rustdesk", "rustdesk"))
+        self.assertIn("apagar_hints", lib.chamadas)
+        self.assertEqual(lib.pai, 999)
+
+
+class TestFocoTopoEFilha(unittest.TestCase):
+    def test_ativa_topo_antes_do_foco_na_filha(self):
+        # Log real: foco ficava na area/ancestral. Ativar o topo
+        # via _NET_ACTIVE_WINDOW (send_event para a raiz) antes
+        # do XSetInputFocus na filha.
+        gerenciador = GerenciadorJanelaRemota()
+        lib = LibX11Fake()
+        lib.pais = {555: 777, 777: 888, 888: 999}
+        lib.XCloseDisplay = lambda display: None
+        gerenciador._abrir_display = lambda: (lib, 1)
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        self.assertTrue(gerenciador._focar_x11(janela, area_id=777))
+        eventos_raiz = [c for c in lib.chamadas
+                        if isinstance(c, tuple)
+                        and c[0] == "send_event" and c[1] == 999]
+        self.assertTrue(eventos_raiz)
+        self.assertLess(
+            lib.chamadas.index(eventos_raiz[0]),
+            lib.chamadas.index("focus"))

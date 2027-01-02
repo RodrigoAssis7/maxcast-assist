@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.data.atendimentos import BancoAtendimentos
@@ -224,6 +225,9 @@ class TestConexaoEDashboard(unittest.TestCase):
         self.assertNotIn("socket", texto_barra.lower())
 
     def test_acesso_rapido_alinhado_maximizado(self):
+        # A janela nasce maximizada; para simular a tela de
+        # 1920x1080 no offscreen, sai do maximizado antes do resize.
+        self.window.setWindowState(Qt.WindowState.WindowNoState)
         self.window.resize(1920, 1080)
         self.window.show()
         self.window.show_page(0)

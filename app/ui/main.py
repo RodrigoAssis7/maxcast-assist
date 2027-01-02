@@ -15,6 +15,7 @@ from app.client.janela_remota import (
     titulo_generico,
 )
 from app.client.log_diagnostico import registrar as _log_encaixe
+from app.client.plataforma import diretorio_dados_padrao
 from app.client.rustdesk import RustDesk
 from app.data.atendimentos import BancoAtendimentos
 from app.data.configuracoes import Configuracoes
@@ -40,22 +41,31 @@ from app.versao import VERSAO
 # sempre força uma varredura nova e reabre esse prazo).
 TIMEOUT_DETECCAO_JANELA = timedelta(minutes=15)
 
-# Log real de 25/12/2026: o RustDesk lançado com --connect abre
-# direto a janela da sessão — não existe janela principal local
-# separada nesse fluxo (a "principal" vista nas screenshots era
-# o RustDesk dentro da área de trabalho remota). A única janela
-# genérica grande que surge depois do clique, filha do processo
-# que o Maxcast lançou, É a sessão. Ela só espera um pouco pelo
-# IPC connected antes de encaixar; se uma segunda janela
-# grande surgir nesse meio-tempo, a ordem de surgimento decide
-# e a ambiguidade real não encaixa. A espera é só de
-# estabilidade (foto real 25/12: com 30s, a sessão abriu em
-# janela separada e só encaixou cerca de um minuto depois,
-# porque o connected não disparou o encaixe nesse fluxo).
-# Geometria já corrigida: encaixar cedo, ainda no
-# "Conectando...", não quebra mais a pintura. E o IPC
-# authorization_pending/connected dispensa até essa espera.
-ESPERA_CONNECTED_JANELA_UNICA = timedelta(seconds=3)
+# Politica de encaixe (testes reais 25/12/2026 e 01/01/2027):
+# encaixar durante senha/autorizacao travava em "Conectando...".
+# O automatico so acontece depois de confirmacao + estabilizacao.
+# Confirmacao preferencial e o IPC connected; mas no log real de
+# 01/01 23:43 o IPC NUNCA chegou (ipc_connected=None sempre),
+# mesmo com a janela da sessao viva e o cronometro rodando --
+# depender so dele fazia o automatico nunca disparar e o manual
+# ser liberado sozinho apos 15s ("desencaixa sozinho", relato
+# dele). Por isso: (1) janela da sessao mapeada e estavel por
+# alguns segundos tambem confirma a sessao sem IPC; (2) encaixe
+# MANUAL pedido pelo usuario NUNCA e liberado por prazo/falta de
+# confirmacao -- so pelo botao dele, janela sumindo de verdade
+# ou saude afirmada ruim prolongada, sempre com motivo no log.
+ESTABILIZACAO_APOS_CONNECTED = timedelta(seconds=1)
+# Janela identificada, mapeada e com tamanho estavel por este
+# tempo = sessao viva mesmo sem IPC (atendimento + automatico).
+CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC = timedelta(seconds=5)
+# Compatibilidade: prazo antigo nao libera mais nada.
+PRAZO_CONNECTED_APOS_ENCAIXE_FORCADO = None
+# Saude: so libera apos muitas falhas seguidas afirmadas (pai
+# errado/desmapeada), nunca por ancestral oculto/outra aba.
+FALHAS_SAUDE_PARA_LIBERAR = 10
+# Compatibilidade com testes/imports antigos: nao e mais espera
+# para encaixar aguardando; o encaixe automatico exige connected.
+ESPERA_CONNECTED_JANELA_UNICA = ESTABILIZACAO_APOS_CONNECTED
 
 from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, Signal, QLockFile, QTimer
@@ -170,6 +180,9 @@ class MainWindow(QMainWindow):
         self._avisou_bandeja = False
         self.navigation_buttons = []
         self.sessoes_ativas = {}
+        # True quando o tecnico trocou para outro app com
+        # sessao ativa: nada de roubar foco/levantar overlay.
+        self._usuario_em_outro_app = False
         self.modo_teste = (
             modo_teste_sessao_ativo()
             if modo_teste is None else bool(modo_teste)
@@ -181,18 +194,35 @@ class MainWindow(QMainWindow):
         self.gerenciador_janela = (
             gerenciador_janela or GerenciadorJanelaRemota()
         )
+        # Modo do encaixe Linux vem da configuracao (sobreposto
+        # por padrao; reparent so se ele trocar no JSON/env).
+        try:
+            self.gerenciador_janela.modo_linux = getattr(
+                self.config, "modo_encaixe_linux", "sobreposto")
+        except Exception:
+            pass
         self.servidor_ipc = None
         self.consulta_id_thread = None
         self.id_local_consultado = False
         self.id_local_valor = ""
         self.erro_ipc = ""
-        self._socket_env_anterior = os.environ.get(
-            'MAXCAST_ASSIST_SOCKET'
-        )
+        self._ipc_eventos_recebidos = 0
+        self._ipc_ultimo_evento = ""
+        self._ipc_env_anterior = {
+            nome: os.environ.get(nome)
+            for nome in (
+                "MAXCAST_ASSIST_SOCKET",
+                "MAXCAST_ASSIST_IPC_ADDR",
+                "MAXCAST_ASSIST_IPC_TOKEN",
+            )
+        }
 
         self.setWindowTitle("Maxcast Assist")
         self.setMinimumSize(1050, 680)
         self.resize(1380, 850)
+        # Sempre abre ocupando a tela inteira (maximizado, com os
+        # controles da janela visiveis para sair/restaurar facil).
+        self.setWindowState(Qt.WindowState.WindowMaximized)
 
         self.build_interface()
         self._configurar_bandeja()
@@ -208,6 +238,14 @@ class MainWindow(QMainWindow):
             self.atualizar_duracoes_ativas
         )
         self.timer_duracao.start()
+        # Geometria da tela encaixada: reaplicacao rapida para a
+        # janela do RustDesk nao ficar cortada/menor que a area.
+        self.timer_geometria = QTimer(self)
+        self.timer_geometria.setInterval(250)
+        self.timer_geometria.timeout.connect(
+            self._reaplicar_geometrias_encaixadas
+        )
+        self.timer_geometria.start()
 
         if self.modo_teste:
             # Abre já com a sessão fictícia, depois que a janela
@@ -222,9 +260,18 @@ class MainWindow(QMainWindow):
             servidor.iniciar()
             self.servidor_ipc = servidor
             self.erro_ipc = ""
-            os.environ["MAXCAST_ASSIST_SOCKET"] = servidor.caminho
+            # Publica o endereço do IPC para o RustDesk herdar:
+            # socket Unix no Linux; 127.0.0.1:porta + token no
+            # Windows. O token nunca é exibido nem registrado.
+            for nome, valor in servidor.variaveis_ambiente().items():
+                os.environ[nome] = valor
+            _log_encaixe(self._linha_diagnostico_ipc())
         except (OSError, RuntimeError) as erro:
             self.servidor_ipc = None
+            _log_encaixe(
+                f"IPC NAO subiu: {erro!r}; sem eventos do "
+                "RustDesk, a sessao sera confirmada pela janela"
+            )
             # Detalhe técnico fica só para diagnóstico/copiar
             # informações; nada de aviso repetido na barra de abas.
             self.erro_ipc = str(erro)
@@ -242,6 +289,39 @@ class MainWindow(QMainWindow):
     # sessão é confirmada e o atendimento registrado. Se o IPC
     # chegar depois, ele só completa os dados — sem duplicar aba
     # nem atendimento.
+    def _linha_diagnostico_ipc(self):
+        """Uma linha clara do estado do IPC para o log/diagnostico.
+
+        Log real 01/01: nenhum evento chegou. Causas possiveis:
+        servidor nao escutando, variavel nao herdada (instancia
+        antiga do RustDesk), binario configurado nao e o fork
+        modificado, ou patch do fork nao aplicado/compilado.
+        Esta linha mostra o que o Maxcast sabe, sem culpar
+        ninguem e sem expor token.
+        """
+        servidor = getattr(self, "servidor_ipc", None)
+        ativo = bool(servidor is not None and servidor.ativo)
+        modo = getattr(servidor, "modo", None) or "?"
+        socket_env = bool(os.environ.get("MAXCAST_ASSIST_SOCKET"))
+        addr_env = bool(os.environ.get("MAXCAST_ASSIST_IPC_ADDR"))
+        binario = str(getattr(self.config, "rustdesk_bin", "") or "")
+        existe = bool(binario and Path(binario).expanduser().is_file())
+        executavel = bool(
+            existe and os.access(
+                Path(binario).expanduser(), os.X_OK))
+        return (
+            f"IPC diagnostico: servidor_ativo={ativo} modo={modo} "
+            f"socket_env_presente={socket_env} "
+            f"addr_env_presente={addr_env} "
+            f"eventos_recebidos="
+            f"{getattr(self, '_ipc_eventos_recebidos', 0)} "
+            f"ultimo_evento="
+            f"{getattr(self, '_ipc_ultimo_evento', '') or '-'} "
+            f"rustdesk_bin={binario or '-'} existe={existe} "
+            f"executavel={executavel} erro_ipc="
+            f"{getattr(self, 'erro_ipc', '') or '-'}"
+        )
+
     def _processo_rustdesk_esperado(self):
         return Path(
             str(getattr(self.config, "rustdesk_bin", "") or "")
@@ -355,13 +435,27 @@ class MainWindow(QMainWindow):
         )
 
     def _confirmar_sessao(self, connection_id, janela=None,
-                          selecionar=True):
+                          selecionar=True, via_ipc=False,
+                          via_janela_estavel=False):
         """Sessão aguardando vira conectada (janela ou IPC)."""
         sessao = self.sessoes_ativas.get(connection_id)
         if sessao is None:
             return False
         ja_conectada = sessao.get("estado_conexao") == "conectada"
         sessao["estado_conexao"] = "conectada"
+        if via_ipc and sessao.get("ipc_connected_em") is None:
+            sessao["ipc_connected_em"] = datetime.now()
+            sessao["encaixe_forcado_sem_connected"] = False
+        if (via_janela_estavel
+                and sessao.get("confirmada_sem_ipc_em") is None):
+            sessao["confirmada_sem_ipc_em"] = datetime.now()
+            sessao["encaixe_forcado_sem_connected"] = False
+            _log_encaixe(
+                f"sessao {connection_id} confirmada SEM IPC pela "
+                "janela mapeada/estavel; atendimento registrado e "
+                "encaixe automatico liberado apos estabilizacao. "
+                + self._linha_diagnostico_ipc()
+            )
         if not ja_conectada:
             # Conectou: reabre o prazo para achar/encaixar a
             # janela, mesmo que a autorização tenha demorado.
@@ -385,10 +479,161 @@ class MainWindow(QMainWindow):
             self.selecionar_sessao(connection_id)
         if self._conexoes_dentro_app():
             self._criar_pagina_sessao(connection_id)
-            self.tentar_encaixar_sessao(connection_id)
+            if not self.tentar_encaixar_sessao(connection_id):
+                # Connected recem-chegado: agenda o encaixe para
+                # depois da estabilizacao; o tick de 1s tambem
+                # tenta, entao nao depende so deste timer.
+                QTimer.singleShot(
+                    int(ESTABILIZACAO_APOS_CONNECTED.total_seconds()
+                        * 1000) + 100,
+                    lambda cid=connection_id:
+                        self._tentar_encaixar_se_preciso(cid),
+                )
         self.atualizar_status_sessoes()
         self.atualizar_dados_interface()
         return True
+
+    def _pode_encaixar_automatico(self, sessao, agora=None):
+        """Automatico apos confirmacao + estabilizacao.
+
+        Confirmacao = IPC connected OU janela estavel sem IPC
+        (log real: IPC nunca chegou; sem a segunda via o
+        automatico nunca disparava).
+        """
+        if sessao.get("teste"):
+            return True
+        if sessao.get("nao_encaixar_automatico"):
+            return False
+        if sessao.get("estado_conexao") != "conectada":
+            return False
+        confirmado_em = (
+            sessao.get("ipc_connected_em")
+            or sessao.get("confirmada_sem_ipc_em")
+        )
+        if confirmado_em is None:
+            return False
+        agora = agora or datetime.now()
+        return agora - confirmado_em >= ESTABILIZACAO_APOS_CONNECTED
+
+    def liberar_sessao_para_separada(self, connection_id,
+                                     motivo="", automatica=False):
+        """Desencaixa sem perder aba/atendimento/cronometro.
+
+        E a recuperacao garantida: a sessao continua viva na
+        janela separada do RustDesk (comprovadamente funciona),
+        a aba continua, o atendimento nao e finalizado e o
+        cronometro nao reinicia. Depois de liberar, o encaixe
+        automatico nao tenta de novo sozinho; so o botao
+        Tentar encaixar reabre a tentativa.
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if sessao is None:
+            return False
+        janela = sessao.get("janela")
+        if sessao.get("encaixada") and janela is not None:
+            try:
+                self.gerenciador_janela.liberar(janela)
+            except Exception:
+                pass
+            try:
+                self.gerenciador_janela.trazer_para_frente(janela)
+            except Exception:
+                pass
+        sessao["encaixada"] = False
+        sessao["encaixada_em"] = None
+        sessao["encaixe_forcado_sem_connected"] = False
+        sessao["encaixe_manual"] = False
+        sessao["falhas_saude_encaixe"] = 0
+        sessao["nao_encaixar_automatico"] = True
+        pagina = sessao.get("pagina")
+        if pagina is not None:
+            pagina.mostrar_separada(
+                motivo or (
+                    "A tela foi aberta em janela separada. "
+                    "A conexao continua funcionando nela; a aba, "
+                    "o atendimento e o cronometro continuam aqui."
+                ),
+                pode_trazer=janela is not None,
+            )
+            pagina.definir_pode_encerrar(
+                janela is not None or bool(sessao.get("teste"))
+            )
+        self._atualizar_subtitulo_sessao(connection_id)
+        _log_encaixe(
+            f"sessao {connection_id} liberada para janela "
+            f"separada ({'automatica' if automatica else 'manual'}): "
+            f"{motivo}"
+        )
+        return True
+
+    def _vigiar_sessoes_encaixadas(self):
+        """Vigia a cada tick de 1s, sem derrubar encaixe vivo.
+
+        Encaixe MANUAL nunca e liberado por prazo nem por falta
+        de IPC/confirmacao (log 01/01: liberava apos 15s e para
+        o usuario era "desencaixa sozinho"). So libera por saude
+        afirmada ruim prolongada, com motivo exato no log.
+        Geometria da aba na tela e reaplicada a cada tick.
+        """
+        agora = datetime.now()
+        for connection_id, sessao in list(
+            self.sessoes_ativas.items()
+        ):
+            if not sessao.get("encaixada"):
+                continue
+            pagina = sessao.get("pagina")
+            janela = sessao.get("janela")
+            na_tela = bool(
+                pagina is not None
+                and (not hasattr(self, "pages")
+                     or self.pages.currentWidget() is pagina)
+            )
+            if na_tela and janela is not None:
+                # Filha que encolhe/desloca sozinha volta ao
+                # tamanho exato da area sem esperar resize da aba.
+                self._redimensionar_sessao(connection_id)
+            detalhada = getattr(
+                self.gerenciador_janela,
+                "saude_encaixe_detalhada", None)
+            if janela is None or pagina is None:
+                continue
+            try:
+                if detalhada is not None:
+                    saudavel, motivo = detalhada(
+                        janela, pagina.area_encaixe)
+                else:
+                    saudavel = self.gerenciador_janela.saude_encaixe(
+                        janela, pagina.area_encaixe)
+                    motivo = f"saude={saudavel}"
+            except Exception as erro:
+                saudavel, motivo = None, f"erro: {erro!r}"
+            if saudavel is False:
+                sessao["falhas_saude_encaixe"] = (
+                    sessao.get("falhas_saude_encaixe", 0) + 1
+                )
+                _log_encaixe(
+                    f"sessao {connection_id} saude do encaixe "
+                    f"falha {sessao['falhas_saude_encaixe']}/"
+                    f"{FALHAS_SAUDE_PARA_LIBERAR}: {motivo}"
+                )
+                if (sessao["falhas_saude_encaixe"]
+                        >= FALHAS_SAUDE_PARA_LIBERAR):
+                    _log_encaixe(
+                        f"sessao {connection_id} liberacao "
+                        f"automatica por saude: {motivo}"
+                    )
+                    self.liberar_sessao_para_separada(
+                        connection_id,
+                        "A tela encaixada saiu do lugar e foi "
+                        "aberta em janela separada. A conexao "
+                        "continua nela; aba, atendimento e "
+                        "cronometro continuam aqui.",
+                        automatica=True,
+                    )
+            elif saudavel is True:
+                sessao["falhas_saude_encaixe"] = 0
+            # None = nao da para afirmar (ancestral oculto etc.):
+            # nao conta falha nem libera encaixe vivo do usuario.
 
     def _varrer_sessao(self, connection_id, forcar=False):
         """Uma varredura completa atrás da janela desta sessão.
@@ -403,6 +648,11 @@ class MainWindow(QMainWindow):
         if sessao is None or sessao.get("encaixada"):
             return sessao.get("janela") if sessao else None
         if sessao.get("janela") is not None:
+            if forcar:
+                _log_encaixe(
+                    f"sessao {connection_id} varredura forcada: "
+                    f"janela {sessao['janela'].window_id} ja "
+                    "identificada")
             return sessao["janela"]
         agora = datetime.now()
         deadline = sessao.get("deteccao_deadline")
@@ -609,75 +859,96 @@ class MainWindow(QMainWindow):
                         f"({escolhida.window_id}) é a sessão"
                     )
         if escolhida is not None:
-            if (
-                titulo_generico(escolhida, sessao["peer_id"])
-                and eh_janela_rustdesk(
-                    escolhida, self._processo_rustdesk_esperado()
-                )
-                and sessao.get("estado_conexao") == "aguardando"
-                and sessao.get("principal_provavel_id") is None
-            ):
-                # Sem principal pré-existente, esta janela única
-                # pós-clique é a sessão. Espera o IPC connected
-                # por um instante (se uma segunda janela surgir,
-                # a ordem decide); passado o prazo, encaixa
-                # mesmo aguardando — mas só se for filha do
-                # processo que o Maxcast lançou. Sem essa
-                # evidência, espera o connected.
-                if (
-                    sessao.get("janela_sessao_provavel_id")
-                    != escolhida.window_id
-                ):
-                    sessao["janela_sessao_provavel_id"] = (
-                        escolhida.window_id
-                    )
-                    sessao["janela_provavel_desde"] = (
-                        vistas_em.get(
-                            escolhida.window_id, agora_log
-                        )
-                    )
-                    _log_encaixe(
-                        f"sessão {connection_id}: janela "
-                        f"{escolhida.window_id} é a única "
-                        "genérica após o clique (sem principal "
-                        "pré-existente): sessão provável, "
-                        "aguardando connected para encaixar"
-                    )
-                desde = sessao.get("janela_provavel_desde")
-                filha = (
-                    getattr(escolhida, "ppid", None) is not None
-                    and int(escolhida.ppid) == os.getpid()
-                )
-                # authorization_pending já prova que esta janela
-                # única é a sessão em andamento: encaixa já, sem
-                # esperar connected nem prazo de estabilidade.
-                pendente_ipc = bool(
-                    sessao.get("ipc_autorizacao_pendente")
-                )
-                if not pendente_ipc and (
-                    not filha
-                    or (
-                        desde is not None
-                        and agora_log - desde
-                        < ESPERA_CONNECTED_JANELA_UNICA
-                    )
-                ):
-                    return None
+            # Identificar nao e encaixar: enquanto nao houver IPC
+            # connected, a janela fica separada e utilizavel
+            # (senha/autorizacao nela). Quem decide o momento do
+            # encaixe e _pode_encaixar_automatico / botao manual.
+            if sessao.get("janela_sessao_provavel_id") != escolhida.window_id:
+                sessao["janela_sessao_provavel_id"] = escolhida.window_id
+                sessao["janela_provavel_desde"] = vistas_em.get(
+                    escolhida.window_id, agora_log)
                 _log_encaixe(
-                    f"sessão {connection_id}: "
-                    + (
-                        "authorization_pending recebido; "
-                        if pendente_ipc else
-                        "janela única estável e filha do "
-                        "Maxcast; "
-                    )
-                    + "encaixando a sessão provável "
-                    f"{escolhida.window_id}"
-                )
-            sessao["janela_sessao_provavel_id"] = None
-            sessao["janela_provavel_desde"] = None
+                    f"sessao {connection_id}: janela "
+                    f"{escolhida.window_id} identificada como a da "
+                    f"sessao (estado={sessao.get('estado_conexao')}); "
+                    "encaixe automatico apos confirmacao "
+                    "(IPC ou janela estavel) + estabilizacao")
             return escolhida
         return None
+
+    def _janela_atualizada(self, sessao):
+        """Relê a janela identificada na listagem atual, se houver."""
+        janela = sessao.get("janela")
+        listar = getattr(self.gerenciador_janela, "listar_janelas", None)
+        if janela is None or listar is None:
+            return janela
+        try:
+            for atual in listar():
+                if int(atual.window_id) == int(janela.window_id):
+                    sessao["janela"] = atual
+                    pagina = sessao.get("pagina")
+                    if pagina is not None:
+                        pagina.janela = atual
+                    return atual
+        except Exception:
+            pass
+        return janela
+
+    def _confirmar_por_janela_estavel(self, connection_id):
+        """Confirma sem IPC: janela mapeada/estável por alguns s.
+
+        Evidência real (log 01/01): janela 912x713 mapeada,
+        processo RustDesk filho do Maxcast, viva por dezenas de
+        segundos e nenhum IPC. Esperar 45s e ainda não encaixar
+        automático era o que obrigava o botão manual. Aqui, após
+        CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC com mesmo tamanho e
+        map_state viewável, confirma atendimento e libera o
+        automático (que ainda espera a estabilização curta).
+        Mudança de tamanho/estado reinicia a contagem.
+        """
+        sessao = self.sessoes_ativas.get(connection_id)
+        if (
+            sessao is None or sessao.get("teste")
+            or sessao.get("estado_conexao") != "aguardando"
+            or sessao.get("janela") is None
+        ):
+            return False
+        deadline = sessao.get("deteccao_deadline")
+        if deadline is not None and datetime.now() > deadline:
+            return False
+        janela = self._janela_atualizada(sessao)
+        agora = datetime.now()
+        map_state = getattr(janela, "map_state", None)
+        mapeada = map_state is None or int(map_state) == 2
+        grande = janela.largura >= 400 and janela.altura >= 300
+        assinatura = (janela.window_id, janela.largura,
+                      janela.altura, map_state)
+        if not (mapeada and grande):
+            sessao["janela_estavel_desde"] = None
+            sessao["assinatura_janela_estavel"] = None
+            return False
+        if sessao.get("assinatura_janela_estavel") != assinatura:
+            sessao["assinatura_janela_estavel"] = assinatura
+            # Identificada ha muito tempo e ainda a mesma janela
+            # mapeada: o tempo desde a identificacao conta.
+            identificada = sessao.get("janela_identificada_em")
+            sessao["janela_estavel_desde"] = (
+                identificada if identificada is not None
+                and identificada < agora else agora)
+            if agora - sessao["janela_estavel_desde"] < (
+                    CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC):
+                return False
+        desde = sessao.get("janela_estavel_desde")
+        if desde is None:
+            sessao["janela_estavel_desde"] = agora
+            return False
+        if agora - desde < CONFIRMACAO_JANELA_ESTAVEL_SEM_IPC:
+            return False
+        self._confirmar_sessao(
+            connection_id, janela, selecionar=False,
+            via_janela_estavel=True,
+        )
+        return True
 
     def _detectar_janelas_sessoes(self, forcar=False,
                                   connection_id_alvo=None):
@@ -694,10 +965,28 @@ class MainWindow(QMainWindow):
                 and connection_id != connection_id_alvo
             ):
                 continue
-            aguardando = sessao.get("estado_conexao") == "aguardando"
-            if sessao.get("encaixada") or sessao.get("janela"):
+            if sessao.get("encaixada"):
                 continue
             if not self._conexoes_dentro_app():
+                continue
+            aguardando = sessao.get("estado_conexao") == "aguardando"
+            if sessao.get("janela") is not None:
+                # Sem IPC: janela mapeada/estavel confirma a
+                # sessao (atendimento + automatico apos
+                # estabilizacao), sem esperar 45s nem exigir
+                # botao manual.
+                if aguardando:
+                    self._confirmar_por_janela_estavel(connection_id)
+                # Janela ja identificada: so encaixa quando a
+                # politica permite (connected + estabilizacao).
+                if self._pode_encaixar_automatico(sessao):
+                    self.tentar_encaixar_sessao(connection_id)
+                continue
+            if sessao.get("window_id"):
+                # IPC informou a janela: nao localizar por
+                # varredura; encaixa nela apos estabilizar.
+                if self._pode_encaixar_automatico(sessao):
+                    self.tentar_encaixar_sessao(connection_id)
                 continue
             try:
                 janela = self._varrer_sessao(
@@ -706,25 +995,42 @@ class MainWindow(QMainWindow):
             except Exception:
                 janela = None
             if janela is not None:
-                if aguardando:
-                    outra_na_tela = self._outra_sessao_na_tela(
-                        connection_id
-                    )
-                    if outra_na_tela:
-                        _log_encaixe(
-                            f"sessão {connection_id}: janela "
-                            "encontrada com outra aba na tela; "
-                            "encaixando sem trocar de aba"
+                sessao["janela"] = janela
+                sessao["janela_identificada_em"] = datetime.now()
+                pagina = self._criar_pagina_sessao(connection_id)
+                if pagina is not None:
+                    pagina.janela = janela
+                if sessao.get("teste"):
+                    self._confirmar_sessao(connection_id, janela)
+                elif aguardando:
+                    # Nao confirma atendimento nem encaixa antes
+                    # do connected: a janela separada e onde a
+                    # senha/autorizacao acontece, utilizavel.
+                    if pagina is not None and not sessao.get(
+                        "avisou_janela_separada"
+                    ):
+                        sessao["avisou_janela_separada"] = True
+                        pagina.mostrar_separada(
+                            "A tela do cliente abriu em janela "
+                            "separada. Autorize/digite a senha nela; "
+                            "quando a conexao confirmar, ela entra "
+                            "aqui dentro do Maxcast sozinha. Se ja "
+                            "conectou, use Tentar encaixar.",
+                            pode_trazer=True,
                         )
-                    self._confirmar_sessao(
-                        connection_id, janela,
-                        selecionar=not outra_na_tela,
-                    )
-                else:
-                    sessao["janela"] = janela
+                        pagina.definir_pode_encerrar(True)
+                    _log_encaixe(
+                        f"sessao {connection_id}: janela "
+                        f"{janela.window_id} identificada "
+                        "aguardando connected; mantida separada")
+                elif self._pode_encaixar_automatico(sessao):
                     self.tentar_encaixar_sessao(connection_id)
             elif aguardando:
                 self._avisar_aguardando(connection_id)
+            elif self._pode_encaixar_automatico(sessao):
+                # Conectada e estabilizada, mas janela nao
+                # localizada: tentar mostra o fallback honesto.
+                self.tentar_encaixar_sessao(connection_id)
 
     def _avisar_aguardando(self, connection_id):
         sessao = self.sessoes_ativas.get(connection_id)
@@ -747,6 +1053,9 @@ class MainWindow(QMainWindow):
             pagina.definir_pode_encerrar(True)
 
     def processar_evento_ipc(self, evento):
+        self._ipc_eventos_recebidos = (
+            getattr(self, "_ipc_eventos_recebidos", 0) + 1)
+        self._ipc_ultimo_evento = str(evento.event)
         if evento.event == "authorization_pending":
             self._sessoes_pendentes[evento.connection_id] = evento
             existente = self._encontrar_sessao(
@@ -776,14 +1085,14 @@ class MainWindow(QMainWindow):
                     existente, evento.peer_name,
                     evento.peer_platform, evento.peer_id,
                 )
-                # Pendente já é evidência da sessão: procura e
-                # encaixa a janela agora, em vez de esperar o
-                # connected (que nesse fluxo pode demorar/não
-                # disparar) ou o prazo de estabilidade.
+                # authorization_pending NAO encaixa: foi encaixar
+                # nessa fase que travou em "Conectando..." no
+                # teste real. So identifica a janela; ela fica
+                # separada e utilizavel ate o connected.
                 _log_encaixe(
                     "evento IPC authorization_pending recebido "
-                    f"(conexão {evento.connection_id}); "
-                    "procurando a janela para encaixar já"
+                    f"(conexao {evento.connection_id}); "
+                    "identificando a janela, sem encaixar ainda"
                 )
                 self._detectar_janelas_sessoes(
                     connection_id_alvo=existente
@@ -850,12 +1159,12 @@ class MainWindow(QMainWindow):
                 f"pid={evento.process_id})"
             )
             self._notificar_conexao(evento)
-            self._confirmar_sessao(existente)
+            self._confirmar_sessao(existente, via_ipc=True)
             if sessao.get("encaixada"):
                 # Connected chegou com a janela já encaixada:
                 # reforça geometria/redesenho para o conteúdo
                 # sair do "Conectando..." para a tela remota.
-                for atraso in (0, 600):
+                for atraso in (0, 600, 2000):
                     QTimer.singleShot(
                         atraso,
                         lambda cid=existente:
@@ -868,6 +1177,10 @@ class MainWindow(QMainWindow):
                 )
 
         elif evento.event == "disconnected":
+            _log_encaixe(
+                f"sessao {evento.connection_id} encerrada: "
+                "motivo=IPC disconnected (desconexao real do "
+                "outro lado)")
             self._sessoes_pendentes.pop(evento.connection_id, None)
             existente = self._encontrar_sessao(
                 evento.connection_id, evento.peer_id
@@ -952,6 +1265,17 @@ class MainWindow(QMainWindow):
             "deteccao_encerrada": False,
             "avisou_aguardando": False,
             "ipc_autorizacao_pendente": False,
+            "ipc_connected_em": None,
+            "encaixada_em": None,
+            "encaixe_forcado_sem_connected": False,
+            "nao_encaixar_automatico": False,
+            "falhas_saude_encaixe": 0,
+            "avisou_janela_separada": False,
+            "janela_identificada_em": None,
+            "encaixe_manual": False,
+            "confirmada_sem_ipc_em": None,
+            "janela_estavel_desde": None,
+            "assinatura_janela_estavel": None,
         }
         self.barra_sessoes.adicionar_aba(
             connection_id, nome, plataforma
@@ -1032,7 +1356,7 @@ class MainWindow(QMainWindow):
             janelas_antes=janelas_antes,
             snapshot_janelas_realizado=True,
         )
-        for atraso in (400, 1200, 2500):
+        for atraso in (150, 500, 1200):
             QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
         self._detectar_janelas_sessoes()
         if processo is None:
@@ -1117,6 +1441,10 @@ class MainWindow(QMainWindow):
         pagina.trazer_frente_solicitado.connect(
             self.trazer_sessao_para_frente
         )
+        if hasattr(pagina, "liberar_solicitado"):
+            pagina.liberar_solicitado.connect(
+                lambda cid: self.liberar_sessao_para_separada(cid)
+            )
         pagina.encerrar_solicitado.connect(self.encerrar_sessao)
         pagina.ao_redimensionar_area = self._redimensionar_sessao
         pagina.ao_clicar_area = self._focar_sessao_encaixada
@@ -1189,6 +1517,46 @@ class MainWindow(QMainWindow):
 
     def tentar_encaixar_sessao(self, connection_id,
                                forcar_varredura=False):
+        """Botao/automatico: NENHUM erro de encaixe fecha o app.
+
+        Relato real 01/01 23:37: clicar Tentar encaixar fechou o
+        sistema inteiro. Qualquer excecao aqui vira log com
+        traceback, aviso na aba e janela separada, mantendo
+        sessao/aba/atendimento/cronometro.
+        """
+        try:
+            return self._tentar_encaixar_sessao(
+                connection_id, forcar_varredura=forcar_varredura)
+        except Exception:
+            import traceback
+
+            _log_encaixe(
+                f"ERRO inesperado ao tentar encaixar sessao "
+                f"{connection_id} (app segue aberto):\n"
+                + traceback.format_exc()
+            )
+            sessao = self.sessoes_ativas.get(connection_id)
+            if sessao is not None:
+                sessao["encaixada"] = False
+                pagina = sessao.get("pagina")
+                if pagina is not None:
+                    try:
+                        pagina.mostrar_separada(
+                            "Nao foi possivel encaixar a tela "
+                            "aqui. A conexao continua na janela "
+                            "separada do RustDesk.",
+                            pode_trazer=(
+                                sessao.get("janela") is not None),
+                        )
+                        pagina.definir_pode_encerrar(
+                            sessao.get("janela") is not None
+                            or bool(sessao.get("teste")))
+                    except Exception:
+                        pass
+            return False
+
+    def _tentar_encaixar_sessao(self, connection_id,
+                                forcar_varredura=False):
         """Tenta encaixar a janela da sessão; fallback sem quebrar.
 
         ``forcar_varredura`` é o botão Tentar encaixar: procura a
@@ -1201,6 +1569,23 @@ class MainWindow(QMainWindow):
         pagina = self._criar_pagina_sessao(connection_id)
         if sessao.get("encaixada"):
             return True
+        if forcar_varredura:
+            # Botao manual reabre a tentativa mesmo apos uma
+            # liberacao/recuperacao anterior.
+            sessao["nao_encaixar_automatico"] = False
+        elif not self._pode_encaixar_automatico(sessao):
+            # Automatico cedo demais = travamento conhecido.
+            # Mantem separada e utilizavel, sem esconder o motivo.
+            if pagina is not None and sessao.get("janela") is not None:
+                pagina.mostrar_separada(
+                    "A tela do cliente esta em janela separada. "
+                    "Quando a conexao confirmar, ela entra aqui "
+                    "dentro do Maxcast sozinha. Se ja conectou, "
+                    "use Tentar encaixar.",
+                    pode_trazer=True,
+                )
+                pagina.definir_pode_encerrar(True)
+            return False
         if (
             pagina is not None
             and hasattr(self, "pages")
@@ -1257,6 +1642,8 @@ class MainWindow(QMainWindow):
                 )
                 return False
             sessao["janela"] = janela
+            if sessao.get("janela_identificada_em") is None:
+                sessao["janela_identificada_em"] = datetime.now()
             pagina.janela = janela
             # Mostra a área ANTES de encaixar: ela precisa estar
             # visível e com o tamanho final do layout, senão a
@@ -1283,6 +1670,13 @@ class MainWindow(QMainWindow):
         except Exception:
             # Encaixe é experimental: qualquer erro mantém a
             # conexão viva na janela separada.
+            import traceback
+
+            _log_encaixe(
+                f"encaixe da sessao {connection_id} erro "
+                "inesperado (app segue aberto):\n"
+                + traceback.format_exc()
+            )
             janela = sessao.get("janela")
             pagina.mostrar_separada(
                 "Não foi possível encaixar a tela aqui. A conexão "
@@ -1294,11 +1688,24 @@ class MainWindow(QMainWindow):
             )
             return False
         sessao["encaixada"] = True
+        sessao["encaixada_em"] = datetime.now()
+        sessao["falhas_saude_encaixe"] = 0
+        # Manual = usuario pediu: nunca liberar por prazo.
+        sessao["encaixe_manual"] = bool(forcar_varredura)
+        sessao["encaixe_forcado_sem_connected"] = bool(
+            not forcar_varredura
+            and not sessao.get("teste")
+            and sessao.get("ipc_connected_em") is None
+            and sessao.get("confirmada_sem_ipc_em") is None
+        )
         _log_encaixe(
             f"sessão {connection_id} encaixada na aba "
             f"(janela {getattr(janela, 'window_id', None)})"
         )
         pagina.mostrar_encaixe(container)
+        # Overlay encaixado em segundo plano nao aparece sobre
+        # outra aba: sincroniza visibilidade ja.
+        self._sincronizar_overlays()
         self._atualizar_subtitulo_sessao(connection_id)
         pagina.definir_pode_encerrar(True)
         self.gerenciador_janela.redimensionar(
@@ -1316,7 +1723,8 @@ class MainWindow(QMainWindow):
             )
         if self.pages.currentWidget() is pagina:
             pagina.focar()
-            self.gerenciador_janela.focar(janela)
+            self.gerenciador_janela.focar(
+                janela, pagina.area_encaixe)
         return True
 
     def trazer_sessao_para_frente(self, connection_id):
@@ -1350,6 +1758,9 @@ class MainWindow(QMainWindow):
         sessao = self.sessoes_ativas.get(connection_id)
         if sessao is None:
             return False
+        _log_encaixe(
+            f"sessao {connection_id} encerrada: "
+            "motivo=botao Encerrar do tecnico")
         if (
             sessao.get("estado_conexao") == "aguardando"
             and not sessao.get("teste")
@@ -1397,11 +1808,19 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, evento):
         super().changeEvent(evento)
+        if evento.type() in (
+                QEvent.Type.WindowStateChange,
+                QEvent.Type.WindowDeactivate,
+                QEvent.Type.WindowActivate):
+            # Minimizar/restaurar/trocar de app: overlay
+            # acompanha na hora (tick de 250ms tambem confere).
+            self._sincronizar_overlays()
         # Voltar para a janela do Maxcast (alt-tab, clique na
         # barra de título) devolve o foco à tela remota da aba
         # atual, senão o teclado fica preso no Maxcast e a
         # senha não digita dentro da aba.
-        if evento.type() == QEvent.Type.WindowActivate:
+        if evento.type() == QEvent.Type.WindowActivate and not (
+                getattr(self, "_usuario_em_outro_app", False)):
             pagina = (
                 self.pages.currentWidget()
                 if hasattr(self, "pages") else None
@@ -1420,7 +1839,19 @@ class MainWindow(QMainWindow):
             and sessao.get("encaixada")
             and sessao.get("janela") is not None
         ):
-            self.gerenciador_janela.focar(sessao["janela"])
+            try:
+                pagina = sessao.get("pagina")
+                self.gerenciador_janela.focar(
+                    sessao["janela"],
+                    pagina.area_encaixe if pagina else None,
+                )
+            except Exception:
+                import traceback
+
+                _log_encaixe(
+                    "erro ao focar sessao encaixada "
+                    f"{connection_id}:\n" + traceback.format_exc()
+                )
 
     def _redimensionar_sessao(self, connection_id):
         sessao = self.sessoes_ativas.get(connection_id)
@@ -1438,9 +1869,150 @@ class MainWindow(QMainWindow):
                 is sessao["pagina"]
             )
         ):
-            self.gerenciador_janela.redimensionar(
-                sessao["janela"], sessao["pagina"].area_encaixe
+            try:
+                self.gerenciador_janela.redimensionar(
+                    sessao["janela"], sessao["pagina"].area_encaixe
+                )
+            except Exception:
+                import traceback
+
+                _log_encaixe(
+                    "erro ao redimensionar sessao encaixada "
+                    f"{connection_id}:\n" + traceback.format_exc()
+                )
+
+    def _sincronizar_overlays(self):
+        """Overlay so aparece sobre a aba da sessao na tela.
+
+        Trocar de aba/tela, minimizar ou esconder na bandeja
+        esconde a janela sobreposta (sem desconectar); voltar
+        mostra de novo sobre a area, ja reposicionada. O tick de
+        250ms chama isto, entao mover/redimensionar/maximizar o
+        Maxcast e acompanhado sem evento dedicado.
+        """
+        mostrar = getattr(
+            self.gerenciador_janela, "mostrar_overlay", None)
+        if mostrar is None:
+            return
+        janela_visivel = (
+            self.isVisible() and not self.isMinimized())
+        # Minimizar/trocar de app: overlay some junto (relato
+        # 02/01: ficou sobre a conversa). Clicar na propria
+        # sessao ativa a janela overlay, nao esconde.
+        ativa = None
+        try:
+            ativa = self.gerenciador_janela.janela_ativa_x11()
+        except Exception:
+            ativa = None
+        # Regra de foco (relato 02/01): trocou para outro app,
+        # o Maxcast NAO volta sozinho, NAO rouba foco e NAO
+        # levanta overlay. So reaparece quando o tecnico volta
+        # ao Maxcast por conta propria (janela ativa = Maxcast).
+        estava_fora = bool(
+            getattr(self, "_usuario_em_outro_app", False))
+        if ativa:
+            ids_proprios = {int(self.winId())}
+            for sessao in list(
+                    getattr(self, "sessoes_ativas", {}).values()):
+                janela_s = sessao.get("janela")
+                if janela_s is not None:
+                    ids_proprios.add(int(janela_s.window_id))
+            if int(ativa) == int(self.winId()):
+                self._usuario_em_outro_app = False
+            elif int(ativa) not in ids_proprios:
+                self._usuario_em_outro_app = True
+                janela_visivel = False
+            elif estava_fora:
+                # Overlay ativo mas tecnico tinha saido: nao e
+                # volta legitima, nao mostrar nem focar.
+                janela_visivel = False
+        elif estava_fora:
+            janela_visivel = False
+        elif ativa is None and any(
+                sessao.get("encaixada")
+                for sessao in list(getattr(
+                    self, "sessoes_ativas", {}).values())):
+            # Sem janela ativa = clique fora (area de
+            # trabalho): esconde o overlay (fora da tela, sem
+            # encerrar) ate o tecnico voltar ao Maxcast.
+            self._usuario_em_outro_app = True
+            janela_visivel = False
+        for sessao in list(
+                getattr(self, "sessoes_ativas", {}).values()):
+            if not sessao.get("encaixada"):
+                continue
+            pagina = sessao.get("pagina")
+            janela = sessao.get("janela")
+            if pagina is None or janela is None:
+                continue
+            na_tela = bool(
+                janela_visivel
+                and (not hasattr(self, "pages")
+                     or self.pages.currentWidget() is pagina))
+            try:
+                mostrar(
+                    janela, pagina.area_encaixe, na_tela)
+            except Exception:
+                pass
+        # Voltou ao Maxcast por conta propria: devolve o foco
+        # a sessao da aba atual uma unica vez (teclado pronto).
+        if estava_fora and not getattr(
+                self, "_usuario_em_outro_app", False):
+            pagina = (
+                self.pages.currentWidget()
+                if hasattr(self, "pages") else None
             )
+            for connection_id, sessao in list(
+                getattr(self, "sessoes_ativas", {}).items()
+            ):
+                if sessao.get("pagina") is pagina:
+                    self._focar_sessao_encaixada(connection_id)
+                    break
+
+    def _reaplicar_geometrias_encaixadas(self):
+        """Timer rapido (250ms): tela encaixada = area inteira.
+
+        O RustDesk/Flutter encolhe a propria janela para a
+        proporcao da tela remota (relato: "abre cortado, tem
+        que abrir a tela inteira"); reaplicar so a cada 1s
+        deixava a tela cortada a maior parte do tempo. Ajuste
+        exato e no-op silencioso, entao 250ms nao gera expose
+        nem relayout quando ja esta no tamanho cheio.
+        """
+        self._sincronizar_overlays()
+        if getattr(self, "_usuario_em_outro_app", False):
+            # Tecnico em outro app: tick nao reposiciona, nao
+            # sonda clique e nao foca nada (relato 02/01).
+            return
+        for connection_id, sessao in list(
+            getattr(self, "sessoes_ativas", {}).items()
+        ):
+            if sessao.get("encaixada"):
+                self._redimensionar_sessao(connection_id)
+                # Foco por sondagem, sem grab: se o tecnico esta
+                # clicando dentro da tela encaixada da aba atual,
+                # devolve o foco X a filha. Nenhum evento de
+                # mouse e interceptado (grab matava o mouse).
+                pagina = sessao.get("pagina")
+                if (
+                    pagina is not None
+                    and sessao.get("janela") is not None
+                    and (
+                        not hasattr(self, "pages")
+                        or self.pages.currentWidget() is pagina
+                    )
+                ):
+                    try:
+                        focar = getattr(
+                            self.gerenciador_janela,
+                            "focar_se_clique_na_filha", None)
+                        if focar is not None:
+                            focar(
+                                sessao["janela"],
+                                pagina.area_encaixe,
+                            )
+                    except Exception:
+                        pass
 
     def _verificar_janelas_sessoes(self):
         # Janela conhecida que sumiu = sessão encerrada do outro
@@ -1472,11 +2044,64 @@ class MainWindow(QMainWindow):
             janela = sessao.get("janela")
             if janela is None:
                 continue
+            # Carencia apos identificar: janela recem-identificada
+            # e ainda nao encaixada (estabilizacao pos-connected)
+            # nao pode ser dada como sumida num tick transitorio.
+            identificada_em = sessao.get("janela_identificada_em")
+            if (
+                not sessao.get("encaixada")
+                and identificada_em is not None
+                and datetime.now() - identificada_em
+                < timedelta(seconds=5)
+            ):
+                continue
             try:
                 existe = self.gerenciador_janela.existe(janela)
             except Exception:
                 continue
-            if not existe:
+            if existe:
+                sessao["janela_sumida_ticks"] = 0
+            elif (
+                getattr(self, "_usuario_em_outro_app", False)
+                or (
+                    sessao.get("encaixada")
+                    and not getattr(
+                        self.gerenciador_janela,
+                        "overlay_visivel", lambda _j: True)(janela)
+                )
+            ):
+                # Clicar fora/trocar de app NUNCA encerra: com o
+                # overlay escondido de proposito ou o tecnico
+                # em outro app, janela nao respondendo nao conta
+                # como sumida (relato 02/01).
+                if sessao.get("janela_sumida_ticks"):
+                    _log_encaixe(
+                        f"sessao {connection_id} janela nao "
+                        "respondendo com overlay escondido/"
+                        "outro app: ignorado, sessao mantida")
+                sessao["janela_sumida_ticks"] = 0
+                continue
+            else:
+                # Relato 02/01: abrir outro app/clicar fora
+                # fechava a janela do RustDesk. Minimizada ou
+                # escondida a sessao continua viva; so encerra
+                # com sumico confirmado em ticks seguidos, e
+                # nunca enquanto o tecnico esta em outro app
+                # (overlay minimizado de proposito).
+                sessao["janela_sumida_ticks"] = (
+                    sessao.get("janela_sumida_ticks", 0) + 1)
+                _log_encaixe(
+                    f"sessao {connection_id} janela nao "
+                    f"respondendo tick "
+                    f"{sessao['janela_sumida_ticks']}/3 "
+                    f"(outro_app="
+                    f"{bool(getattr(self, '_usuario_em_outro_app', False))})")
+                if sessao["janela_sumida_ticks"] < 3:
+                    continue
+                _log_encaixe(
+                    f"sessao {connection_id} encerrada: "
+                    "motivo=janela sumiu de vez (confirmado "
+                    "em 3 ticks com a aba na tela)")
                 if sessao.get("atendimento_iniciado"):
                     self.banco_atendimentos.finalizar_atendimento(
                         connection_id
@@ -1530,6 +2155,7 @@ class MainWindow(QMainWindow):
         ):
             event.ignore()
             self.hide()
+            self._sincronizar_overlays()
             if not self._avisou_bandeja:
                 self._avisou_bandeja = True
                 self.icone_bandeja.showMessage(
@@ -1555,12 +2181,13 @@ class MainWindow(QMainWindow):
             self.servidor_ipc.encerrar()
             self.servidor_ipc = None
 
-        if self._socket_env_anterior is None:
-            os.environ.pop("MAXCAST_ASSIST_SOCKET", None)
-        else:
-            os.environ["MAXCAST_ASSIST_SOCKET"] = (
-                self._socket_env_anterior
-            )
+        # Restaura o ambiente como estava antes do IPC subir
+        # (inclusive removendo o token do Windows).
+        for nome, anterior in self._ipc_env_anterior.items():
+            if anterior is None:
+                os.environ.pop(nome, None)
+            else:
+                os.environ[nome] = anterior
 
         super().closeEvent(event)
 
@@ -1579,8 +2206,10 @@ class MainWindow(QMainWindow):
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(28, 22, 28, 24)
         content_layout.setSpacing(18)
+        self._content_layout = content_layout
 
         header = self.build_header()
+        self._header = header
         content_layout.addWidget(header)
 
         # Barra de abas de sessões: home + nova conexão + uma aba
@@ -2036,6 +2665,40 @@ class MainWindow(QMainWindow):
             else "Sessão remota em janela separada do RustDesk"
         )
 
+    def _ajustar_chrome_sessao(self, ampliar):
+        """Area maxima para a tela remota na pagina da sessao.
+
+        A area antiga (~1626x710) tinha formato bem mais largo
+        que a tela remota: mesmo com escala adaptativa sobrava
+        margem/corte. Na sessao, sidebar e cabecalho somem e
+        as margens encolhem (abas continuam: trocar de cliente
+        e voltar segue um clique); fora da sessao, tudo volta
+        ao padrao aprovado.
+        """
+        if not hasattr(self, "sidebar"):
+            return
+        self.sidebar.setVisible(not ampliar)
+        if hasattr(self, "_header"):
+            self._header.setVisible(not ampliar)
+        if hasattr(self, "_content_layout"):
+            if ampliar:
+                # Relato 02/01: fundo preto saiu, mas a tela
+                # ainda nao preenchia a aba. Cada pixel de
+                # chrome vira largura da tela remota (16:9):
+                # margens/espacos minimos na sessao.
+                self._content_layout.setContentsMargins(
+                    6, 4, 6, 4)
+                self._content_layout.setSpacing(4)
+            else:
+                self._content_layout.setContentsMargins(
+                    28, 22, 28, 24)
+                self._content_layout.setSpacing(18)
+        if hasattr(self, "barra_sessoes"):
+            # Abas continuam (trocar de cliente = um clique),
+            # so mais baixas na sessao para a tela crescer.
+            self.barra_sessoes.setFixedHeight(
+                46 if ampliar else 54)
+
     def selecionar_sessao(self, connection_id):
         """Navega para a sessão clicada, sem desconectar as outras.
 
@@ -2054,6 +2717,8 @@ class MainWindow(QMainWindow):
         if pagina is None:
             return
         self.pages.setCurrentWidget(pagina)
+        self._ajustar_chrome_sessao(True)
+        self._sincronizar_overlays()
         nome = sessao["nome"] or "Cliente sem nome"
         self.page_title.setText(nome)
         self._atualizar_subtitulo_sessao(connection_id)
@@ -2149,8 +2814,22 @@ class MainWindow(QMainWindow):
             pagina = sessao.get("pagina")
             if pagina is not None:
                 pagina.atualizar_cronometro()
-        self._detectar_janelas_sessoes()
-        self._verificar_janelas_sessoes()
+        # Nenhum erro de encaixe/deteccao pode fechar o app.
+        for passo in (
+            self._vigiar_sessoes_encaixadas,
+            self._detectar_janelas_sessoes,
+            self._verificar_janelas_sessoes,
+        ):
+            try:
+                passo()
+            except Exception:
+                import traceback
+
+                _log_encaixe(
+                    f"erro no tick {passo.__name__} "
+                    "(app segue aberto):\n"
+                    + traceback.format_exc()
+                )
 
     def build_connections_page(self):
         page = QWidget()
@@ -2458,9 +3137,10 @@ class MainWindow(QMainWindow):
         self.icone_bandeja.show()
 
     def _mostrar_da_bandeja(self):
-        self.show()
+        self.showMaximized()
         self.raise_()
         self.activateWindow()
+        self._sincronizar_overlays()
 
     def _sair(self):
         self._saindo = True
@@ -2645,6 +3325,17 @@ class MainWindow(QMainWindow):
             "conectando; janelas do RustDesk já existentes: "
             f"{sorted(janelas_antes)}"
         )
+        # Republica as variaveis do IPC no ambiente bem antes de
+        # lancar: garante que o filho herda o socket DESTA
+        # instancia, mesmo se algo limpou o ambiente no caminho.
+        if self.servidor_ipc is not None:
+            try:
+                for nome, valor in (
+                        self.servidor_ipc.variaveis_ambiente().items()):
+                    os.environ[nome] = valor
+            except RuntimeError:
+                pass
+        _log_encaixe(self._linha_diagnostico_ipc())
         try:
             RustDesk.conectar(identificador)
         except (ValueError, RuntimeError) as erro:
@@ -2681,7 +3372,7 @@ class MainWindow(QMainWindow):
                 sessao["avisou_aguardando"] = False
         # Procura a janela já nos primeiros instantes, sem esperar
         # o próximo tick de 1 segundo.
-        for atraso in (400, 1200, 2500):
+        for atraso in (150, 500, 1200):
             QTimer.singleShot(atraso, self._detectar_janelas_sessoes)
 
         self.remote_id_input.setText(
@@ -2706,6 +3397,8 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        self._ajustar_chrome_sessao(False)
+        self._sincronizar_overlays()
         if hasattr(self, "barra_sessoes"):
             # Tela principal: nenhuma aba de sessão destacada.
             # As sessões continuam ativas nas abas.
@@ -3027,7 +3720,7 @@ def main():
     app.setApplicationName("Maxcast Assist")
     app.setApplicationVersion(VERSAO)
 
-    diretorio_dados = Path.home() / ".local" / "share" / "maxcast-assist"
+    diretorio_dados = diretorio_dados_padrao()
     diretorio_dados.mkdir(parents=True, exist_ok=True)
 
     bloqueio = QLockFile(str(diretorio_dados / "maxcast-assist.lock"))
@@ -3038,7 +3731,7 @@ def main():
 
     try:
         window = MainWindow()
-        window.show()
+        window.showMaximized()
         return app.exec()
     finally:
         bloqueio.unlock()

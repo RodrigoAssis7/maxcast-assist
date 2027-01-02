@@ -62,7 +62,7 @@ class GerenciadorFake:
     def redimensionar(self, janela, area):
         pass
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         return True
 
     def trazer_para_frente(self, janela):
@@ -140,19 +140,25 @@ class TestDeteccaoSemIPC(unittest.TestCase):
         # Continua no Dashboard até a tela abrir.
         self.assertEqual(self.window.pages.currentIndex(), 0)
 
-    def test_deteccao_sem_ipc_encaixa_e_registra_atendimento(self):
+    def test_deteccao_sem_ipc_separada_e_registra_atendimento(self):
         connection_id = self.conectar_ui()
         # Título real pode ser o nome do computador, sem o código.
         self.abrir_janela_sessao()
         self.window._detectar_janelas_sessoes()
-
         sessao = self.window.sessoes_ativas[connection_id]
+        # Sem IPC connected: identifica, mantem separada
+        # utilizavel e nao encaixa automatico.
+        self.assertEqual(sessao["estado_conexao"], "aguardando")
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(sessao["pagina"].estado, "separada")
+        # Sem IPC por muito tempo: confirma atendimento sem
+        # encaixar, para nao perder o registro.
+        sessao["janela_identificada_em"] = (
+            datetime.now() - timedelta(seconds=60))
+        self.window._detectar_janelas_sessoes()
         self.assertEqual(sessao["estado_conexao"], "conectada")
-        self.assertTrue(sessao["encaixada"])
-        self.assertEqual(sessao["pagina"].estado, "encaixada")
-        self.assertIs(
-            self.window.pages.currentWidget(), sessao["pagina"]
-        )
+        self.assertFalse(sessao["encaixada"])
+        self.assertEqual(sessao["pagina"].estado, "separada")
         em_andamento = self.banco.listar_em_andamento()
         self.assertEqual(len(em_andamento), 1)
         self.assertEqual(em_andamento[0]["peer_id"], "987654321")
@@ -192,12 +198,19 @@ class TestDeteccaoSemIPC(unittest.TestCase):
         connection_id = self.conectar_ui()
         self.abrir_janela_sessao()
         self.window._detectar_janelas_sessoes()
+        sessao = self.window.sessoes_ativas[connection_id]
+        sessao["janela_identificada_em"] = (
+            datetime.now() - timedelta(seconds=60))
+        self.window._detectar_janelas_sessoes()
         # Cliente/usuário fecha a janela da sessão.
         self.gerenciador.janelas = [
             j for j in self.gerenciador.janelas
             if j.window_id != 20
         ]
-        self.window._verificar_janelas_sessoes()
+        # Sumico confirmado em 3 ticks (minimizada/outro app
+        # nao encerra a sessao, relato 02/01).
+        for _ in range(3):
+            self.window._verificar_janelas_sessoes()
         self.assertNotIn(connection_id, self.window.sessoes_ativas)
         self.assertEqual(self.window.barra_sessoes.quantidade(), 0)
         historico = self.banco.listar_atendimentos()
@@ -216,6 +229,12 @@ class TestDeteccaoSemIPC(unittest.TestCase):
         connection_id = self.conectar_ui()
         self.abrir_janela_sessao()
         self.window._detectar_janelas_sessoes()
+        sessao0 = self.window.sessoes_ativas[connection_id]
+        sessao0["janela_identificada_em"] = (
+            datetime.now() - timedelta(seconds=60))
+        self.window._detectar_janelas_sessoes()
+        # Tentativa manual de encaixe falha sem quebrar nada.
+        sessao0["pagina"].botao_tentar_encaixar.click()
 
         sessao = self.window.sessoes_ativas[connection_id]
         self.assertEqual(sessao["estado_conexao"], "conectada")

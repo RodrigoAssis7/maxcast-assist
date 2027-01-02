@@ -7,7 +7,9 @@ from pathlib import Path
 class BancoAtendimentos:
     def __init__(self, caminho=None):
         if caminho is None:
-            diretorio = Path.home() / ".local" / "share" / "maxcast-assist"
+            from app.client.plataforma import diretorio_dados_padrao
+
+            diretorio = diretorio_dados_padrao()
             diretorio.mkdir(parents=True, exist_ok=True)
             caminho = diretorio / "atendimentos.db"
 

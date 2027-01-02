@@ -72,7 +72,7 @@ class GerenciadorFake:
     def redimensionar(self, janela, area):
         pass
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         self.focadas.append(janela.window_id)
         return True
 
@@ -124,6 +124,14 @@ class TestSessaoDentroApp(unittest.TestCase):
             "connected", connection_id, peer_id, nome, plataforma,
             **extra,
         ))
+        # Politica nova: encaixe automatico so apos connected +
+        # estabilizacao curta. Simula o tempo passar e o tick.
+        from datetime import datetime, timedelta
+        sessao = self.window.sessoes_ativas.get(connection_id)
+        if sessao is not None and sessao.get("ipc_connected_em"):
+            sessao["ipc_connected_em"] = (
+                datetime.now() - timedelta(seconds=10))
+            self.window._detectar_janelas_sessoes()
 
     def pagina(self, connection_id=111):
         return self.window.sessoes_ativas[connection_id]["pagina"]
@@ -153,12 +161,15 @@ class TestSessaoDentroApp(unittest.TestCase):
         botoes = pagina.findChildren(QPushButton)
         self.assertEqual(
             {botao.text() for botao in botoes},
-            {"Encerrar", "Tentar encaixar", "Trazer para frente"},
+            {"Encerrar", "Tentar encaixar", "Trazer para frente",
+             "Janela separada"},
         )
-        # Encaixada, só o Encerrar aparece; os do fallback ficam
-        # escondidos e nenhuma grade inventada ocupa a tela.
+        # Encaixada, aparecem Encerrar e o escape Janela
+        # separada; os do fallback ficam escondidos e nenhuma
+        # grade inventada ocupa a tela.
         visiveis = [b.text() for b in botoes if b.isVisible()]
-        self.assertEqual(visiveis, ["Encerrar"])
+        self.assertEqual(
+            set(visiveis), {"Encerrar", "Janela separada"})
         textos = {
             rotulo.text()
             for rotulo in pagina.findChildren(QLabel)
@@ -255,8 +266,13 @@ class TestSessaoDentroApp(unittest.TestCase):
 
     def test_janela_que_some_remove_sessao(self):
         self.conectar()
+        from datetime import datetime, timedelta
+        sessao = self.window.sessoes_ativas[111]
+        sessao["janela_identificada_em"] = (
+            datetime.now() - timedelta(seconds=30))
         self.gerenciador.existentes.discard(1001)
-        self.window._verificar_janelas_sessoes()
+        for _ in range(3):
+            self.window._verificar_janelas_sessoes()
         self.assertNotIn(111, self.window.sessoes_ativas)
         self.assertEqual(self.window.barra_sessoes.quantidade(), 0)
         self.assertEqual(
@@ -379,3 +395,23 @@ class TestJanelaRemotaLogica(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestChromeSessao(unittest.TestCase):
+    def test_sessao_amplia_area_e_voltar_restaura(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as pasta:
+            config = Configuracoes(Path(pasta) / "c.json")
+            banco = BancoAtendimentos(Path(pasta) / "a.db")
+            with patch.object(
+                    MainWindow, "iniciar_servidor_ipc"):
+                janela = MainWindow(
+                    banco_atendimentos=banco, configuracoes=config,
+                    gerenciador_janela=GerenciadorFake())
+            janela._ajustar_chrome_sessao(True)
+            self.assertTrue(janela.sidebar.isHidden())
+            self.assertTrue(janela._header.isHidden())
+            janela._ajustar_chrome_sessao(False)
+            self.assertFalse(janela.sidebar.isHidden())
+            self.assertFalse(janela._header.isHidden())
+            janela.close()

@@ -25,7 +25,7 @@ Como rodar, a partir da raiz do repositório, com a venv ativada:
 
 import sys
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QLockFile, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -50,6 +50,7 @@ from app.client.autostart import (
     comando_padrao,
     definir_iniciar_com_sistema,
 )
+from app.client.plataforma import diretorio_dados_padrao
 from app.client.rustdesk import RustDesk
 from app.data.configuracoes import Configuracoes
 from app.ui.icones_modulo import IconeModulo
@@ -127,6 +128,10 @@ class JanelaCliente(QMainWindow):
         self.setWindowTitle("Maxcast Assist")
         self.setMinimumSize(780, 660)
         self.resize(1020, 800)
+        # Sempre abre ocupando a tela inteira (maximizado, com os
+        # controles da janela visiveis): codigo e letras maiores
+        # para o cliente, sem prender ninguem na tela.
+        self.setWindowState(Qt.WindowState.WindowMaximized)
 
         self.build_interface()
         self._sincronizar_controles()
@@ -707,13 +712,17 @@ class JanelaCliente(QMainWindow):
         self.codigo_atual = None
         self.codigo_label.setText("...")
         self.status_estado = "consultando"
-        self.status_label.setText("Consultando o código deste computador...")
+        self.status_label.setText(
+            "Preparando a conexão deste computador...")
         self.atualizar_status_dot()
         self._atualizar_status_configuracoes()
         self.copy_button.setEnabled(False)
         self.refresh_button.setEnabled(False)
 
-        self.consulta_id_thread = ConsultaIDThread(self)
+        # preparar_host: sobe o host do RustDesk antes de mostrar
+        # o código, para o técnico conseguir conectar de verdade.
+        self.consulta_id_thread = ConsultaIDThread(
+            self, preparar_host=True)
         self.consulta_id_thread.sucesso.connect(self.atualizar_codigo)
         self.consulta_id_thread.falha.connect(self.falha_codigo)
         self.consulta_id_thread.finished.connect(
@@ -1155,9 +1164,22 @@ def main():
     app.setApplicationName("Maxcast Assist")
     app.setApplicationVersion(VERSAO)
 
-    janela = JanelaCliente()
-    janela.show()
-    return app.exec()
+    # Instância única própria (separada da do atendente, para os
+    # dois poderem abrir na mesma máquina em teste).
+    diretorio_dados = diretorio_dados_padrao()
+    diretorio_dados.mkdir(parents=True, exist_ok=True)
+    bloqueio = QLockFile(
+        str(diretorio_dados / "maxcast-assist-cliente.lock"))
+    if not bloqueio.tryLock(100):
+        print("A tela do cliente já está em execução.")
+        return 1
+
+    try:
+        janela = JanelaCliente()
+        janela.showMaximized()
+        return app.exec()
+    finally:
+        bloqueio.unlock()
 
 
 if __name__ == "__main__":

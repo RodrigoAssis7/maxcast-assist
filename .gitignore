@@ -27,3 +27,8 @@ Thumbs.db
 # Scripts temporários de teste
 /teste_conexao.py
 /teste_rustdesk.py
+
+# Executáveis gerados (PyInstaller)
+dist/
+build/
+*.spec

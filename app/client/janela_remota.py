@@ -1,13 +1,19 @@
 """Localização e encaixe da janela remota do RustDesk.
 
-Rota atual (A): o RustDesk continua abrindo a janela dele e o
-Maxcast Assist tenta encaixar essa janela dentro da aba da sessão
-(X11 no Linux, janela filha no Windows). Se qualquer passo falhar,
-quem chama deve manter a conexão na janela separada — o encaixe
-nunca pode quebrar nem roubar a janela errada.
+Linux (padrao desde 02/01): modo SOBREPOSTO. A janela do RustDesk
+continua uma janela normal, gerenciada pelo WM exatamente como no
+modo janela separada (que funciona perfeitamente no teste real),
+posicionada sobre a area da sessao dentro da aba. O reparent X11
+(rota A antiga) fica atras da configuracao
+``modo_encaixe_linux=reparent``: em varias rodadas reais ele
+congelou a pintura do Flutter (app aberto no remoto nao aparecia)
+e matou o mouse, porque a janela deixa de ser gerenciada.
+
+Windows: janela filha via SetParent, com fallback. Se qualquer
+passo falhar, quem chama mantem a conexao na janela separada.
 
 Rota definitiva (B), preparada pelo protocolo IPC: o RustDesk
-modificado roda um processo por sessão, desenha direto na área
+modificado roda um processo por sessao, desenha direto na area
 filha que o Maxcast entregar e recebe comandos (encerrar,
 qualidade, foco) pelo IPC. Ver docs/INTEGRACAO_RUSTDESK.md.
 """
@@ -426,12 +432,39 @@ def escolher_candidata_sessao(janelas, peer_id="", excluir_ids=(),
 class GerenciadorJanelaRemota:
     """Operações de janela por sistema, sempre com fallback."""
 
-    def __init__(self, env=None, sistema=None):
+    _xlib_threads_pronto = False
+    _erro_handler_global = None
+
+    def __init__(self, env=None, sistema=None, modo_linux=None):
         self._env = env
         self._sistema = sistema
+        # Linux: "sobreposto" (padrao) ou "reparent" (antigo).
+        # MAXCAST_MODO_ENCAIXE vence, para teste rapido no terminal.
+        ambiente_env = env if env is not None else os.environ
+        modo = (
+            modo_linux
+            or ambiente_env.get("MAXCAST_MODO_ENCAIXE")
+            or "sobreposto"
+        )
+        self.modo_linux = (
+            modo if modo in ("sobreposto", "reparent")
+            else "sobreposto"
+        )
+        # window_id -> {"retangulo": (x,y,w,h), "visivel": bool}
+        self._overlays = {}
         self._erro_handler = None
-        self._vigias_clique = set()
-        self._vigias_parar = set()
+        # janela_id -> {"parar": Event, "thread": Thread}; o
+        # ciclo de vida importa: depois de liberar e re-encaixar,
+        # um vigia antigo ainda bloqueado nao pode impedir o novo
+        # (era uma causa provavel do mouse morto no re-encaixe).
+        self._vigias_clique = {}
+        # Windows: estado original de cada janela encaixada
+        # (estilo, estilo estendido, pai, retângulo), para
+        # liberar devolvendo a janela como ela era.
+        self._estado_original_windows = {}
+        # Injetável nos testes (dublê do user32); no Windows real
+        # fica None e usa ctypes.windll.user32.
+        self._user32_injetado = None
 
     def ambiente(self):
         return ambiente_grafico(self._env, self._sistema)
@@ -592,6 +625,152 @@ class GerenciadorJanelaRemota:
                 return candidata
         return janela
 
+    @staticmethod
+    def _tamanho_fisico_area(area):
+        """Tamanho da area em pixels fisicos da janela nativa.
+
+        QWidget.width()/height() sao logicos; X11/Win32 enxergam
+        pixels fisicos. Com escala != 100%, usar o logico deixa
+        a filha menor que a area (margens/corte na foto real).
+        """
+        razao = 1.0
+        try:
+            razao = float(area.devicePixelRatioF())
+        except Exception:
+            try:
+                razao = float(area.devicePixelRatio())
+            except Exception:
+                razao = 1.0
+        if not razao or razao <= 0:
+            razao = 1.0
+        return (
+            max(int(round(int(area.width()) * razao)), 1),
+            max(int(round(int(area.height()) * razao)), 1),
+        )
+
+    @staticmethod
+    def _retangulo_global_area(area):
+        """(x, y, largura, altura) da area em pixels fisicos.
+
+        E a geometria que a janela sobreposta tem que ocupar na
+        tela. mapToGlobal devolve logico; multiplica pela razao
+        de escala igual ao tamanho.
+        """
+        largura, altura = (
+            GerenciadorJanelaRemota._tamanho_fisico_area(area))
+        razao = 1.0
+        try:
+            razao = float(area.devicePixelRatioF())
+        except Exception:
+            try:
+                razao = float(area.devicePixelRatio())
+            except Exception:
+                razao = 1.0
+        if not razao or razao <= 0:
+            razao = 1.0
+        x = y = 0
+        try:
+            from PySide6.QtCore import QPoint
+
+            ponto = area.mapToGlobal(QPoint(0, 0))
+            x = int(round(int(ponto.x()) * razao))
+            y = int(round(int(ponto.y()) * razao))
+        except Exception:
+            pass
+        return (x, y, max(largura, 320), max(altura, 240))
+
+    # Overlay na area inteira (formato bem mais largo sem a
+    # sidebar) fazia o modo adaptativo manter a proporcao e
+    # sobrar faixa preta dos lados (relato 02/01: "so a janela
+    # do PC"). A janela do overlay e a MAIOR possivel dentro
+    # da aba cujo canvas interno tenha exatamente a proporcao
+    # remota: maximizada, sem deformar, sem cortar e sem
+    # letterbox preto dentro do RustDesk. A sobra inevitavel
+    # quando os formatos diferem e o fundo azul-marinho do
+    # Maxcast, nunca preto.
+    #
+    # Margens internas do canvas desktop do RustDesk no Linux
+    # (CanvasModel.getSize): tab bar de 28px + borda de 1px +
+    # area de arrastar/redimensionar de 5px em cada lado =
+    # 12px horizontais e 40px verticais fora do canvas. A
+    # conta antiga (so 36px verticais, nada horizontal)
+    # deixava o canvas fora da proporcao remota e o modo
+    # adaptativo devolvia faixa preta em cima/embaixo.
+    PROPORCAO_REMOTA = 16 / 9
+    MARGENS_CANVAS_RUSTDESK = (12, 40)
+    # Proporcoes reais de tela: a deteccao pela janela inicial
+    # erra alguns pixels (decoracao, arredondamento, tamanho
+    # salvo); perto de uma proporcao conhecida, usa ela.
+    PROPORCOES_CONHECIDAS = (
+        4 / 3, 5 / 4, 3 / 2, 16 / 10, 16 / 9, 64 / 27,
+        43 / 18, 32 / 9, 9 / 16, 10 / 16, 3 / 4,
+    )
+
+    @classmethod
+    def _proporcao_da_janela(cls, largura, altura):
+        """Proporcao do canvas remoto a partir da janela real.
+
+        A janela conectada do RustDesk nasce no formato da tela
+        remota mais as margens internas do canvas. Devolve None
+        se o tamanho nao e confiavel (janela auxiliar/pequena).
+        """
+        margem_x, margem_y = cls.MARGENS_CANVAS_RUSTDESK
+        try:
+            largura_canvas = int(largura or 0) - margem_x
+            altura_canvas = int(altura or 0) - margem_y
+        except (TypeError, ValueError):
+            return None
+        if largura_canvas < 320 or altura_canvas < 200:
+            return None
+        proporcao = largura_canvas / altura_canvas
+        if not 0.5 <= proporcao <= 3.6:
+            return None
+        conhecida = min(
+            cls.PROPORCOES_CONHECIDAS,
+            key=lambda p: abs(p - proporcao) / proporcao)
+        if abs(conhecida - proporcao) / proporcao <= 0.025:
+            return conhecida
+        return proporcao
+
+    @classmethod
+    def _retangulo_overlay_area(cls, area, proporcao=None):
+        x, y, largura, altura = cls._retangulo_global_area(area)
+        margem_x, margem_y = cls.MARGENS_CANVAS_RUSTDESK
+        proporcao = proporcao or cls.PROPORCAO_REMOTA
+        # Maior canvas na proporcao remota que cabe na area;
+        # a janela e o canvas mais as margens internas. Um dos
+        # lados sempre encosta na area (maximizado na aba).
+        if (largura - margem_x) / max(altura - margem_y, 1) \
+                > proporcao:
+            # Altura limita: janela encosta em cima/embaixo.
+            altura_canvas = altura - margem_y
+            largura_canvas = int(altura_canvas * proporcao)
+        else:
+            # Largura limita: janela encosta dos lados.
+            largura_canvas = largura - margem_x
+            altura_canvas = int(largura_canvas / proporcao)
+        largura_janela = largura_canvas + margem_x
+        altura_janela = altura_canvas + margem_y
+        return (
+            x + max((largura - largura_janela) // 2, 0),
+            y + max((altura - altura_janela) // 2, 0),
+            max(largura_janela, 320),
+            max(altura_janela, 240),
+        )
+
+    def em_overlay(self, janela):
+        return (
+            janela is not None
+            and int(janela.window_id) in self._overlays
+        )
+
+    def overlay_visivel(self, janela):
+        """Overlay mapeado sobre a aba (False = escondido)."""
+        if not self.em_overlay(janela):
+            return False
+        registro = self._overlays[int(janela.window_id)]
+        return bool(registro.get("visivel"))
+
     # -- encaixe -----------------------------------------------------
     def preparar_encaixe(self, janela, area):
         """Encaixa `janela` em `area`.
@@ -606,8 +785,11 @@ class GerenciadorJanelaRemota:
                 "Neste Linux (Wayland) não dá para encaixar a "
                 "janela de outro programa dentro do Maxcast."
             )
+        if ambiente == "x11" and self.modo_linux == "sobreposto":
+            self._sobrepor_x11(janela, area)
+            return None
         if ambiente == "x11":
-            # Encaixe direto via XReparentWindow para dentro da
+            # Reparent antigo, so com modo_encaixe_linux=reparent.
             # área da sessão. O caminho anterior
             # (QWindow.fromWinId + createWindowContainer) não
             # encaixou a janela real do RustDesk nos testes do
@@ -616,10 +798,21 @@ class GerenciadorJanelaRemota:
             # Aqui o encaixe só é dado como feito depois de
             # verificar no X11 que o pai da janela é a área.
             area_id = int(area.winId())
-            largura = max(int(area.width()), 320)
-            altura = max(int(area.height()), 240)
+            largura_fisica, altura_fisica = (
+                self._tamanho_fisico_area(area))
+            largura = max(largura_fisica, 320)
+            altura = max(altura_fisica, 240)
             lib, display = self._abrir_display()
             try:
+                # Valida antes de qualquer chamada nativa: janela
+                # que sumiu entre identificar e encaixar vira
+                # ErroEncaixe (fallback), nunca crash.
+                if self._atributos_x11(
+                        lib, display, int(janela.window_id)) is None:
+                    raise ErroEncaixe(
+                        "A janela da sessão sumiu antes do "
+                        "encaixe."
+                    )
                 ok = self._reparent_x11(
                     lib, display, int(janela.window_id),
                     area_id, largura, altura,
@@ -640,7 +833,17 @@ class GerenciadorJanelaRemota:
                 f"encaixe X11 ok: janela {janela.window_id} "
                 f"dentro da área {area_id} ({largura}x{altura})"
             )
-            self._vigiar_cliques_x11(int(janela.window_id))
+            try:
+                self._registrar_sem_grab_x11(int(janela.window_id))
+            except Exception:
+                # Vigia e acessorio (foco no clique): falhar aqui
+                # nao pode derrubar app nem desfazer o encaixe.
+                import traceback
+
+                _log(
+                    "registro sem grab nao iniciou:\n"
+                    + traceback.format_exc()
+                )
             return None
         if ambiente == "windows":
             self._encaixar_windows(janela, area)
@@ -652,53 +855,160 @@ class GerenciadorJanelaRemota:
     def liberar(self, janela):
         """Devolve a janela para a área de trabalho (desencaixa)."""
         if janela is not None:
-            self._vigias_parar.add(int(janela.window_id))
+            self._limpar_registro_clique_x11(int(janela.window_id))
         try:
-            if self.ambiente() == "x11":
+            if self.ambiente() == "x11" and self.em_overlay(janela):
+                self._liberar_overlay_x11(janela)
+            elif self.ambiente() == "x11":
                 self._liberar_x11(janela)
             elif self.ambiente() == "windows":
                 self._liberar_windows(janela)
         except Exception:
             pass
 
+    def saude_encaixe_detalhada(self, janela, area):
+        """(saudavel|None, motivo) sem liberar por duvida.
+
+        map_state=1 (IsUnviewable) so diz que um ancestral esta
+        oculto (outra aba, minimizado): nao e falha do encaixe.
+        So map_state=0, pai diferente ou tamanho zero afirmam
+        problema. O motivo vai para o log de cada liberacao.
+        """
+        if janela is None or area is None:
+            return None, "sem janela/area para conferir"
+        try:
+            if self.ambiente() == "x11" and self.em_overlay(janela):
+                registro = self._overlays[int(janela.window_id)]
+                if not registro.get("visivel"):
+                    return None, "overlay escondido (outra aba)"
+                lib, display = self._abrir_display()
+                try:
+                    atributos = self._atributos_x11(
+                        lib, display, int(janela.window_id))
+                finally:
+                    lib.XCloseDisplay(display)
+                if atributos is None:
+                    return None, "X11 nao respondeu atributos"
+                detalhe = (
+                    f"overlay map_state="
+                    f"{atributos.get('map_state')} "
+                    f"janela={atributos.get('largura')}x"
+                    f"{atributos.get('altura')}"
+                    f"+{atributos.get('x')}+{atributos.get('y')} "
+                    f"pedido={registro.get('retangulo')}")
+                if atributos.get("map_state") != 2:
+                    # Minimizada/escondida (outro app, outra
+                    # aba) nao e falha nem fechamento: a
+                    # sessao segue viva e volta ao restaurar.
+                    return None, f"minimizada/oculta ({detalhe})"
+                if (atributos.get("largura", 0) <= 0
+                        or atributos.get("altura", 0) <= 0):
+                    return False, f"tamanho zero ({detalhe})"
+                # Posicao/tamanho divergente nao e falha: o tick
+                # de 250ms reposiciona sobre a area.
+                return True, detalhe
+            if self.ambiente() == "x11":
+                lib, display = self._abrir_display()
+                try:
+                    pai = self._pai_x11(
+                        lib, display, int(janela.window_id))
+                    atributos = self._atributos_x11(
+                        lib, display, int(janela.window_id))
+                finally:
+                    lib.XCloseDisplay(display)
+                if pai is None or atributos is None:
+                    return None, "X11 nao respondeu pai/atributos"
+                area_id = int(area.winId())
+                largura, altura = self._tamanho_fisico_area(area)
+                detalhe = (
+                    f"pai={pai} area={area_id} "
+                    f"map_state={atributos.get('map_state')} "
+                    f"filha={atributos.get('largura')}x"
+                    f"{atributos.get('altura')}"
+                    f"+{atributos.get('x')}+{atributos.get('y')} "
+                    f"area_tamanho={largura}x{altura}")
+                if pai != area_id:
+                    return False, f"pai diferente ({detalhe})"
+                if atributos.get("map_state") == 1:
+                    return None, f"ancestral oculto ({detalhe})"
+                if atributos.get("map_state") != 2:
+                    return False, f"desmapeada ({detalhe})"
+                if (atributos.get("largura", 0) <= 0
+                        or atributos.get("altura", 0) <= 0):
+                    return False, f"tamanho zero ({detalhe})"
+                return True, detalhe
+            if self.ambiente() == "windows":
+                user32 = self._user32()
+                hwnd = int(janela.window_id)
+                if not user32.IsWindow(hwnd):
+                    return False, "hwnd nao existe mais"
+                pai = user32.GetParent(hwnd)
+                detalhe = f"pai={pai} area={int(area.winId())}"
+                if pai != int(area.winId()):
+                    return False, f"pai diferente ({detalhe})"
+                if not user32.IsWindowVisible(hwnd):
+                    return None, f"nao visivel ({detalhe})"
+                return True, detalhe
+        except Exception as erro:
+            return None, f"erro ao conferir: {erro!r}"
+        return None, "ambiente sem conferencia de saude"
+
+    def saude_encaixe(self, janela, area):
+        return self.saude_encaixe_detalhada(janela, area)[0]
+
     def redimensionar(self, janela, area):
         if janela is None:
             return
         try:
-            if self.ambiente() == "x11":
+            if self.ambiente() == "x11" and self.em_overlay(janela):
+                registro = self._overlays[int(janela.window_id)]
+                if registro.get("visivel"):
+                    retangulo = self._retangulo_overlay_area(
+                        area, registro.get("proporcao"))
+                    registro["retangulo"] = retangulo
+                    lib, display = self._abrir_display()
+                    try:
+                        self._posicionar_overlay_x11(
+                            lib, display, int(janela.window_id),
+                            retangulo)
+                    finally:
+                        lib.XCloseDisplay(display)
+            elif self.ambiente() == "x11":
                 lib, display = self._abrir_display()
                 try:
+                    largura, altura = self._tamanho_fisico_area(area)
                     self._ajustar_geometria_x11(
                         lib, display, int(janela.window_id),
-                        max(int(area.width()), 1),
-                        max(int(area.height()), 1),
+                        largura, altura,
                     )
                 finally:
                     lib.XCloseDisplay(display)
             elif self.ambiente() == "windows":
-                import ctypes
-
-                ctypes.windll.user32.MoveWindow(
-                    int(janela.window_id), 0, 0,
-                    max(area.width(), 1),
-                    max(area.height(), 1), True,
-                )
+                self._redimensionar_windows(janela, area)
         except Exception:
             pass
 
-    def focar(self, janela):
+    def focar(self, janela, area=None):
         if janela is None:
             return False
         try:
+            if self.ambiente() == "x11" and self.em_overlay(janela):
+                lib, display = self._abrir_display()
+                try:
+                    return self._focar_overlay_x11(
+                        lib, display, int(janela.window_id))
+                finally:
+                    lib.XCloseDisplay(display)
             if self.ambiente() == "x11":
-                self._focar_x11(janela)
-                return True
+                area_id = int(area.winId()) if area is not None else None
+                return self._focar_x11(janela, area_id=area_id)
             if self.ambiente() == "windows":
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                user32.SetForegroundWindow(int(janela.window_id))
-                user32.SetFocus(int(janela.window_id))
+                user32 = self._user32()
+                hwnd = int(janela.window_id)
+                # Janela filha: foco nela; janela separada: traz
+                # para frente também.
+                user32.SetForegroundWindow(hwnd)
+                user32.SetFocus(hwnd)
                 return True
         except Exception:
             return False
@@ -712,11 +1022,11 @@ class GerenciadorJanelaRemota:
                 self._focar_x11(janela, mapear=True)
                 return True
             if self.ambiente() == "windows":
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                user32.ShowWindow(int(janela.window_id), 9)  # restore
-                user32.SetForegroundWindow(int(janela.window_id))
+                user32 = self._user32()
+                hwnd = int(janela.window_id)
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                user32.SetFocus(hwnd)
                 return True
         except Exception:
             return False
@@ -730,10 +1040,8 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11":
                 return self._fechar_x11(janela)
             if self.ambiente() == "windows":
-                import ctypes
-
                 WM_CLOSE = 0x0010
-                return bool(ctypes.windll.user32.PostMessageW(
+                return bool(self._user32().PostMessageW(
                     int(janela.window_id), WM_CLOSE, 0, 0
                 ))
         except Exception:
@@ -747,9 +1055,7 @@ class GerenciadorJanelaRemota:
             if self.ambiente() == "x11":
                 return self._existe_x11(janela)
             if self.ambiente() == "windows":
-                import ctypes
-
-                return bool(ctypes.windll.user32.IsWindow(
+                return bool(self._user32().IsWindow(
                     int(janela.window_id)
                 ))
         except Exception:
@@ -797,10 +1103,21 @@ class GerenciadorJanelaRemota:
         lib.XGetWindowAttributes.argtypes = [void_p, ulong, void_p]
         lib.XMapWindow.argtypes = [void_p, ulong]
         lib.XUnmapWindow.argtypes = [void_p, ulong]
+        lib.XIconifyWindow.argtypes = [
+            void_p, ulong, ctypes.c_int]
+        lib.XIconifyWindow.restype = ctypes.c_int
+        lib.XDefaultScreen.argtypes = [void_p]
+        lib.XDefaultScreen.restype = ctypes.c_int
         lib.XMoveResizeWindow.argtypes = [
             void_p, ulong, ctypes.c_int, ctypes.c_int,
             ctypes.c_uint, ctypes.c_uint,
         ]
+        lib.XMoveWindow.argtypes = [
+            void_p, ulong, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.XMoveWindow.restype = ctypes.c_int
+        lib.XLowerWindow.argtypes = [void_p, ulong]
+        lib.XLowerWindow.restype = ctypes.c_int
         lib.XChangeProperty.argtypes = [
             void_p, ulong, ulong, ulong, ctypes.c_int,
             ctypes.c_int, void_p, ctypes.c_int,
@@ -830,20 +1147,65 @@ class GerenciadorJanelaRemota:
             void_p, ctypes.POINTER(ulong),
             ctypes.POINTER(ctypes.c_int),
         ]
-        lib.XGrabButton.argtypes = [
-            void_p, ctypes.c_uint, ctypes.c_uint, ulong,
-            ctypes.c_int, ctypes.c_uint, ctypes.c_int,
-            ctypes.c_int, ulong, ulong,
+        lib.XQueryPointer.argtypes = [
+            void_p, ulong, ctypes.POINTER(ulong),
+            ctypes.POINTER(ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
         ]
-        lib.XAllowEvents.argtypes = [void_p, ctypes.c_int, ulong]
+        lib.XQueryPointer.restype = ctypes.c_int
+        # TODA funcao chamada precisa de assinatura: sem argtypes
+        # o ctypes passa o Display* (int Python) como c_int de 32
+        # bits, truncando o ponteiro de 64 bits e derrubando o
+        # processo (relato real 01/01 23:37).
+        lib.XPending.argtypes = [void_p]
+        lib.XPending.restype = ctypes.c_int
+        lib.XSetWindowBorderWidth.argtypes = [
+            void_p, ulong, ctypes.c_uint,
+        ]
+        lib.XSetWindowBorderWidth.restype = ctypes.c_int
+        lib.XSetTransientForHint.argtypes = [void_p, ulong, ulong]
+        lib.XSetTransientForHint.restype = ctypes.c_int
+        # Restypes explicitos: retorno int por padrao esta certo
+        # para estas, mas explicito nao deixa duvida nem regressao.
+        for nome in (
+            "XCloseDisplay", "XQueryTree", "XGetWindowProperty",
+            "XFetchName", "XGetClassHint", "XGetWindowAttributes",
+            "XMapWindow", "XUnmapWindow", "XMoveResizeWindow",
+            "XChangeProperty", "XRaiseWindow", "XSetInputFocus",
+            "XReparentWindow", "XSendEvent", "XFlush",
+            "XDeleteProperty", "XClearArea", "XSync",
+            "XSelectInput", "XNextEvent", "XGetInputFocus",
+        ):
+            getattr(lib, nome).restype = ctypes.c_int
+        lib.XFree.restype = ctypes.c_int
+        # Varias threads usam Xlib (sondagem + interface,
+        # displays separados): sem XInitThreads antes do primeiro
+        # uso, o Xlib nao e seguro entre threads e pode cair.
+        if not GerenciadorJanelaRemota._xlib_threads_pronto:
+            lib.XInitThreads.argtypes = []
+            lib.XInitThreads.restype = ctypes.c_int
+            lib.XInitThreads()
+            GerenciadorJanelaRemota._xlib_threads_pronto = True
         # Erros X (ex.: janela que sumiu) não podem derrubar o app.
-        if self._erro_handler is None:
+        # Handler em referencia de classe: nunca coletado pelo GC
+        # enquanto o Xlib guarda o ponteiro da funcao.
+        if GerenciadorJanelaRemota._erro_handler_global is None:
             tipo = ctypes.CFUNCTYPE(
                 ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
             )
-            self._erro_handler = tipo(lambda _d, _e: 0)
+            GerenciadorJanelaRemota._erro_handler_global = tipo(
+                lambda _d, _e: 0
+            )
             lib.XSetErrorHandler.argtypes = [tipo]
-            lib.XSetErrorHandler(self._erro_handler)
+            lib.XSetErrorHandler(
+                GerenciadorJanelaRemota._erro_handler_global
+            )
+        self._erro_handler = (
+            GerenciadorJanelaRemota._erro_handler_global
+        )
         return lib
 
     def _abrir_display(self):
@@ -1211,15 +1573,56 @@ class GerenciadorJanelaRemota:
         finally:
             lib.XCloseDisplay(display)
 
-    def _focar_x11(self, janela, mapear=False):
+    def _focar_x11(self, janela, mapear=False, area_id=None):
         lib, display = self._abrir_display()
         try:
-            self._ativar_janela_x11(
+            return self._ativar_janela_x11(
                 lib, display, int(janela.window_id),
-                mapear=mapear,
+                area_id=area_id, mapear=mapear,
             )
         finally:
             lib.XCloseDisplay(display)
+
+    def _ancestrais_x11(self, lib, display, janela_id):
+        """[pai, avo, ..., topo] ate a raiz (sem a raiz)."""
+        raiz = int(lib.XDefaultRootWindow(display))
+        ancestrais = []
+        atual = int(janela_id)
+        for _ in range(12):
+            pai = self._pai_x11(lib, display, atual)
+            if not pai or int(pai) == raiz:
+                break
+            ancestrais.append(int(pai))
+            atual = int(pai)
+        return ancestrais
+
+    def _ativar_topo_x11(self, lib, display, topo_id):
+        """Pede ao WM para ativar a janela de topo (Maxcast).
+
+        Sem isto, o XSetInputFocus direto na filha era desfeito
+        pelo WM/Qt e o foco ficava na area/ancestral (log real:
+        "pediu foco, mas o foco ficou em" outra janela, sempre).
+        _NET_ACTIVE_WINDOW na raiz e o pedido padrao EWMH.
+        """
+        import ctypes
+
+        raiz = int(lib.XDefaultRootWindow(display))
+        atomo = lib.XInternAtom(
+            display, b"_NET_ACTIVE_WINDOW", False)
+        evento = ctypes.create_string_buffer(192)
+        inteiros = ctypes.cast(evento, ctypes.POINTER(ctypes.c_int))
+        longs = ctypes.cast(evento, ctypes.POINTER(ctypes.c_ulong))
+        inteiros[0] = 33  # ClientMessage
+        longs[4] = int(topo_id)
+        longs[5] = int(atomo)
+        inteiros[12] = 32
+        longs[7] = 1  # source: aplicacao
+        longs[8] = 0  # CurrentTime
+        longs[9] = 0
+        # SubstructureRedirect|SubstructureNotify na raiz.
+        lib.XSendEvent(
+            display, raiz, False, (1 << 20) | (1 << 19), evento)
+        lib.XRaiseWindow(display, int(topo_id))
 
     def _ativar_janela_x11(self, lib, display, janela_id,
                            area_id=None, mapear=False):
@@ -1243,9 +1646,20 @@ class GerenciadorJanelaRemota:
         isso congelava a visualização em tempo real.
         """
         janela_id = int(janela_id)
+        ancestrais = self._ancestrais_x11(lib, display, janela_id)
+        topo_id = ancestrais[-1] if ancestrais else janela_id
+        if area_id is None and ancestrais:
+            area_id = ancestrais[0]
         try:
             if mapear:
                 lib.XMapWindow(display, janela_id)
+        except Exception:
+            pass
+        # 1) Ativa o topo no WM; 2) sobe/limpa a filha;
+        # 3) WM_TAKE_FOCUS + XEmbed; 4) foco X na filha.
+        # So o passo 4 (como era) perdia para o WM/Qt.
+        try:
+            self._ativar_topo_x11(lib, display, topo_id)
         except Exception:
             pass
         try:
@@ -1253,43 +1667,47 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
         self._limpar_estado_oculto_x11(lib, display, janela_id)
-        try:
-            # RevertToParent = 2, CurrentTime = 0.
-            lib.XSetInputFocus(display, janela_id, 2, 0)
-        except Exception:
-            pass
-        try:
-            self._enviar_take_focus_x11(lib, display, janela_id)
-        except Exception:
-            pass
-        try:
-            self._enviar_xembed_x11(
-                lib, display, janela_id, area_id
-            )
-        except Exception:
-            pass
-        try:
-            lib.XFlush(display)
-        except Exception:
-            pass
-        # Confere o foco real: se outra janela ficou com ele,
-        # o log mostra (diagnóstico do clique/teclado morto).
-        try:
-            import ctypes
+        for _tentativa in range(2):
+            try:
+                self._enviar_take_focus_x11(
+                    lib, display, janela_id)
+            except Exception:
+                pass
+            try:
+                self._enviar_xembed_x11(
+                    lib, display, janela_id, area_id)
+            except Exception:
+                pass
+            try:
+                # RevertToParent=2: se a filha sumir, foco volta
+                # ao pai (area), nunca fica orfao.
+                lib.XSetInputFocus(display, janela_id, 2, 0)
+                lib.XSync(display, False)
+            except Exception:
+                pass
+            foco = self._foco_atual_x11(lib, display)
+            if foco == janela_id:
+                _log(f"foco X11 ok: janela {janela_id} com foco")
+                return True
+        _log(
+            f"foco X11: janela {janela_id} pediu foco, mas o "
+            f"foco ficou em {self._foco_atual_x11(lib, display)} "
+            f"(topo={topo_id} area={area_id})"
+        )
+        return False
 
-            foco = ctypes.c_ulong()
-            reversao = ctypes.c_int()
+    def _foco_atual_x11(self, lib, display):
+        import ctypes
+
+        foco = ctypes.c_ulong()
+        reversao = ctypes.c_int()
+        try:
             lib.XGetInputFocus(
                 display, ctypes.byref(foco),
-                ctypes.byref(reversao),
-            )
-            if int(foco.value) != janela_id:
-                _log(
-                    f"foco X11: janela {janela_id} pediu foco, "
-                    f"mas o foco ficou em {int(foco.value)}"
-                )
+                ctypes.byref(reversao))
+            return int(foco.value)
         except Exception:
-            pass
+            return None
 
     def _limpar_estado_oculto_x11(self, lib, display, janela_id):
         """Remove hidden/withdrawn deixados pelo gerenciador."""
@@ -1299,6 +1717,9 @@ class GerenciadorJanelaRemota:
             oculto = lib.XInternAtom(
                 display, b"_NET_WM_STATE_HIDDEN", False
             )
+            focado = lib.XInternAtom(
+                display, b"_NET_WM_STATE_FOCUSED", False
+            )
             estados = [
                 estado
                 for estado in self._propriedade_lista_x11(
@@ -1306,6 +1727,12 @@ class GerenciadorJanelaRemota:
                 )
                 if int(estado) != int(oculto)
             ]
+            # Filha reparentada nao e mais gerenciada pelo WM:
+            # ninguem marca focada por ela, e o GTK/Flutter pode
+            # se considerar inativo e ignorar mouse/teclado.
+            if focado and int(focado) not in (
+                    int(e) for e in estados):
+                estados.append(int(focado))
             atomo_estado = lib.XInternAtom(
                 display, b"_NET_WM_STATE", False
             )
@@ -1359,90 +1786,182 @@ class GerenciadorJanelaRemota:
             inteiros[12] = 32           # format
             longs[7] = 0                # data.l[0] timestamp
             longs[8] = int(mensagem)    # data.l[1] mensagem
-            longs[9] = 0                # data.l[2] detalhe
-            longs[10] = int(area_id or 0)  # data.l[3] embedder
-            longs[11] = 0               # data.l[4] versão
+            # XEmbed: data.l[2]=detalhe (embedder no
+            # EMBEDDED_NOTIFY), data.l[3]=versao do protocolo.
+            longs[9] = int(area_id or 0) if mensagem == 0 else 0
+            longs[10] = 0               # versao
+            longs[11] = 0
             lib.XSendEvent(
                 display, int(janela_id), False, 0, evento
             )
 
-    def _vigiar_cliques_x11(self, janela_id):
-        """Devolve o foco à filha a cada clique nela.
-
-        Clique na janela filha não passa pelo Qt (é janela de
-        outro programa), então o Maxcast não fica sabendo para
-        focar — e o gerenciador só foca a janela principal do
-        Maxcast. ButtonPressMask é exclusivo no X11 (o
-        RustDesk já selecionou na janela dele; selecionar de
-        novo dá BadAccess), então, como um GtkSocket, usamos
-        um grab passivo de botão na filha: o clique chega
-        aqui, damos foco real e devolvemos o clique para ela
-        com ReplayPointer, como se o grab não existisse.
-        Sem isso, digitar a senha dentro da aba não funciona.
-        """
-        janela_id = int(janela_id)
-        if janela_id in self._vigias_clique:
-            return
-        self._vigias_clique.add(janela_id)
-        self._vigias_parar.discard(janela_id)
-
-        def vigiar():
-            import ctypes
-
+    def _limpar_registro_clique_x11(self, janela_id):
+        # Sem grab desde 02/01 (ver _registrar_sem_grab_x11):
+        # so limpa registro antigo, se existir.
+        registro = self._vigias_clique.pop(int(janela_id), None)
+        if registro is not None:
             try:
-                lib, display = self._abrir_display()
-            except Exception:
-                self._vigias_clique.discard(janela_id)
-                return
-            try:
-                # StructureNotifyMask (só para saber se a
-                # janela morreu) + grab passivo de qualquer
-                # botão/modificador, síncrono para dar tempo
-                # de focar antes de devolver o clique.
-                lib.XSelectInput(display, janela_id, 1 << 17)
-                lib.XGrabButton(
-                    display, 0, 1 << 15, janela_id, False,
-                    1 << 2, 0, 1, 0, 0,
-                )
-                lib.XFlush(display)
-                evento = ctypes.create_string_buffer(192)
-                while janela_id not in self._vigias_parar:
-                    lib.XNextEvent(display, evento)
-                    tipo = ctypes.cast(
-                        evento, ctypes.POINTER(ctypes.c_int)
-                    )[0]
-                    if tipo == 17:  # DestroyNotify
-                        break
-                    if tipo == 4:  # ButtonPress
-                        try:
-                            if janela_id not in self._vigias_parar:
-                                self._ativar_janela_x11(
-                                    lib, display, janela_id
-                                )
-                        except Exception:
-                            pass
-                        finally:
-                            # Devolve o clique para a janela
-                            # filha (ReplayPointer = 2): o
-                            # OK/Cancelar precisa receber.
-                            try:
-                                lib.XAllowEvents(display, 2, 0)
-                                lib.XFlush(display)
-                            except Exception:
-                                pass
+                registro["parar"].set()
             except Exception:
                 pass
-            finally:
-                self._vigias_clique.discard(janela_id)
-                try:
-                    lib.XCloseDisplay(display)
-                except Exception:
-                    pass
 
-        threading.Thread(
-            target=vigiar, daemon=True,
-            name=f"maxcast-vigia-clique-{janela_id}",
-        ).start()
+    def _registrar_sem_grab_x11(self, janela_id):
+        """NAO instala grab nenhum na janela filha.
+
+        Video real 01/01 a noite: encaixe automatico apos
+        alguns segundos funcionou, mas o mouse ficou morto
+        dentro do encaixe. Suspeito principal: o grab passivo
+        de botao do vigia anterior. Ao apertar, o grab passivo
+        vira grab ativo do ponteiro com mascara so de
+        ButtonPress: movimento e o soltar do botao nao sao
+        entregues normalmente a filha, o clique nunca completa
+        no RustDesk/Flutter e o mouse parece morto, mesmo com
+        owner_events=True e GrabModeAsync.
+
+        Mouse nao precisa de foco X para chegar a filha: sem
+        grab, press/motion/release vao direto para ela. O foco
+        de teclado e devolvido por sondagem sem interceptar
+        evento nenhum (focar_se_clique_na_filha, chamada no
+        tick de 250ms da interface) e nos momentos ja
+        existentes (encaixar, trocar de aba, alt-tab, clique
+        na margem da area).
+        """
+        _log(
+            f"sem grab de clique na janela {int(janela_id)}: "
+            "mouse vai direto para a filha; foco por sondagem"
+        )
+        return None
+
+    def focar_se_clique_na_filha(self, janela, area=None):
+        """Clique dentro da filha devolve o foco de teclado."""
+        return self._focar_por_sondagem(
+            janela, area=area, exigir_botao=True)
+
+    def focar_se_ponteiro_dentro(self, janela, area=None):
+        """Ponteiro dentro da filha devolve o foco de teclado."""
+        return self._focar_por_sondagem(
+            janela, area=area, exigir_botao=False)
+
+    def _focar_por_sondagem(self, janela, area=None,
+                            exigir_botao=True):
+        """Sondagem XQueryPointer, sem grab nem interceptacao.
+
+        So observa posicao/botoes. Com o ponteiro sobre a filha
+        (e botao apertado, quando exigido) e o foco preso no
+        Maxcast, devolve o foco X a filha. Foco de outro
+        aplicativo nunca e roubado. True quando focou agora.
+        """
+        if janela is None or self.ambiente() != "x11":
+            return False
+        janela_id = int(janela.window_id)
+        # Overlay escondido (usuario em outro app/aba): NUNCA
+        # focar. Relato 02/01: ao abrir o chat com a conexao
+        # ativa, o Maxcast puxava de volta -- a sondagem via o
+        # clique no outro app (mesma area da tela onde o
+        # overlay estava) e mapeava/ativava a filha escondida.
+        if janela_id in self._overlays and not self._overlays[
+                janela_id].get("visivel"):
+            return False
+        # Janela ativa de outro app: o usuario saiu por conta
+        # propria; nao roubar foco nem levantar nada.
+        ativa = self.janela_ativa_x11()
+        if ativa:
+            proprios = {janela_id}
+            try:
+                topo = area.window() if area is not None else None
+                if topo is not None:
+                    proprios.add(int(topo.winId()))
+            except Exception:
+                pass
+            if int(ativa) not in proprios:
+                return False
+        import ctypes
+
+        try:
+            lib, display = self._abrir_display()
+        except Exception:
+            return False
+        try:
+            raiz_ret = ctypes.c_ulong()
+            filha_ret = ctypes.c_ulong()
+            raiz_x = ctypes.c_int()
+            raiz_y = ctypes.c_int()
+            janela_x = ctypes.c_int()
+            janela_y = ctypes.c_int()
+            mascara = ctypes.c_uint()
+            ok = lib.XQueryPointer(
+                display, janela_id, ctypes.byref(raiz_ret),
+                ctypes.byref(filha_ret), ctypes.byref(raiz_x),
+                ctypes.byref(raiz_y), ctypes.byref(janela_x),
+                ctypes.byref(janela_y), ctypes.byref(mascara),
+            )
+            if not ok:
+                return False
+            # Button1..5Mask = bits 8..12.
+            botoes = int(mascara.value) & 0x1F00
+            if exigir_botao and not botoes:
+                return False
+            atributos = self._atributos_x11(
+                lib, display, janela_id)
+            if atributos is None:
+                return False
+            if atributos.get("map_state") != 2:
+                # Escondida/minimizada: clique e de outro app.
+                return False
+            dentro = (
+                0 <= janela_x.value < atributos.get("largura", 0)
+                and 0 <= janela_y.value
+                < atributos.get("altura", 0)
+            )
+            if not dentro:
+                return False
+            foco_atual = self._foco_atual_x11(lib, display)
+            if foco_atual == janela_id:
+                return False
+            area_id = (
+                int(area.winId()) if area is not None else None)
+            # So devolve foco que ja esta no Maxcast (area, topo
+            # do app ou ancestral da filha). Foco em outro app:
+            # o usuario saiu por conta propria, nao roubar.
+            permitidos = {janela_id, area_id}
+            try:
+                topo = area.window() if area is not None else None
+                if topo is not None:
+                    permitidos.add(int(topo.winId()))
+            except Exception:
+                pass
+            try:
+                permitidos.update(
+                    self._ancestrais_x11(lib, display, janela_id))
+            except Exception:
+                pass
+            try:
+                # Raiz = nenhuma janela focada, nao outro app.
+                permitidos.add(
+                    int(lib.XDefaultRootWindow(display)))
+            except Exception:
+                pass
+            if foco_atual and int(foco_atual) not in permitidos:
+                return False
+            if janela_id in self._overlays:
+                focou = self._focar_overlay_x11(
+                    lib, display, janela_id)
+            else:
+                focou = self._ativar_janela_x11(
+                    lib, display, janela_id, area_id=area_id)
+            _log(
+                "ponteiro dentro da filha detectado sem grab "
+                f"(botoes={botoes:#x} pos={janela_x.value},"
+                f"{janela_y.value}); foco devolvido: {focou}"
+            )
+            return bool(focou)
+        except Exception:
+            return False
+        finally:
+            try:
+                lib.XCloseDisplay(display)
+            except Exception:
+                pass
 
     def _enviar_take_focus_x11(self, lib, display, janela_id):
         """Envia WM_PROTOCOLS/WM_TAKE_FOCUS para a janela filha."""
@@ -1488,14 +2007,20 @@ class GerenciadorJanelaRemota:
         return int(pai.value) if ok else None
 
 
-    def _sem_decoracoes_x11(self, lib, display, janela_id):
-        """Tira decorações e limites de tamanho da janela filha.
+    def _sem_decoracoes_x11(self, lib, display, janela_id,
+                            largura=None, altura=None):
+        """Tira decorações e fixa o tamanho na área da sessão.
 
         _MOTIF_WM_HINTS com decorations=0 esconde barra de título
-        e botões do gerenciador. Apagar WM_NORMAL_HINTS remove
-        min/max/aspecto que o RustDesk/Flutter possa ter fixado —
-        sem isso o XMoveResizeWindow é ignorado e a janela fica
-        menor que a área, com margens e fantasma (foto real).
+        e botões do gerenciador. WM_NORMAL_HINTS e REESCRITO com
+        min=max=tamanho da area e gravidade NorthWest: apagar os
+        hints nao bastou no teste real (01/01, foto e relato
+        "abre cortado, tem que abrir a tela inteira") -- o
+        RustDesk/Flutter impoe o tamanho proprio (proporcao da
+        tela remota) e encolhe a janela dentro da area. Com
+        min=max na area, o pedido de encolher do proprio app e
+        limitado pelo X/GTK ao tamanho cheio. Ao liberar, os
+        hints sao apagados de novo (ver _liberar_x11).
         """
         import ctypes
 
@@ -1510,12 +2035,40 @@ class GerenciadorJanelaRemota:
         except Exception:
             pass
         try:
-            lib.XDeleteProperty(
-                display, janela_id,
-                lib.XInternAtom(
-                    display, b"WM_NORMAL_HINTS", False
-                ),
-            )
+            if largura and altura:
+                # XSizeHints (64 bits, 18 longs): flags, x, y,
+                # width, height, min_w, min_h, max_w, max_h,
+                # w_inc, h_inc, min_aspect(num,den),
+                # max_aspect(num,den), base_w, base_h, gravity.
+                # Flags: PPosition|PSize|PMinSize|PMaxSize|
+                # PWinGravity = 4|8|16|32|512.
+                valores = (ctypes.c_long * 18)(
+                    4 | 8 | 16 | 32 | 512,
+                    0, 0, int(largura), int(altura),
+                    int(largura), int(altura),
+                    int(largura), int(altura),
+                    1, 1, 0, 0, 0, 0,
+                    int(largura), int(altura), 1,  # NorthWest
+                )
+                lib.XChangeProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_NORMAL_HINTS", False),
+                    lib.XInternAtom(
+                        display, b"WM_SIZE_HINTS", False),
+                    32, 0, valores, 18,
+                )
+            else:
+                lib.XDeleteProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_NORMAL_HINTS", False
+                    ),
+                )
+        except Exception:
+            pass
+        try:
+            lib.XSetWindowBorderWidth(display, janela_id, 0)
         except Exception:
             pass
 
@@ -1546,7 +2099,8 @@ class GerenciadorJanelaRemota:
             and atributos["map_state"] == 2
         ):
             return (largura, altura)
-        self._sem_decoracoes_x11(lib, display, janela_id)
+        self._sem_decoracoes_x11(
+            lib, display, janela_id, largura, altura)
         real = (0, 0)
         for _tentativa in range(3):
             lib.XMoveResizeWindow(
@@ -1554,12 +2108,9 @@ class GerenciadorJanelaRemota:
             )
             lib.XMapWindow(display, janela_id)
             lib.XRaiseWindow(display, janela_id)
-            try:
-                lib.XClearArea(
-                    display, janela_id, 0, 0, largura, altura, True
-                )
-            except Exception:
-                pass
+            # Sem XClearArea/expose forcado: o ConfigureNotify do
+            # resize ja manda repintar; expose de tela cheia
+            # congelava a pintura GL e gerava fantasma.
             try:
                 lib.XSync(display, False)
             except Exception:
@@ -1567,12 +2118,23 @@ class GerenciadorJanelaRemota:
             real = self._tamanho_x11(lib, display, janela_id)
             if real == (largura, altura):
                 break
-        if real != (largura, altura):
-            _log(
-                f"geometria X11 divergente: área "
-                f"{largura}x{altura}, janela {janela_id} "
-                f"ficou {real[0]}x{real[1]}"
-            )
+            # O app pode ter reescrito os hints entre tentativas:
+            # reafirma min=max=area antes de pedir de novo.
+            self._sem_decoracoes_x11(
+                lib, display, janela_id, largura, altura)
+        # Pedido x obtido a cada reaplicacao que mexeu (ajuste
+        # exato e no-op silencioso): e a evidencia para saber se
+        # o RustDesk esta encolhendo sozinho entre reaplicacoes.
+        atributos = self._atributos_x11(
+            lib, display, janela_id) or {}
+        _log(
+            f"geometria X11: pedido {largura}x{altura}+0+0, "
+            f"janela {janela_id} obtido {real[0]}x{real[1]}"
+            f"+{atributos.get('x')}+{atributos.get('y')} "
+            f"map_state={atributos.get('map_state')}"
+            + ("" if real == (largura, altura)
+               else " DIVERGENTE (app encolhendo a janela?)")
+        )
         return real
 
     def _reparent_x11(self, lib, display, janela_id, pai_id,
@@ -1605,7 +2167,8 @@ class GerenciadorJanelaRemota:
             return True
         # Sem decorações e sem limites de tamanho, antes de
         # desmapear/reparentar.
-        self._sem_decoracoes_x11(lib, display, janela_id)
+        self._sem_decoracoes_x11(
+            lib, display, janela_id, largura, altura)
         lib.XUnmapWindow(display, janela_id)
         lib.XFlush(display)
         lib.XReparentWindow(display, janela_id, pai_id, 0, 0)
@@ -1639,11 +2202,363 @@ class GerenciadorJanelaRemota:
             pass
         return False
 
+    # -- overlay Linux (janela gerenciada sobre a area) ----------
+    def _estado_net_wm_x11(self, lib, display, janela_id,
+                           adicionar=(), remover=()):
+        """Ajusta _NET_WM_STATE sem apagar o resto."""
+        import ctypes
+
+        try:
+            atuais = [
+                int(e) for e in self._propriedade_lista_x11(
+                    lib, display, janela_id, "_NET_WM_STATE")
+            ]
+            for nome in remover:
+                atomo = int(lib.XInternAtom(
+                    display, nome.encode(), False))
+                atuais = [e for e in atuais if e != atomo]
+            for nome in adicionar:
+                atomo = int(lib.XInternAtom(
+                    display, nome.encode(), False))
+                if atomo and atomo not in atuais:
+                    atuais.append(atomo)
+            atomo_estado = lib.XInternAtom(
+                display, b"_NET_WM_STATE", False)
+            if atuais:
+                valores = (ctypes.c_ulong * len(atuais))(*atuais)
+                lib.XChangeProperty(
+                    display, janela_id, atomo_estado, 4, 32, 0,
+                    valores, len(atuais))
+            else:
+                lib.XDeleteProperty(
+                    display, janela_id, atomo_estado)
+        except Exception:
+            pass
+
+    def _decoracoes_overlay_x11(self, lib, display, janela_id,
+                                sem_decoracoes=True):
+        """Motif hints: sem decoracoes no overlay, normal fora.
+
+        So decoracao: nada de min=max nem hints de tamanho, que
+        eram parte do caminho reparent. Se o Muffin ignorar e
+        manter a barra, a janela continua gerenciada e pintando
+        (funcionando > bonito); a geometria pedida e a do
+        cliente, entao o conteudo cai sobre a area mesmo com
+        moldura em volta.
+        """
+        import ctypes
+
+        try:
+            atomo = lib.XInternAtom(
+                display, b"_MOTIF_WM_HINTS", False)
+            if sem_decoracoes:
+                hints = (ctypes.c_ulong * 5)(2, 0, 0, 0, 0)
+                lib.XChangeProperty(
+                    display, janela_id, atomo, atomo, 32, 0,
+                    hints, 5)
+            else:
+                lib.XDeleteProperty(display, janela_id, atomo)
+        except Exception:
+            pass
+        try:
+            # Solta qualquer min=max deixado pelo reparent antigo.
+            lib.XDeleteProperty(
+                display, janela_id,
+                lib.XInternAtom(
+                    display, b"WM_NORMAL_HINTS", False))
+        except Exception:
+            pass
+        try:
+            lib.XSetWindowBorderWidth(display, janela_id, 0)
+        except Exception:
+            pass
+
+    def _posicionar_overlay_x11(self, lib, display, janela_id,
+                                retangulo, focar=False,
+                                levantar=False):
+        x, y, largura, altura = (int(v) for v in retangulo)
+        atributos = self._atributos_x11(lib, display, janela_id)
+        exato = (
+            atributos is not None
+            and atributos.get("x") == x
+            and atributos.get("y") == y
+            and atributos.get("largura") == largura
+            and atributos.get("altura") == altura
+            and atributos.get("map_state") == 2
+        )
+        if not exato:
+            lib.XMoveResizeWindow(
+                display, janela_id, x, y, largura, altura)
+            # Tick de geometria NAO levanta nem remapeia: raise
+            # a cada 250ms (RustDesk encolhe sozinho, geometria
+            # quase sempre divergente) brigava com o outro app
+            # que o tecnico tentava usar (relato 02/01). Levantar
+            # so ao mostrar/encaixar/focar por acao do usuario.
+            if levantar or focar:
+                lib.XMapWindow(display, janela_id)
+                lib.XRaiseWindow(display, janela_id)
+            try:
+                lib.XSync(display, False)
+            except Exception:
+                lib.XFlush(display)
+            atributos = self._atributos_x11(
+                lib, display, janela_id) or {}
+            if (atributos.get("largura") != largura
+                    or atributos.get("altura") != altura):
+                # Foto real 02/01: janela menor que a area e
+                # cortada embaixo. O Flutter/RustDesk impoe
+                # hints de tamanho/proporcao e o WM obedece.
+                # Solta os hints e pede de novo uma vez.
+                try:
+                    lib.XDeleteProperty(
+                        display, janela_id,
+                        lib.XInternAtom(
+                            display, b"WM_NORMAL_HINTS", False))
+                    lib.XMoveResizeWindow(
+                        display, janela_id, x, y,
+                        largura, altura)
+                    lib.XSync(display, False)
+                    atributos = self._atributos_x11(
+                        lib, display, janela_id) or atributos
+                except Exception:
+                    pass
+            _log(
+                f"overlay X11: pedido {largura}x{altura}+{x}+{y}, "
+                f"janela {janela_id} obtido "
+                f"{atributos.get('largura')}x"
+                f"{atributos.get('altura')}"
+                f"+{atributos.get('x')}+{atributos.get('y')} "
+                f"map_state={atributos.get('map_state')}")
+        else:
+            # Ja exata: nao mexer em nada. XRaiseWindow a cada
+            # tick de 250ms fazia a aba piscar preta no teste
+            # real (02/01) sem mudar geometria nenhuma.
+            pass
+        if focar:
+            self._focar_overlay_x11(lib, display, janela_id)
+        return atributos
+
+    def _focar_overlay_x11(self, lib, display, janela_id):
+        """Foco como janela normal: ativar no WM + take focus.
+
+        Sem XEmbed e sem marcar focada na mao: quem gerencia e
+        o WM, igual ao modo janela que funciona.
+        """
+        janela_id = int(janela_id)
+        try:
+            lib.XMapWindow(display, janela_id)
+            lib.XRaiseWindow(display, janela_id)
+            self._ativar_topo_x11(lib, display, janela_id)
+            self._enviar_take_focus_x11(lib, display, janela_id)
+            lib.XSetInputFocus(display, janela_id, 0, 0)
+            lib.XSync(display, False)
+        except Exception:
+            pass
+        foco = self._foco_atual_x11(lib, display)
+        _log(
+            f"overlay foco X11: janela {janela_id} "
+            + ("com foco" if foco == janela_id
+               else f"foco ficou em {foco}"))
+        return foco == janela_id
+
+    def _sobrepor_x11(self, janela, area):
+        """Posiciona a janela gerenciada sobre a area da aba."""
+        janela_id = int(janela.window_id)
+        lib, display = self._abrir_display()
+        try:
+            atributos_iniciais = self._atributos_x11(
+                lib, display, janela_id)
+            if atributos_iniciais is None:
+                raise ErroEncaixe(
+                    "A janela da sessão sumiu antes do encaixe.")
+            # Proporcao real da tela do cliente, detectada da
+            # janela ja conectada (atributos atuais; reserva:
+            # tamanho da identificacao). Sem assumir 16:9.
+            proporcao = self._proporcao_da_janela(
+                atributos_iniciais.get("largura"),
+                atributos_iniciais.get("altura")) or (
+                self._proporcao_da_janela(
+                    getattr(janela, "largura", 0),
+                    getattr(janela, "altura", 0)))
+            retangulo = self._retangulo_overlay_area(
+                area, proporcao)
+            _log(
+                f"overlay X11: janela {janela_id} tamanho "
+                f"inicial {atributos_iniciais.get('largura')}x"
+                f"{atributos_iniciais.get('altura')}, proporcao "
+                f"remota detectada="
+                f"{proporcao if proporcao else 'padrao 16:9'}")
+            self._decoracoes_overlay_x11(
+                lib, display, janela_id, sem_decoracoes=True)
+            # SEM _NET_WM_STATE_ABOVE e SEM transient-for:
+            # relato 02/01, com ABOVE+transient o overlay ficava
+            # acima de qualquer app e o tecnico nao conseguia
+            # usar o chat com a conexao ativa -- era puxado de
+            # volta pro Maxcast. Janela normal: outro app cobre
+            # o overlay naturalmente; minimizar/trocar de app e
+            # tratado escondendo no tick (mostrar_overlay).
+            try:
+                lib.XDeleteProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_TRANSIENT_FOR", False))
+            except Exception:
+                pass
+            self._estado_net_wm_x11(
+                lib, display, janela_id,
+                remover=("_NET_WM_STATE_ABOVE",
+                         "_NET_WM_STATE_HIDDEN",
+                         "_NET_WM_STATE_FOCUSED"))
+            atributos = self._posicionar_overlay_x11(
+                lib, display, janela_id, retangulo, focar=True)
+            if (not atributos
+                    or atributos.get("map_state") != 2
+                    or atributos.get("largura", 0) <= 0):
+                raise ErroEncaixe(
+                    "A janela da sessão não ficou visível sobre "
+                    "a aba.")
+        finally:
+            lib.XCloseDisplay(display)
+        self._overlays[janela_id] = {
+            "retangulo": retangulo, "visivel": True,
+            "proporcao": proporcao}
+        _log(
+            f"overlay X11 ok: janela {janela_id} gerenciada "
+            f"sobre a area {retangulo[2]}x{retangulo[3]}"
+            f"+{retangulo[0]}+{retangulo[1]} (sem reparent)")
+
+    def janela_ativa_x11(self):
+        """Janela ativa do WM (_NET_ACTIVE_WINDOW) ou None."""
+        if self.ambiente() != "x11":
+            return None
+        try:
+            lib, display = self._abrir_display()
+            try:
+                raiz = int(lib.XDefaultRootWindow(display))
+                valores = self._propriedade_lista_x11(
+                    lib, display, raiz, "_NET_ACTIVE_WINDOW")
+                return int(valores[0]) if valores else None
+            finally:
+                lib.XCloseDisplay(display)
+        except Exception:
+            return None
+
+    def mostrar_overlay(self, janela, area, visivel, focar=False):
+        """Esconde/mostra o overlay conforme a aba na tela.
+
+        Esconder e MOVER PARA FORA DA TELA, sem mudar estado
+        nenhum no WM: relato 02/01, XUnmapWindow fechava a
+        sessao e minimizar (XIconifyWindow) TAMBEM continuou
+        fechando ao clicar fora/abrir outro app -- janela
+        Flutter do fork trata desmapear/minimizar por fora
+        como encerramento. Fora da tela ela continua mapeada,
+        pintando e viva, igual ao modo janela; ao voltar,
+        reposiciona sobre a area. Devolve False se nao esta
+        em overlay.
+        """
+        if janela is None or self.ambiente() != "x11":
+            return False
+        janela_id = int(janela.window_id)
+        registro = self._overlays.get(janela_id)
+        if registro is None:
+            return False
+        if bool(registro.get("visivel")) == bool(visivel):
+            if not visivel or area is None:
+                return True
+            # Tick de 250ms com a aba ja na tela e a mesma
+            # geometria: nao chamar X nenhum. Reaplicar
+            # raise/map/geometria sem mudanca piscava a aba
+            # preta no teste real (02/01). Quem confere se o
+            # RustDesk encolheu sozinho e o redimensionar().
+            if (not focar and tuple(registro.get("retangulo") or ())
+                    == tuple(self._retangulo_overlay_area(
+                        area, registro.get("proporcao")))):
+                return True
+        try:
+            lib, display = self._abrir_display()
+            try:
+                if visivel:
+                    retangulo = (
+                        self._retangulo_overlay_area(
+                            area, registro.get("proporcao"))
+                        if area is not None
+                        else registro["retangulo"])
+                    registro["retangulo"] = retangulo
+                    self._posicionar_overlay_x11(
+                        lib, display, janela_id, retangulo,
+                        focar=focar, levantar=True)
+                else:
+                    # NUNCA XUnmapWindow nem XIconifyWindow:
+                    # os dois fecharam a sessao no teste real
+                    # (02/01). Mover para fora da tela + baixar
+                    # nao muda estado no WM: continua mapeada
+                    # e viva. Se o WM prender a janela na tela,
+                    # o baixar deixa ela atras dos outros apps.
+                    _x, y, largura, _a = registro.get(
+                        "retangulo", (0, 0, 1100, 700))
+                    lib.XMoveWindow(
+                        display, janela_id,
+                        -int(largura) - 200, int(y))
+                    try:
+                        lib.XLowerWindow(display, janela_id)
+                    except Exception:
+                        pass
+                    lib.XFlush(display)
+                    _log(
+                        f"overlay X11: janela {janela_id} "
+                        "movida para fora da tela (outra "
+                        "aba/app; sessao continua viva, sem "
+                        "minimizar nem desmapear)")
+            finally:
+                lib.XCloseDisplay(display)
+        except Exception:
+            return False
+        registro["visivel"] = bool(visivel)
+        return True
+
+    def _liberar_overlay_x11(self, janela):
+        """Volta a janela normal deslocada, com decoracoes."""
+        janela_id = int(janela.window_id)
+        registro = self._overlays.pop(janela_id, {})
+        x, y, largura, altura = registro.get(
+            "retangulo", (80, 80, 1100, 700))
+        lib, display = self._abrir_display()
+        try:
+            self._estado_net_wm_x11(
+                lib, display, janela_id,
+                remover=("_NET_WM_STATE_ABOVE",
+                         "_NET_WM_STATE_HIDDEN"))
+            self._decoracoes_overlay_x11(
+                lib, display, janela_id, sem_decoracoes=False)
+            try:
+                lib.XDeleteProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_TRANSIENT_FOR", False))
+            except Exception:
+                pass
+            lib.XMoveResizeWindow(
+                display, janela_id,
+                max(int(x) + 40, 0), max(int(y) + 40, 0),
+                min(int(largura), 1200), min(int(altura), 800))
+            lib.XMapWindow(display, janela_id)
+            lib.XRaiseWindow(display, janela_id)
+            lib.XFlush(display)
+            self._focar_overlay_x11(lib, display, janela_id)
+            _log(
+                f"overlay X11: janela {janela_id} liberada "
+                "para janela normal deslocada")
+        finally:
+            lib.XCloseDisplay(display)
+
     def _liberar_x11(self, janela):
         lib, display = self._abrir_display()
         try:
-            lib.XDefaultRootWindow.restype = __import__("ctypes").c_ulong
             raiz = lib.XDefaultRootWindow(display)
+            # Solta os hints min=max=area do encaixe, senao a
+            # janela separada fica presa no tamanho da aba.
+            self._sem_decoracoes_x11(
+                lib, display, int(janela.window_id))
             lib.XReparentWindow(
                 display, int(janela.window_id), raiz, 0, 0
             )
@@ -1692,11 +2607,47 @@ class GerenciadorJanelaRemota:
             lib.XCloseDisplay(display)
 
     # -- Windows -----------------------------------------------------
-    def _janelas_windows(self):
+    def _user32(self):
+        if self._user32_injetado is not None:
+            return self._user32_injetado
+        import ctypes
+
+        return ctypes.windll.user32
+
+    @staticmethod
+    def _retangulo_windows(user32, hwnd):
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
+        class Retangulo(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        retangulo = Retangulo()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(retangulo)):
+            return None
+        return (
+            int(retangulo.left), int(retangulo.top),
+            int(retangulo.right), int(retangulo.bottom),
+        )
+
+    def _janelas_windows(self):
+        """Janelas top-level visíveis (EnumWindows).
+
+        Cada janela traz título, classe (GetClassName), pid do
+        dono (GetWindowThreadProcessId), nome do processo e
+        retângulo — é com isso que a avaliação decide se é a
+        janela da sessão do RustDesk, sem capturar janela de
+        outro aplicativo.
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = self._user32()
         janelas = []
         tipo_callback = ctypes.WINFUNCTYPE(
             wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
@@ -1711,28 +2662,26 @@ class GerenciadorJanelaRemota:
                 buffer = ctypes.create_unicode_buffer(tamanho + 1)
                 user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
                 titulo = buffer.value.strip()
+            classe = ""
+            buffer_classe = ctypes.create_unicode_buffer(256)
+            if user32.GetClassNameW(hwnd, buffer_classe, 256):
+                classe = buffer_classe.value.strip()
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-
-            class Retangulo(ctypes.Structure):
-                _fields_ = [
-                    ("left", wintypes.LONG),
-                    ("top", wintypes.LONG),
-                    ("right", wintypes.LONG),
-                    ("bottom", wintypes.LONG),
-                ]
-
-            retangulo = Retangulo()
-            user32.GetWindowRect(hwnd, ctypes.byref(retangulo))
+            retangulo = self._retangulo_windows(user32, hwnd)
+            esquerda, topo, direita, baixo = retangulo or (0, 0, 0, 0)
+            pai = user32.GetParent(hwnd)
             janelas.append(JanelaRemota(
                 window_id=int(hwnd),
                 pid=int(pid.value) or None,
                 titulo=titulo,
                 processo=self._processo_windows(int(pid.value)),
-                largura=max(retangulo.right - retangulo.left, 0),
-                altura=max(retangulo.bottom - retangulo.top, 0),
-                x=int(retangulo.left), y=int(retangulo.top),
+                classe=classe,
+                largura=max(direita - esquerda, 0),
+                altura=max(baixo - topo, 0),
+                x=esquerda, y=topo,
                 map_state=2,
+                pai_id=int(pai) or None,
             ))
             return True
 
@@ -1764,48 +2713,192 @@ class GerenciadorJanelaRemota:
         finally:
             kernel32.CloseHandle(handle)
 
-    def _encaixar_windows(self, janela, area):
-        import ctypes
+    # Constantes Win32 usadas no encaixe/liberação.
+    _GWL_STYLE = -16
+    _GWL_EXSTYLE = -20
+    _WS_CHILD = 0x40000000
+    _WS_POPUP = 0x80000000
+    _WS_CAPTION = 0x00C00000
+    _WS_THICKFRAME = 0x00040000
+    _WS_MINIMIZEBOX = 0x00020000
+    _WS_MAXIMIZEBOX = 0x00010000
+    _WS_SYSMENU = 0x00080000
+    _WS_EX_APPWINDOW = 0x00040000
+    _SWP_NOZORDER = 0x0004
+    _SWP_NOACTIVATE = 0x0010
+    _SWP_FRAMECHANGED = 0x0020
+    _SW_SHOW = 5
 
-        user32 = ctypes.windll.user32
+    def _estilo_windows(self, user32, hwnd, indice):
+        # SetWindowLongPtr/GetWindowLongPtr são os nomes certos
+        # em 64 bits; em 32 bits o ctypes expõe só os sem Ptr.
+        obter = getattr(
+            user32, "GetWindowLongPtrW",
+            getattr(user32, "GetWindowLongW", None),
+        )
+        return int(obter(hwnd, indice))
+
+    def _definir_estilo_windows(self, user32, hwnd, indice, valor):
+        definir = getattr(
+            user32, "SetWindowLongPtrW",
+            getattr(user32, "SetWindowLongW", None),
+        )
+        definir(hwnd, indice, valor)
+
+    def _tamanho_area_windows(self, user32, area):
+        """Tamanho físico da área, considerando o DPI.
+
+        O Qt trabalha em pixels lógicos; SetWindowPos espera
+        pixels físicos da janela filha. Com escala (125%, 150%)
+        sem essa conversão a tela remota fica menor/maior que a
+        aba. ``devicePixelRatio`` do widget já reflete o DPI do
+        monitor onde a janela do Maxcast está.
+        """
+        razao = 1.0
+        try:
+            razao = float(area.devicePixelRatio())
+        except Exception:
+            razao = 1.0
+        if not razao or razao <= 0:
+            razao = 1.0
+        return (
+            max(int(round(area.width() * razao)), 1),
+            max(int(round(area.height() * razao)), 1),
+        )
+
+    def _encaixar_windows(self, janela, area):
+        """Encaixa a janela do RustDesk na área da aba.
+
+        Preserva estilo/estilo estendido/pai/retângulo originais
+        para ``_liberar_windows`` devolver a janela como era.
+        Só dá o encaixe como feito depois de conferir que o pai
+        virou a área; se qualquer passo falhar, restaura o que
+        mexeu e levanta ErroEncaixe — quem chama mantém a sessão
+        na janela separada (fallback explícito), sem simular
+        integração.
+        """
+        user32 = self._user32()
         hwnd = int(janela.window_id)
         pai = int(area.winId())
-        GWL_STYLE = -16
-        WS_CHILD = 0x40000000
-        WS_CAPTION = 0x00C00000
-        WS_THICKFRAME = 0x00040000
-        WS_MINIMIZEBOX = 0x00020000
-        WS_MAXIMIZEBOX = 0x00010000
-        WS_SYSMENU = 0x00080000
-        estilo = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        estilo = (
-            (estilo | WS_CHILD)
-            & ~WS_CAPTION & ~WS_THICKFRAME
-            & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX & ~WS_SYSMENU
-        )
-        user32.SetWindowLongW(hwnd, GWL_STYLE, estilo)
-        if not user32.SetParent(hwnd, pai):
+        if not user32.IsWindow(hwnd):
             raise ErroEncaixe(
-                "Não foi possível encaixar a janela da sessão."
+                "A janela da sessão não existe mais; a conexão "
+                "segue em janela separada."
             )
-        user32.MoveWindow(
-            hwnd, 0, 0, max(area.width(), 1),
-            max(area.height(), 1), True,
+        # Nunca encaixar janela do próprio Maxcast.
+        pid = self._pid_windows(user32, hwnd)
+        if pid and pid == os.getpid():
+            raise ErroEncaixe(
+                "Essa janela é do próprio Maxcast Assist."
+            )
+
+        estado = {
+            "estilo": self._estilo_windows(
+                user32, hwnd, self._GWL_STYLE),
+            "estilo_ex": self._estilo_windows(
+                user32, hwnd, self._GWL_EXSTYLE),
+            "pai": int(user32.GetParent(hwnd) or 0) or None,
+            "retangulo": self._retangulo_windows(user32, hwnd),
+        }
+        largura, altura = self._tamanho_area_windows(user32, area)
+        try:
+            estilo = (
+                (estado["estilo"] | self._WS_CHILD)
+                & ~self._WS_POPUP & ~self._WS_CAPTION
+                & ~self._WS_THICKFRAME & ~self._WS_MINIMIZEBOX
+                & ~self._WS_MAXIMIZEBOX & ~self._WS_SYSMENU
+            )
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_STYLE, estilo)
+            estilo_ex = estado["estilo_ex"] & ~self._WS_EX_APPWINDOW
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_EXSTYLE, estilo_ex)
+            if not user32.SetParent(hwnd, pai):
+                raise ErroEncaixe(
+                    "O Windows não deixou encaixar a janela da "
+                    "sessão aqui dentro; ela segue separada."
+                )
+            if int(user32.GetParent(hwnd) or 0) != pai:
+                raise ErroEncaixe(
+                    "A janela da sessão não entrou na aba; ela "
+                    "segue separada."
+                )
+            user32.SetWindowPos(
+                hwnd, 0, 0, 0, largura, altura,
+                self._SWP_NOZORDER | self._SWP_NOACTIVATE
+                | self._SWP_FRAMECHANGED,
+            )
+            user32.ShowWindow(hwnd, self._SW_SHOW)
+        except Exception:
+            # Desfaz o que mexeu: a sessão continua utilizável na
+            # janela separada, do jeito que estava.
+            self._estado_original_windows[hwnd] = estado
+            self._liberar_windows(janela)
+            raise
+        self._estado_original_windows[hwnd] = estado
+        _log(
+            f"encaixe Windows ok: janela {hwnd} dentro da área "
+            f"{pai} ({largura}x{altura})"
         )
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+
+    @staticmethod
+    def _pid_windows(user32, hwnd):
+        import ctypes
+        from ctypes import wintypes
+
+        pid = wintypes.DWORD()
+        try:
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        except Exception:
+            return None
+        return int(pid.value) or None
+
+    def _redimensionar_windows(self, janela, area):
+        user32 = self._user32()
+        hwnd = int(janela.window_id)
+        largura, altura = self._tamanho_area_windows(user32, area)
+        user32.SetWindowPos(
+            hwnd, 0, 0, 0, largura, altura,
+            self._SWP_NOZORDER | self._SWP_NOACTIVATE,
+        )
 
     def _liberar_windows(self, janela):
-        import ctypes
+        """Devolve a janela para a área de trabalho.
 
-        user32 = ctypes.windll.user32
+        Restaura pai, estilo, estilo estendido e retângulo
+        originais guardados no encaixe. Sem estado guardado
+        (ex.: janela nunca encaixada por aqui), só tira o
+        WS_CHILD e desanexa, sem inventar estilo novo.
+        """
+        if janela is None:
+            return
+        user32 = self._user32()
         hwnd = int(janela.window_id)
-        GWL_STYLE = -16
-        WS_CHILD = 0x40000000
-        WS_OVERLAPPEDWINDOW = 0x00CF0000
-        user32.SetParent(hwnd, None)
-        estilo = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        user32.SetWindowLongW(
-            hwnd, GWL_STYLE,
-            (estilo & ~WS_CHILD) | WS_OVERLAPPEDWINDOW,
-        )
-        user32.ShowWindow(hwnd, 5)
+        estado = self._estado_original_windows.pop(hwnd, None)
+        if not user32.IsWindow(hwnd):
+            return
+        pai_original = estado["pai"] if estado else None
+        user32.SetParent(hwnd, pai_original or 0)
+        if estado:
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_STYLE, estado["estilo"])
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_EXSTYLE,
+                estado["estilo_ex"])
+            retangulo = estado.get("retangulo")
+            if retangulo:
+                esquerda, topo, direita, baixo = retangulo
+                user32.SetWindowPos(
+                    hwnd, 0, esquerda, topo,
+                    max(direita - esquerda, 1),
+                    max(baixo - topo, 1),
+                    self._SWP_NOZORDER | self._SWP_NOACTIVATE
+                    | self._SWP_FRAMECHANGED,
+                )
+        else:
+            estilo = self._estilo_windows(
+                user32, hwnd, self._GWL_STYLE)
+            self._definir_estilo_windows(
+                user32, hwnd, self._GWL_STYLE,
+                estilo & ~self._WS_CHILD)
+        user32.ShowWindow(hwnd, self._SW_SHOW)

@@ -34,6 +34,20 @@ class GerenciadorFake:
         self.fechadas = []
         self.liberadas = []
         self.existentes = set()
+        self.ativa = None
+        self.overlays_mostrados = []
+        self.overlay_esta_visivel = True
+
+    def janela_ativa_x11(self):
+        return self.ativa
+
+    def mostrar_overlay(self, janela, area, visivel, focar=False):
+        self.overlays_mostrados.append((janela.window_id, visivel))
+        self.overlay_esta_visivel = bool(visivel)
+        return True
+
+    def overlay_visivel(self, janela):
+        return self.overlay_esta_visivel
 
     def ambiente(self):
         return "x11"
@@ -279,6 +293,53 @@ class TestSessaoDentroApp(unittest.TestCase):
             len(self.window.banco_atendimentos.listar_em_andamento()),
             0,
         )
+
+    def test_clique_dentro_do_maxcast_nunca_esconde_nem_fecha(self):
+        # Relato 02/01: clicar em qualquer lugar do Maxcast
+        # fora da janela remota fechava a janela da conexao.
+        self.conectar()
+        self.window.show()
+        self.window.activateWindow()
+        QApplication.processEvents()
+        # Ativa desconhecida (moldura/auxiliar) e ativa nula
+        # na transicao do clique: overlay continua na aba.
+        for ativa in (999999, None, 0):
+            self.gerenciador.ativa = ativa
+            self.gerenciador.overlays_mostrados.clear()
+            self.window._sincronizar_overlays()
+            self.assertFalse(self.window._usuario_em_outro_app)
+            self.assertIn(
+                (1001, True), self.gerenciador.overlays_mostrados)
+            self.assertIn(111, self.window.sessoes_ativas)
+
+    def test_outro_app_esconde_mas_nao_encerra_e_volta(self):
+        self.conectar()
+        self.window.show()
+        QApplication.processEvents()
+        # Outro app de verdade: Maxcast inativo + ativa alheia.
+        with patch.object(
+                MainWindow, "isActiveWindow", return_value=False), \
+                patch.object(
+                    QApplication, "activeWindow",
+                    return_value=None):
+            self.gerenciador.ativa = 424242
+            self.window._sincronizar_overlays()
+            self.assertTrue(self.window._usuario_em_outro_app)
+            self.assertIn(
+                (1001, False), self.gerenciador.overlays_mostrados)
+            # Janela nao respondendo escondida nao encerra.
+            self.gerenciador.existentes.discard(1001)
+            for _ in range(5):
+                self.window._verificar_janelas_sessoes()
+            self.assertIn(111, self.window.sessoes_ativas)
+        # Voltou ao Maxcast: overlay reaparece, sessao viva.
+        self.gerenciador.existentes.add(1001)
+        self.gerenciador.ativa = int(self.window.winId())
+        self.window._sincronizar_overlays()
+        self.assertFalse(self.window._usuario_em_outro_app)
+        self.assertIn(
+            (1001, True), self.gerenciador.overlays_mostrados)
+        self.assertIn(111, self.window.sessoes_ativas)
 
     def test_configuracao_desligada_volta_ao_comportamento_antigo(self):
         self.assertTrue(self.config.conexoes_dentro_app)

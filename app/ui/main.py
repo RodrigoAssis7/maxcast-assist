@@ -1191,12 +1191,15 @@ class MainWindow(QMainWindow):
                     self.banco_atendimentos.finalizar_atendimento(
                         existente
                     )
-                self.remover_sessao(existente)
+                self.remover_sessao(
+                    existente, motivo="IPC disconnected")
             else:
                 self.banco_atendimentos.finalizar_atendimento(
                     evento.connection_id
                 )
-                self.remover_sessao(evento.connection_id)
+                self.remover_sessao(
+                    evento.connection_id,
+                    motivo="IPC disconnected")
 
             if hasattr(self, "connection_feedback"):
                 quantidade = len(self.sessoes_ativas)
@@ -1386,10 +1389,15 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
-    def remover_sessao(self, connection_id):
+    def remover_sessao(self, connection_id, motivo=None):
         sessao = self.sessoes_ativas.pop(connection_id, None)
         if sessao is None:
             return
+        # Todo encerramento vai para o log com o motivo:
+        # clicar dentro do Maxcast nunca e um deles.
+        _log_encaixe(
+            f"sessao {connection_id} removida: "
+            f"motivo={motivo or 'nao informado'}")
         pagina = sessao.get("pagina")
         era_atual = (
             pagina is not None
@@ -1768,7 +1776,9 @@ class MainWindow(QMainWindow):
             # Ainda não há janela nem atendimento: encerrar aqui
             # só cancela a espera e fecha a aba (ex.: o cliente
             # recusou a autorização).
-            self.remover_sessao(connection_id)
+            self.remover_sessao(
+                connection_id,
+                motivo="botao Encerrar aguardando autorizacao")
             self.atualizar_dados_interface()
             return True
         if sessao.get("teste"):
@@ -1781,7 +1791,8 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             self._encerrar_processo_teste()
-            self.remover_sessao(connection_id)
+            self.remover_sessao(
+                connection_id, motivo="botao Encerrar (teste)")
             self.atualizar_dados_interface()
             return True
         janela = sessao.get("janela")
@@ -1910,33 +1921,53 @@ class MainWindow(QMainWindow):
         # ao Maxcast por conta propria (janela ativa = Maxcast).
         estava_fora = bool(
             getattr(self, "_usuario_em_outro_app", False))
-        if ativa:
-            ids_proprios = {int(self.winId())}
-            for sessao in list(
-                    getattr(self, "sessoes_ativas", {}).values()):
-                janela_s = sessao.get("janela")
-                if janela_s is not None:
-                    ids_proprios.add(int(janela_s.window_id))
-            if int(ativa) == int(self.winId()):
-                self._usuario_em_outro_app = False
-            elif int(ativa) not in ids_proprios:
-                self._usuario_em_outro_app = True
-                janela_visivel = False
-            elif estava_fora:
-                # Overlay ativo mas tecnico tinha saido: nao e
-                # volta legitima, nao mostrar nem focar.
-                janela_visivel = False
-        elif estava_fora:
-            janela_visivel = False
-        elif ativa is None and any(
-                sessao.get("encaixada")
-                for sessao in list(getattr(
-                    self, "sessoes_ativas", {}).values())):
-            # Sem janela ativa = clique fora (area de
-            # trabalho): esconde o overlay (fora da tela, sem
-            # encerrar) ate o tecnico voltar ao Maxcast.
+        # Clique em qualquer lugar DENTRO do Maxcast (abas,
+        # barra da sessao, area em volta da janela remota)
+        # NUNCA fecha nem esconde a conexao (relato 02/01:
+        # clicar fora da janela RustDesk, dentro do Maxcast,
+        # fechava a janela da conexao). Quem prova clique
+        # interno e o proprio Qt: Maxcast e a janela ativa.
+        # O _NET_ACTIVE_WINDOW sozinho nao prova saida: na
+        # transicao do clique ele vem nulo ou aponta para
+        # janela auxiliar/moldura fora da lista conhecida, e
+        # esconder o overlay nessa hora (desmaximizar + mover
+        # para fora) matava a sessao Flutter. So e "outro
+        # app" com janela ativa alheia E Maxcast inativo.
+        try:
+            maxcast_ativo = bool(
+                self.isActiveWindow()
+                or QApplication.activeWindow() is self)
+        except Exception:
+            maxcast_ativo = False
+        ids_proprios = {int(self.winId())}
+        for sessao in list(
+                getattr(self, "sessoes_ativas", {}).values()):
+            janela_s = sessao.get("janela")
+            if janela_s is not None:
+                ids_proprios.add(int(janela_s.window_id))
+        try:
+            for topo in QApplication.topLevelWidgets():
+                ids_proprios.add(int(topo.winId()))
+        except Exception:
+            pass
+        if maxcast_ativo or (
+                ativa and int(ativa) == int(self.winId())) or (
+                ativa and int(ativa) in ids_proprios
+                and not estava_fora):
+            self._usuario_em_outro_app = False
+        elif ativa and int(ativa) not in ids_proprios:
+            # Outro app de verdade na frente: esconde o
+            # overlay (fora da tela, sem encerrar).
             self._usuario_em_outro_app = True
             janela_visivel = False
+        elif estava_fora:
+            # Overlay ativo mas tecnico tinha saido, ou ativa
+            # nula/transitoria com ele fora: nao e volta
+            # legitima, nao mostrar nem focar.
+            janela_visivel = False
+        # ativa nula/transitoria com tecnico dentro: mantem
+        # o estado anterior, overlay continua na aba. Nunca
+        # esconder (nem encerrar) por falta de janela ativa.
         for sessao in list(
                 getattr(self, "sessoes_ativas", {}).values()):
             if not sessao.get("encaixada"):
@@ -2038,7 +2069,9 @@ class MainWindow(QMainWindow):
                         sumiu = False
                 if sumiu:
                     self._encerrar_processo_teste()
-                    self.remover_sessao(connection_id)
+                    self.remover_sessao(
+                        connection_id,
+                        motivo="janela de teste sumiu")
                     self.atualizar_dados_interface()
                 continue
             janela = sessao.get("janela")
@@ -2068,6 +2101,15 @@ class MainWindow(QMainWindow):
                     and not getattr(
                         self.gerenciador_janela,
                         "overlay_visivel", lambda _j: True)(janela)
+                    # Escondido de proposito fora da aba
+                    # (outra tela/cliente): nao conta. Na aba
+                    # atual, janela que sumiu de verdade conta
+                    # apos 3 ticks, com motivo no log.
+                    and not (
+                        hasattr(self, "pages")
+                        and sessao.get("pagina") is not None
+                        and self.pages.currentWidget()
+                        is sessao["pagina"])
                 )
             ):
                 # Clicar fora/trocar de app NUNCA encerra: com o
@@ -2106,7 +2148,9 @@ class MainWindow(QMainWindow):
                     self.banco_atendimentos.finalizar_atendimento(
                         connection_id
                     )
-                self.remover_sessao(connection_id)
+                self.remover_sessao(
+                    connection_id,
+                    motivo="janela sumiu de vez (3 ticks)")
                 self.atualizar_dados_interface()
 
     def _sincronizar_paginas_sessoes(self):

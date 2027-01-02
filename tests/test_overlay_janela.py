@@ -88,6 +88,16 @@ class LibOverlayFake:
     def XReparentWindow(self, *args):
         self.chamadas.append("reparent")
 
+    def XSetTransientForHint(self, *args):
+        self.chamadas.append("transient")
+
+    def XQueryPointer(self, display, janela, raiz, filha, rx, ry,
+                      jx, jy, mascara):
+        jx._obj.value = 100
+        jy._obj.value = 50
+        mascara._obj.value = 1 << 8  # Button1 apertado
+        return 1
+
 
 class AreaFake:
     def __init__(self, x=300, y=150, largura=1600, altura=700,
@@ -216,6 +226,60 @@ class TestSemPiscada(unittest.TestCase):
             self.assertTrue(
                 gerenciador.mostrar_overlay(janela, area, True))
         self.assertEqual(lib.chamadas, [])
+
+    def test_sobrepor_sem_transient_nem_acima_de_tudo(self):
+        # Relato 02/01: ABOVE+transient impedia usar outro app.
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        gerenciador.preparar_encaixe(janela, AreaFake())
+        self.assertNotIn("transient", lib.chamadas)
+
+    def test_tick_geometria_divergente_nao_levanta(self):
+        # RustDesk encolheu sozinho: tick reposiciona sem
+        # raise/map, senao briga com o outro app do tecnico.
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        lib.geometria = (300, 150, 912, 713)  # encolheu
+        lib.chamadas.clear()
+        gerenciador.redimensionar(janela, area)
+        self.assertIn(
+            ("moveresize", 300, 150, 1600, 700), lib.chamadas)
+        self.assertNotIn("raise", lib.chamadas)
+        self.assertNotIn("map", lib.chamadas)
+
+    def test_sondagem_nao_foca_overlay_escondido(self):
+        # Clicar no chat (mesma area) com overlay escondido nao
+        # pode mapear/ativar a filha e puxar pro Maxcast.
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        gerenciador.mostrar_overlay(janela, area, False)
+        lib.chamadas.clear()
+        self.assertFalse(
+            gerenciador.focar_se_clique_na_filha(janela, area))
+        self.assertEqual(lib.chamadas, [])
+
+    def test_sondagem_nao_foca_com_outro_app_ativo(self):
+        gerenciador, lib = gerenciador_com_fake()
+        janela = JanelaRemota(555, 10, "rustdesk", "rustdesk")
+        area = AreaFake()
+        gerenciador.preparar_encaixe(janela, area)
+        gerenciador.janela_ativa_x11 = lambda: 4242  # chat
+        lib.chamadas.clear()
+        self.assertFalse(
+            gerenciador.focar_se_clique_na_filha(janela, area))
+        self.assertEqual(lib.chamadas, [])
+        # Voltou ao Maxcast (ativa = janela do app, 777 via
+        # area fake sem window(): so a filha conta) e clicou
+        # dentro: foca normalmente.
+        gerenciador.janela_ativa_x11 = lambda: 555
+        focos = iter([999, 555])
+        gerenciador._foco_atual_x11 = lambda *_a: next(focos)
+        self.assertTrue(
+            gerenciador.focar_se_clique_na_filha(janela, area))
 
     def test_geometria_exata_nao_da_raise(self):
         gerenciador, lib = gerenciador_com_fake()

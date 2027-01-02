@@ -180,6 +180,9 @@ class MainWindow(QMainWindow):
         self._avisou_bandeja = False
         self.navigation_buttons = []
         self.sessoes_ativas = {}
+        # True quando o tecnico trocou para outro app com
+        # sessao ativa: nada de roubar foco/levantar overlay.
+        self._usuario_em_outro_app = False
         self.modo_teste = (
             modo_teste_sessao_ativo()
             if modo_teste is None else bool(modo_teste)
@@ -1809,7 +1812,8 @@ class MainWindow(QMainWindow):
         # barra de título) devolve o foco à tela remota da aba
         # atual, senão o teclado fica preso no Maxcast e a
         # senha não digita dentro da aba.
-        if evento.type() == QEvent.Type.WindowActivate:
+        if evento.type() == QEvent.Type.WindowActivate and not (
+                getattr(self, "_usuario_em_outro_app", False)):
             pagina = (
                 self.pages.currentWidget()
                 if hasattr(self, "pages") else None
@@ -1893,6 +1897,12 @@ class MainWindow(QMainWindow):
             ativa = self.gerenciador_janela.janela_ativa_x11()
         except Exception:
             ativa = None
+        # Regra de foco (relato 02/01): trocou para outro app,
+        # o Maxcast NAO volta sozinho, NAO rouba foco e NAO
+        # levanta overlay. So reaparece quando o tecnico volta
+        # ao Maxcast por conta propria (janela ativa = Maxcast).
+        estava_fora = bool(
+            getattr(self, "_usuario_em_outro_app", False))
         if ativa:
             ids_proprios = {int(self.winId())}
             for sessao in list(
@@ -1900,8 +1910,17 @@ class MainWindow(QMainWindow):
                 janela_s = sessao.get("janela")
                 if janela_s is not None:
                     ids_proprios.add(int(janela_s.window_id))
-            if int(ativa) not in ids_proprios:
+            if int(ativa) == int(self.winId()):
+                self._usuario_em_outro_app = False
+            elif int(ativa) not in ids_proprios:
+                self._usuario_em_outro_app = True
                 janela_visivel = False
+            elif estava_fora:
+                # Overlay ativo mas tecnico tinha saido: nao e
+                # volta legitima, nao mostrar nem focar.
+                janela_visivel = False
+        elif estava_fora:
+            janela_visivel = False
         for sessao in list(
                 getattr(self, "sessoes_ativas", {}).values()):
             if not sessao.get("encaixada"):
@@ -1919,6 +1938,20 @@ class MainWindow(QMainWindow):
                     janela, pagina.area_encaixe, na_tela)
             except Exception:
                 pass
+        # Voltou ao Maxcast por conta propria: devolve o foco
+        # a sessao da aba atual uma unica vez (teclado pronto).
+        if estava_fora and not getattr(
+                self, "_usuario_em_outro_app", False):
+            pagina = (
+                self.pages.currentWidget()
+                if hasattr(self, "pages") else None
+            )
+            for connection_id, sessao in list(
+                getattr(self, "sessoes_ativas", {}).items()
+            ):
+                if sessao.get("pagina") is pagina:
+                    self._focar_sessao_encaixada(connection_id)
+                    break
 
     def _reaplicar_geometrias_encaixadas(self):
         """Timer rapido (250ms): tela encaixada = area inteira.
@@ -1931,6 +1964,10 @@ class MainWindow(QMainWindow):
         nem relayout quando ja esta no tamanho cheio.
         """
         self._sincronizar_overlays()
+        if getattr(self, "_usuario_em_outro_app", False):
+            # Tecnico em outro app: tick nao reposiciona, nao
+            # sonda clique e nao foca nada (relato 02/01).
+            return
         for connection_id, sessao in list(
             getattr(self, "sessoes_ativas", {}).items()
         ):

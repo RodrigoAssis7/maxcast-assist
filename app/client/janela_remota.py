@@ -685,6 +685,13 @@ class GerenciadorJanelaRemota:
             and int(janela.window_id) in self._overlays
         )
 
+    def overlay_visivel(self, janela):
+        """Overlay mapeado sobre a aba (False = escondido)."""
+        if not self.em_overlay(janela):
+            return False
+        registro = self._overlays[int(janela.window_id)]
+        return bool(registro.get("visivel"))
+
     # -- encaixe -----------------------------------------------------
     def preparar_encaixe(self, janela, area):
         """Encaixa `janela` em `area`.
@@ -1759,9 +1766,30 @@ class GerenciadorJanelaRemota:
         """
         if janela is None or self.ambiente() != "x11":
             return False
+        janela_id = int(janela.window_id)
+        # Overlay escondido (usuario em outro app/aba): NUNCA
+        # focar. Relato 02/01: ao abrir o chat com a conexao
+        # ativa, o Maxcast puxava de volta -- a sondagem via o
+        # clique no outro app (mesma area da tela onde o
+        # overlay estava) e mapeava/ativava a filha escondida.
+        if janela_id in self._overlays and not self._overlays[
+                janela_id].get("visivel"):
+            return False
+        # Janela ativa de outro app: o usuario saiu por conta
+        # propria; nao roubar foco nem levantar nada.
+        ativa = self.janela_ativa_x11()
+        if ativa:
+            proprios = {janela_id}
+            try:
+                topo = area.window() if area is not None else None
+                if topo is not None:
+                    proprios.add(int(topo.winId()))
+            except Exception:
+                pass
+            if int(ativa) not in proprios:
+                return False
         import ctypes
 
-        janela_id = int(janela.window_id)
         try:
             lib, display = self._abrir_display()
         except Exception:
@@ -1789,6 +1817,9 @@ class GerenciadorJanelaRemota:
             atributos = self._atributos_x11(
                 lib, display, janela_id)
             if atributos is None:
+                return False
+            if atributos.get("map_state") != 2:
+                # Escondida/minimizada: clique e de outro app.
                 return False
             dentro = (
                 0 <= janela_x.value < atributos.get("largura", 0)
@@ -2132,7 +2163,8 @@ class GerenciadorJanelaRemota:
             pass
 
     def _posicionar_overlay_x11(self, lib, display, janela_id,
-                                retangulo, focar=False):
+                                retangulo, focar=False,
+                                levantar=False):
         x, y, largura, altura = (int(v) for v in retangulo)
         atributos = self._atributos_x11(lib, display, janela_id)
         exato = (
@@ -2146,8 +2178,14 @@ class GerenciadorJanelaRemota:
         if not exato:
             lib.XMoveResizeWindow(
                 display, janela_id, x, y, largura, altura)
-            lib.XMapWindow(display, janela_id)
-            lib.XRaiseWindow(display, janela_id)
+            # Tick de geometria NAO levanta nem remapeia: raise
+            # a cada 250ms (RustDesk encolhe sozinho, geometria
+            # quase sempre divergente) brigava com o outro app
+            # que o tecnico tentava usar (relato 02/01). Levantar
+            # so ao mostrar/encaixar/focar por acao do usuario.
+            if levantar or focar:
+                lib.XMapWindow(display, janela_id)
+                lib.XRaiseWindow(display, janela_id)
             try:
                 lib.XSync(display, False)
             except Exception:
@@ -2205,21 +2243,24 @@ class GerenciadorJanelaRemota:
                     "A janela da sessão sumiu antes do encaixe.")
             self._decoracoes_overlay_x11(
                 lib, display, janela_id, sem_decoracoes=True)
-            # Amarra ao Maxcast: minimizar/trocar de app leva
-            # o overlay junto, como janela filha do app.
+            # SEM _NET_WM_STATE_ABOVE e SEM transient-for:
+            # relato 02/01, com ABOVE+transient o overlay ficava
+            # acima de qualquer app e o tecnico nao conseguia
+            # usar o chat com a conexao ativa -- era puxado de
+            # volta pro Maxcast. Janela normal: outro app cobre
+            # o overlay naturalmente; minimizar/trocar de app e
+            # tratado escondendo no tick (mostrar_overlay).
             try:
-                topo = area.window()
-                topo_id = int(topo.winId()) if topo else 0
-                if topo_id and hasattr(
-                        lib, "XSetTransientForHint"):
-                    lib.XSetTransientForHint(
-                        display, janela_id, topo_id)
+                lib.XDeleteProperty(
+                    display, janela_id,
+                    lib.XInternAtom(
+                        display, b"WM_TRANSIENT_FOR", False))
             except Exception:
                 pass
             self._estado_net_wm_x11(
                 lib, display, janela_id,
-                adicionar=("_NET_WM_STATE_ABOVE",),
-                remover=("_NET_WM_STATE_HIDDEN",
+                remover=("_NET_WM_STATE_ABOVE",
+                         "_NET_WM_STATE_HIDDEN",
                          "_NET_WM_STATE_FOCUSED"))
             atributos = self._posicionar_overlay_x11(
                 lib, display, janela_id, retangulo, focar=True)
@@ -2290,7 +2331,7 @@ class GerenciadorJanelaRemota:
                     registro["retangulo"] = retangulo
                     self._posicionar_overlay_x11(
                         lib, display, janela_id, retangulo,
-                        focar=focar)
+                        focar=focar, levantar=True)
                 else:
                     lib.XUnmapWindow(display, janela_id)
                     lib.XFlush(display)

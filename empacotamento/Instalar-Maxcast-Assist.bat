@@ -14,6 +14,12 @@ if not exist "%ORIGEM%MaxcastAssist-Atendente.exe" (
   pause
   exit /b 1
 )
+if not exist "%ORIGEM%MaxcastAssist-Cliente.exe" (
+  echo ERRO: MaxcastAssist-Cliente.exe nao encontrado nesta pasta.
+  echo Extraia o .zip inteiro e rode o instalador de dentro dele.
+  pause
+  exit /b 1
+)
 if not exist "%ORIGEM%rustdesk\rustdesk.exe" (
   echo ERRO: rustdesk\rustdesk.exe embutido nao encontrado.
   echo O pacote esta incompleto; baixe o .zip de novo.
@@ -73,6 +79,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "    $atalho.Save();" ^
   "  }" ^
   "}"
+
+rem Servico RustDesk ja instalado (roda como SYSTEM, sem admin
+rem o taskkill da "Acesso negado"): nao matar nem brigar com
+rem ele -- o Cliente usa esse servico a favor e mostra o
+rem codigo dele. So se ele existir parado e que pede admin
+rem uma vez, de forma clara.
+sc.exe query RustDesk >nul 2>&1
+if not errorlevel 1 (
+  sc.exe query RustDesk | find /I "RUNNING" >nul
+  if not errorlevel 1 (
+    echo Servico de conexao ja instalado e rodando: o Cliente
+    echo vai usar ele e mostrar o codigo dele, sem precisar
+    echo fechar nada nem ser administrador.
+  ) else (
+    echo AVISO: o servico de conexao existe mas esta parado.
+    echo Tentando iniciar; se nao der, feche esta janela,
+    echo clique com o botao direito no instalador e escolha
+    echo "Executar como administrador" uma unica vez.
+    sc.exe start RustDesk >nul 2>&1
+  )
+)
 
 echo.
 echo Pronto! Atalhos criados na Area de Trabalho:

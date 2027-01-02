@@ -54,6 +54,11 @@ class RustDesk:
     TIMEOUT = 10
     _processo_host = None
     _processo_tray = None
+    # Aviso visivel na tela do Cliente quando o codigo aparece
+    # mas algo nao pode ser garantido sem administrador (ex.:
+    # servico RustDesk ja instalado: o codigo e dele e o
+    # aceite por clique pode nao ter sido aplicado ao vivo).
+    aviso_host = None
 
     @classmethod
     def ambiente(cls):
@@ -134,7 +139,12 @@ class RustDesk:
         quem garante o aceite no host ja rodando e
         aplicar_opcao_ao_vivo().
         """
-        gravou = False
+        return any(cls.preparar_aceite_detalhado().values())
+
+    @classmethod
+    def preparar_aceite_detalhado(cls):
+        """{pasta: gravou} -- pasta do servico pode negar sem admin."""
+        resultado = {}
         for pasta in cls.pastas_config_rustdesk():
             try:
                 # approve-mode=click sozinho nao basta se o
@@ -150,10 +160,10 @@ class RustDesk:
                     cls._definir_opcao_toml(
                         pasta / "RustDesk2.toml", chave,
                         valor, secao="options")
-                gravou = True
+                resultado[str(pasta)] = True
             except Exception:
-                continue
-        return gravou
+                resultado[str(pasta)] = False
+        return resultado
 
     @classmethod
     def aplicar_opcao_ao_vivo(cls, chave, valor):
@@ -242,20 +252,50 @@ class RustDesk:
         return processos
 
     @classmethod
-    def host_rodando(cls):
-        """True se ha processo host (--server/--service) vivo.
+    def servico_windows_estado(cls):
+        """RUNNING/STOPPED/.../nao_instalado/None (fora do Windows).
 
-        --tray sozinho NAO e host: no core_main.rs ele so
-        chama start_tray() e retorna, sem start_server. Era
-        esse o bug: Windows subia so o icone, nenhum host
-        registrava no rendezvous e nada chegava para aceitar.
+        sc.exe query nao precisa de administrador. E a prova
+        confiavel do servico: o processo dele roda como
+        SYSTEM/LocalService, sem admin o CommandLine via CIM
+        vem vazio e o taskkill responde "Acesso negado"
+        (teste 02/01). Tratar isso como host morto era o bug:
+        o Cliente nao mostrava codigo nenhum com o servico
+        vivo e saudavel.
+        """
+        if not eh_windows():
+            return None
+        try:
+            resultado = subprocess.run(
+                ["sc.exe", "query", "RustDesk"],
+                capture_output=True, text=True,
+                timeout=cls.TIMEOUT, check=False)
+        except Exception:
+            return "desconhecido"
+        estado = re.search(r"STATE\s*:\s*\d+\s+(\w+)",
+                           resultado.stdout or "")
+        if estado:
+            return estado.group(1).upper()
+        return "nao_instalado"
+
+    @classmethod
+    def host_rodando(cls):
+        """True se ha host vivo: nosso, servico ou --server.
+
+        --tray sozinho NAO e host. Processo na sessao 0 do
+        Windows e o servico: args ilegivel sem admin conta
+        como host presente, nao como ausencia.
         """
         processo = cls._processo_host
         if processo is not None and processo.poll() is None:
             return True
+        if cls.servico_windows_estado() == "RUNNING":
+            return True
         for proc in cls.processos_rustdesk():
             args = proc.get("args") or ""
             if "--server" in args or "--service" in args:
+                return True
+            if eh_windows() and str(proc.get("sessao")) == "0":
                 return True
         return False
 
@@ -297,20 +337,9 @@ class RustDesk:
                 f"caminho={proc.get('caminho') or '-'} "
                 f"args={args or '(sem permissao)'}")
         if eh_windows():
-            try:
-                servico = subprocess.run(
-                    ["sc.exe", "query", "RustDesk"],
-                    capture_output=True, text=True,
-                    timeout=cls.TIMEOUT, check=False)
-                estado = re.search(
-                    r"STATE\s*:\s*\d+\s+(\w+)",
-                    servico.stdout or "")
-                linhas.append(
-                    "servico_windows="
-                    + (estado.group(1) if estado
-                       else "nao_instalado"))
-            except Exception:
-                linhas.append("servico_windows=?")
+            linhas.append(
+                "servico_windows="
+                + str(cls.servico_windows_estado()))
         for pasta in cls.pastas_config_rustdesk():
             opcoes = cls._ler_opcoes_config(pasta)
             linhas.append(
@@ -343,10 +372,34 @@ class RustDesk:
                 "Não consegui preparar a conexão deste "
                 f"computador: {mensagem} Reinstale o Maxcast "
                 "Assist pelo pacote completo.")
-        cls.preparar_aceite_por_clique()
+        cls.aviso_host = None
+        gravacao = cls.preparar_aceite_detalhado()
         processo = cls._processo_host
         if processo is not None and processo.poll() is None:
             return processo
+        if cls.host_rodando():
+            # Ja ha host vivo (servico oficial do Windows ou
+            # resto de teste): usar ele a favor, sem subir
+            # outro --server brigando/encaminhando. O codigo
+            # mostrado e o desse host (obter_id le a config
+            # do servico). Aceite por clique: tenta ao vivo;
+            # se nao der sem admin e a config do servico nao
+            # foi gravada, avisa na tela -- nunca esconder o
+            # codigo por isso.
+            if not cls.aplicar_opcao_ao_vivo(
+                    "approve-mode", "click"):
+                pastas = cls.pastas_config_rustdesk()
+                servico_gravado = len(pastas) > 1 and gravacao.get(
+                    str(pastas[-1]), False)
+                if eh_windows() and not servico_gravado:
+                    cls.aviso_host = (
+                        "Código do serviço de conexão já "
+                        "instalado neste computador. Se o "
+                        "técnico não conseguir conectar, rode o "
+                        "instalador uma vez como administrador "
+                        "(botão direito) para liberar o aceite "
+                        "por clique.")
+            return cls._processo_host
         # --server e o HOST (start_server: rendezvous, aceite,
         # captura) nos dois sistemas. --tray sozinho NAO sobe
         # host nenhum (core_main.rs: start_tray e retorna) --
@@ -435,58 +488,99 @@ class RustDesk:
                     dormir(intervalo)
         raise RuntimeError(
             "O código não apareceu. Feche e abra o Maxcast "
-            f"Assist de novo. ({ultimo})")
+            "Assist de novo; se continuar, rode o instalador "
+            "uma vez como administrador (botão direito) e "
+            f"abra de novo. ({ultimo})\nDiagnóstico:\n"
+            + cls.diagnostico_host())
+
+    @classmethod
+    def _id_da_config(cls, pasta):
+        """id gravado em RustDesk.toml da pasta, ou None."""
+        try:
+            texto = (pasta / "RustDesk.toml").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        achado = re.search(
+            r"^\s*id\s*=\s*['\"](\d{6,12})['\"]",
+            texto, re.M)
+        return achado.group(1) if achado else None
+
+    @classmethod
+    def _obter_id_executavel(cls, executavel):
+        resultado = subprocess.run(
+            [str(executavel), "--get-id"],
+            cwd=diretorio_trabalho_rustdesk(str(executavel)),
+            capture_output=True, text=True,
+            timeout=cls.TIMEOUT, check=False,
+            env=cls.ambiente())
+        identificador = (resultado.stdout or "").strip()
+        if resultado.returncode == 0 and cls.validar_id(
+                identificador):
+            return identificador
+        detalhe = (resultado.stderr or "").strip()
+        if "shared librar" in detalhe or "cannot open" in detalhe:
+            raise RuntimeError(
+                "Falta uma biblioteca do RustDesk embutido. "
+                "Reinstale pelo pacote completo do Maxcast "
+                "Assist.")
+        raise RuntimeError(
+            detalhe or "Falha ao consultar o ID do RustDesk.")
 
     @classmethod
     def obter_id(cls):
-        """Obtém o identificador local do RustDesk."""
+        """Codigo do host que vai receber a conexao.
 
+        Windows com servico RustDesk rodando: o codigo e o
+        do SERVICO (config em ServiceProfiles\\LocalService),
+        nao o da config do usuario que o --get-id do
+        embutido le -- ler so o embutido era o bug de 02/01:
+        servico vivo, Cliente sem codigo nenhum na tela.
+        Ordem: config do servico, --get-id do instalado,
+        config do usuario, --get-id do embutido.
+        """
         cls.garantir_permissao_execucao()
+        erros = []
+        if eh_windows() and \
+                cls.servico_windows_estado() == "RUNNING":
+            for pasta in reversed(cls.pastas_config_rustdesk()):
+                identificador = cls._id_da_config(pasta)
+                if identificador:
+                    return identificador
+            for candidato in (
+                    Path(os.environ.get(
+                        "ProgramFiles", r"C:\Program Files"))
+                    / "RustDesk" / "RustDesk.exe",
+                    Path(os.environ.get(
+                        "ProgramFiles(x86)",
+                        r"C:\Program Files (x86)"))
+                    / "RustDesk" / "RustDesk.exe"):
+                if candidato.is_file():
+                    try:
+                        return cls._obter_id_executavel(candidato)
+                    except Exception as erro:
+                        erros.append(str(erro))
         try:
-            resultado = subprocess.run(
-                [cls.EXECUTAVEL, "--get-id"],
-                cwd=cls._diretorio_trabalho(),
-                capture_output=True,
-                text=True,
-                timeout=cls.TIMEOUT,
-                check=False,
-                env=cls.ambiente()
-            )
-
-            if resultado.returncode != 0:
-                detalhe = (resultado.stderr or "").strip()
-                if "shared librar" in detalhe or \
-                        "cannot open" in detalhe:
-                    raise RuntimeError(
-                        "Falta uma biblioteca do RustDesk "
-                        "embutido. Reinstale pelo pacote "
-                        "completo do Maxcast Assist.")
-                raise RuntimeError(
-                    detalhe or "Falha ao consultar o ID do RustDesk."
-                )
-
-            identificador = resultado.stdout.strip()
-
-            if not cls.validar_id(identificador):
-                raise RuntimeError(
-                    "O RustDesk retornou um identificador inválido."
-                )
-
-            return identificador
-
+            return cls._obter_id_executavel(cls.EXECUTAVEL)
         except FileNotFoundError:
-            raise RuntimeError(
-                "RustDesk não está instalado ou não foi encontrado."
-            )
-
+            erros.append(
+                "RustDesk não está instalado ou não foi "
+                "encontrado.")
         except subprocess.TimeoutExpired:
-            raise RuntimeError("Tempo limite ao consultar o RustDesk.")
-
+            erros.append("Tempo limite ao consultar o RustDesk.")
         except PermissionError:
-            raise RuntimeError("Sem permissão para executar o RustDesk.")
-
+            erros.append("Sem permissão para executar o RustDesk.")
         except OSError as erro:
-            raise RuntimeError(f"Erro ao executar RustDesk: {erro}")
+            erros.append(f"Erro ao executar RustDesk: {erro}")
+        except RuntimeError as erro:
+            erros.append(str(erro))
+        if eh_windows():
+            for pasta in cls.pastas_config_rustdesk():
+                identificador = cls._id_da_config(pasta)
+                if identificador:
+                    return identificador
+        raise RuntimeError(erros[-1] if erros else
+                           "Falha ao consultar o ID do RustDesk.")
 
     @staticmethod
     def validar_id(identificador):

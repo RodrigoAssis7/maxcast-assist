@@ -212,8 +212,8 @@ class TestClienteHostEmbutido(unittest.TestCase):
                           return_value=True), \
                 patch.object(RustDesk, "validar_executavel",
                              return_value=(True, "ok")), \
-                patch.object(RustDesk, "preparar_aceite_por_clique",
-                             return_value=True) as aceite, \
+                patch.object(RustDesk, "preparar_aceite_detalhado",
+                             return_value={}) as aceite, \
                 patch("app.client.rustdesk.subprocess.Popen",
                       return_value=processo) as popen:
             RustDesk._processo_host = None
@@ -315,10 +315,12 @@ class TestSessaoEmBranco(unittest.TestCase):
                           return_value=True), \
                 patch.object(RustDesk, "validar_executavel",
                              return_value=(True, "ok")), \
-                patch.object(RustDesk, "preparar_aceite_por_clique",
-                             return_value=True), \
+                patch.object(RustDesk, "preparar_aceite_detalhado",
+                             return_value={}), \
                 patch("app.client.rustdesk.eh_windows",
                       return_value=True), \
+                patch.object(RustDesk, "host_rodando",
+                             side_effect=[False, True]), \
                 patch("app.client.rustdesk.subprocess.Popen",
                       return_value=processo) as popen:
             RustDesk._processo_host = None
@@ -342,8 +344,8 @@ class TestHostNaoAceita(unittest.TestCase):
                          return_value=True),
             patch.object(RustDesk, "validar_executavel",
                          return_value=(True, "ok")),
-            patch.object(RustDesk, "preparar_aceite_por_clique",
-                         return_value=True),
+            patch.object(RustDesk, "preparar_aceite_detalhado",
+                         return_value={}),
             patch.object(RustDesk, "aplicar_opcao_ao_vivo",
                          return_value=ao_vivo),
             patch.object(RustDesk, "host_rodando",
@@ -417,3 +419,95 @@ class TestHostNaoAceita(unittest.TestCase):
             for pasta in (usuario, servico):
                 texto = (pasta / "RustDesk2.toml").read_text()
                 self.assertIn("approve-mode = 'click'", texto)
+
+
+class TestServicoWindowsCodigo(unittest.TestCase):
+    """02/01 head 5c2ead1: servico vivo, Cliente sem codigo.
+
+    taskkill nos rustdesk.exe deu "Acesso negado" (servico
+    SYSTEM/LocalService). Host era dado como morto (cmdline
+    ilegivel sem admin) e o --get-id do embutido lia a config
+    do usuario, nao a do servico.
+    """
+
+    def test_servico_running_e_host_vivo(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        RustDesk._processo_host = None
+        with patch.object(RustDesk, "servico_windows_estado",
+                          return_value="RUNNING"), \
+                patch.object(RustDesk, "processos_rustdesk",
+                             return_value=[{
+                                 "pid": 1, "sessao": "0",
+                                 "caminho": "", "args": ""}]):
+            self.assertTrue(RustDesk.host_rodando())
+
+    def test_processo_sessao0_sem_args_e_host(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        RustDesk._processo_host = None
+        with patch("app.client.rustdesk.eh_windows",
+                   return_value=True), \
+                patch.object(RustDesk, "servico_windows_estado",
+                             return_value="desconhecido"), \
+                patch.object(RustDesk, "processos_rustdesk",
+                             return_value=[{
+                                 "pid": 1, "sessao": "0",
+                                 "caminho": "", "args": ""}]):
+            self.assertTrue(RustDesk.host_rodando())
+
+    def test_codigo_vem_da_config_do_servico(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        with TemporaryDirectory() as tmp:
+            usuario = Path(tmp) / "usuario"
+            servico = Path(tmp) / "servico"
+            usuario.mkdir(); servico.mkdir()
+            (usuario / "RustDesk.toml").write_text(
+                "id = '111111111'\n")
+            (servico / "RustDesk.toml").write_text(
+                "id = '222222222'\n")
+            with patch("app.client.rustdesk.eh_windows",
+                       return_value=True), \
+                    patch.object(
+                        RustDesk, "servico_windows_estado",
+                        return_value="RUNNING"), \
+                    patch.object(
+                        RustDesk, "pastas_config_rustdesk",
+                        return_value=[usuario, servico]), \
+                    patch.object(
+                        RustDesk, "garantir_permissao_execucao",
+                        return_value=True):
+                self.assertEqual(RustDesk.obter_id(), "222222222")
+
+    def test_garantir_host_usa_servico_sem_subir_outro(self):
+        from unittest.mock import patch
+        from app.client.rustdesk import RustDesk
+        RustDesk._processo_host = None
+        with patch.object(RustDesk, "garantir_permissao_execucao",
+                          return_value=True), \
+                patch.object(RustDesk, "validar_executavel",
+                             return_value=(True, "ok")), \
+                patch.object(RustDesk,
+                             "preparar_aceite_detalhado",
+                             return_value={}), \
+                patch.object(RustDesk, "host_rodando",
+                             return_value=True), \
+                patch.object(RustDesk, "aplicar_opcao_ao_vivo",
+                             return_value=False), \
+                patch("app.client.rustdesk.eh_windows",
+                      return_value=True), \
+                patch("app.client.rustdesk.subprocess.Popen") as popen:
+            RustDesk.garantir_host(espera=0, dormir=lambda _: None)
+        popen.assert_not_called()
+        # Codigo nao e escondido: aviso claro na tela.
+        self.assertIn("administrador", RustDesk.aviso_host)
+        RustDesk.aviso_host = None
+
+    def test_instalador_windows_respeita_servico(self):
+        bat = (RAIZ / "empacotamento"
+               / "Instalar-Maxcast-Assist.bat").read_text()
+        self.assertIn("sc.exe query RustDesk", bat)
+        self.assertIn("RUNNING", bat)
+        self.assertIn("Executar como administrador", bat)
+        self.assertNotIn("taskkill /", bat.lower())

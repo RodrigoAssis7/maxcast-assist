@@ -730,9 +730,11 @@ class JanelaCliente(QMainWindow):
         self.codigo_atual = identificador
         self.codigo_label.setText(identificador)
         self.status_estado = "pronto"
+        aviso = getattr(RustDesk, "aviso_host", None)
         self.status_label.setText(
-            "Pronto para o suporte: conexão ativa neste "
-            "computador, aguardando o técnico.")
+            aviso or (
+                "Pronto para o suporte: conexão ativa neste "
+                "computador, aguardando o técnico."))
         self.atualizar_status_dot()
         self._atualizar_status_configuracoes()
         self.copy_button.setEnabled(True)
